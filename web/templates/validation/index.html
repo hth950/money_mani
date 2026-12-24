@@ -122,13 +122,21 @@ function inputSummary(report) {
   return `<details><summary>입력 데이터 품질</summary><table><thead><tr><th>평가 축</th><th>확보</th><th>일부 확보</th><th>누락·근거 없음</th></tr></thead>
     <tbody>${axisRows.join('')}</tbody></table>${providers.length ? '<ul>' + providers.join('') + '</ul>' : ''}${comparison}</details>`;
 }
-function modelVerdict(comparison) {
-  const labels = {switch_review: 'Flash 교체 검토', hold: 'Flash Lite 유지', pending: '비교 표본 수집 중'};
+function modelVerdict(cost, comparison) {
+  const rows = (cost?.production_models || []).map(row =>
+    `<tr><th scope="row">${esc(row.model)}</th><td>${esc(row.scans)}</td><td>${esc(row.succeeded)}</td>
+    <td>${esc(row.partial)}</td><td>${esc(row.failed)}</td></tr>`);
+  const traffic = rows.length ? `<details><summary>최근 30일 뉴스 모델별 처리 결과</summary>
+    <div style="overflow-x:auto"><table><thead><tr><th>모델</th><th>스캔</th><th>성공</th><th>이슈 없음</th><th>실패</th></tr></thead>
+    <tbody>${rows.join('')}</tbody></table></div>
+    <p>검색 결과가 없어 모델을 호출하지 않은 건은 제외합니다. 성공 건수는 뉴스 처리 상태를 나타내며 예측 적중률과는 별개입니다.</p></details>` : '';
+  if (!cost?.settled_paired_samples) return traffic;
   const stats = comparison?.prospective || {};
-  const text = labels[comparison?.status] || labels.pending;
-  return `<details><summary>뉴스 모델 비교 · ${text}</summary>
+  const addedCost = cost.projected_flash_increment_usd;
+  const monthly = Number.isFinite(addedCost) ? ` · 예상 월 추가 비용 $${addedCost.toFixed(2)}` : '';
+  return traffic + `<details><summary>기존 Gemini 실험 · Flash Lite와 Flash 비교</summary>
     <p>실제 진입 전에 두 모델의 답이 도착한 날 중 10거래일 성과를 비교한 날은 ${esc(stats.days ?? 0)}일입니다.
-    1위 변경 ${esc(stats.top1_changes ?? 0)}일 · Flash의 Lite 대비 순성과 차이 ${points(stats.mean_flash_minus_lite_pct)}</p></details>`;
+    1위 변경 ${esc(stats.top1_changes ?? 0)}일 · Flash의 Lite 대비 순성과 차이 ${points(stats.mean_flash_minus_lite_pct)}${monthly}</p></details>`;
 }
 function marketCard(market, report, horizon, modelCost, modelComparison) {
   const result = report.horizons[horizon];
@@ -152,15 +160,13 @@ function marketCard(market, report, horizon, modelCost, modelComparison) {
       <p>${esc(historical.tickers.join(', '))}에서 백테스트하고, ${esc(historical.walk_forward_ticker)}에서
       워크포워드 검증을 실행했습니다. 두 조건을 통과한 전략은 ${esc(historical.strategy_count)}개 중
       ${esc(historical.diagnostics_both_pass)}개입니다.</p></details>` : '';
-  const addedCost = modelCost?.projected_flash_increment_usd;
-  const monthly = Number.isFinite(addedCost) ? `$${addedCost.toFixed(2)}` : '측정 대기';
   const coverage = report.recommendation_coverage || {};
   const interval = Number.isFinite(paired.ci_low_pct) && Number.isFinite(paired.ci_high_pct)
     ? `95% 신뢰구간 ${points(paired.ci_low_pct)} ~ ${points(paired.ci_high_pct)}` : '신뢰구간 산출 대기';
   return `<article><header><strong>${market === 'KRX' ? '한국' : '미국'}</strong> ·
     ${esc(actions[decision.status] || decision.status)}</header>
     <p>병렬 관찰 ${esc(decision.shadow_days ?? 0)}일 · 10일 성과 비교 ${esc(sample)}일 ·
-      공통 만기 표본 확보율 ${pct(decision.coverage_pct)} · 예상 월 추가 모델 비용 ${monthly}</p>
+      공통 만기 표본 확보율 ${pct(decision.coverage_pct)}</p>
     <p>${esc((decision.reasons || []).map(key => reasons[key] || key).join(' · '))}</p>
     <p>선택한 기간 ${esc(horizon)}거래일 · 적격 BUY ${esc(result.eligible_count)}건 · 만기 가격 확보율 ${pct(result.coverage_pct)} · 매수 추천일 ${esc(coverage.recommendation_days)} / ${esc(coverage.denominator_days)}일 (조건부 포함)</p>
     <div style="overflow-x:auto"><table><thead><tr><th>비교 대상</th><th>평가 일수</th><th>평균 순수익</th><th>지수 대비</th></tr></thead>
@@ -171,7 +177,7 @@ function marketCard(market, report, horizon, modelCost, modelComparison) {
     ${interval}</p>
     <details><summary>평가 축별 비교</summary>
     <table><thead><tr><th>제외한 정보</th><th>평가 일수</th><th>평균 순수익</th><th>지수 대비</th></tr></thead>
-    <tbody>${ablations}</tbody></table></details>${modelVerdict(modelComparison)}${inputSummary(report)}${historicalText}</article>`;
+    <tbody>${ablations}</tbody></table></details>${modelVerdict(modelCost, modelComparison)}${inputSummary(report)}${historicalText}</article>`;
 }
 async function loadSelection(market, horizon, id) {
   const container = document.getElementById('selection-markets');

@@ -85,6 +85,28 @@ def test_shared_html_helpers_escape_attributes_and_reject_non_http_urls():
     assert result["https"].startswith("https://")
 
 
+def test_validation_displays_escaped_model_traffic_and_separates_old_gemini_pairs():
+    script = _inline_script("validation/index.html", "function modelVerdict").split(
+        "document.getElementById('reload').addEventListener", 1
+    )[0]
+    result = _node_json(script + """
+        const traffic = {production_models: [{
+            model: 'deepseek/example<img src=x onerror="bad()">',
+            scans: 5, succeeded: 3, partial: 1, failed: 1,
+        }]};
+        process.stdout.write(JSON.stringify({
+            live: modelVerdict(traffic, {}),
+            legacy: modelVerdict({...traffic, settled_paired_samples: 1, projected_flash_increment_usd: 0.24}, {}),
+            empty: modelVerdict(undefined, undefined)
+        }));
+    """)
+    _assert_no_executable_attacker_markup(result["live"])
+    assert "deepseek/example&lt;img" in result["live"] and "최근 30일" in result["live"]
+    assert "Gemini" not in result["live"] and "추가 비용" not in result["live"]
+    assert "기존 Gemini 실험" in result["legacy"] and "$0.24" in result["legacy"]
+    assert result["empty"] == ""
+
+
 def test_intel_issue_renderer_escapes_stored_llm_and_database_fields():
     payload = {
         "title": '<img src=x onerror="alert(1)">',

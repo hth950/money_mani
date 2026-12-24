@@ -12,6 +12,7 @@ from fastapi import APIRouter, Request
 from fastapi.responses import HTMLResponse
 from fastapi.templating import Jinja2Templates
 
+from llm.client import DEFAULT_OPENROUTER_MODEL
 from utils.config_loader import load_config
 
 logger = logging.getLogger("money_mani.web.settings")
@@ -35,6 +36,22 @@ _active_flow = {
 def _get_current_provider() -> str:
     cfg = load_config()
     return cfg.get("llm", {}).get("provider", "openrouter")
+
+
+OAUTH_FALLBACK_MODEL = "gpt-5.4-mini"
+
+
+def _get_model_display(provider: str) -> dict:
+    """Return only display-safe model aliases for the given provider."""
+    llm_cfg = load_config().get("llm", {}) or {}
+    fallback = DEFAULT_OPENROUTER_MODEL
+    if provider == "openai_oauth":
+        llm_cfg = llm_cfg.get("openai_oauth", {}) or {}
+        fallback = OAUTH_FALLBACK_MODEL
+    return {
+        key: str(llm_cfg.get(f"{key}_model") or "").strip() or fallback
+        for key in ("default", "fast", "deep", "lite")
+    }
 
 
 def _get_token_path() -> Path:
@@ -169,6 +186,7 @@ async def settings_page(request: Request):
     return templates.TemplateResponse(request, "settings/index.html", {
         "request": request,
         "provider": provider,
+        "models": _get_model_display(provider),
         "token_status": token_status,
         "flow": _active_flow,
     })
@@ -185,6 +203,7 @@ async def switch_provider(request: Request):
         return templates.TemplateResponse(request, "settings/_provider_status.html", {
             "request": request,
             "provider": "openrouter",
+            "models": _get_model_display("openrouter"),
             "token_status": _get_token_status(),
             "flow": _active_flow,
             "switched": True,
@@ -198,15 +217,18 @@ async def switch_provider(request: Request):
             return templates.TemplateResponse(request, "settings/_provider_status.html", {
                 "request": request,
                 "provider": "openai_oauth",
+                "models": _get_model_display("openai_oauth"),
                 "token_status": token_status,
                 "flow": _active_flow,
                 "switched": True,
             })
         else:
             # Need to authenticate first — show OAuth flow
+            current_provider = _get_current_provider()
             return templates.TemplateResponse(request, "settings/_provider_status.html", {
                 "request": request,
-                "provider": _get_current_provider(),
+                "provider": current_provider,
+                "models": _get_model_display(current_provider),
                 "token_status": token_status,
                 "flow": _active_flow,
                 "need_auth": True,

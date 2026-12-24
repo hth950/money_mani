@@ -40,21 +40,17 @@
         </button>
     </div>
 
-    {% if provider == 'openrouter' %}
+    {% if provider in ('openrouter', 'openai_oauth') %}
     <table>
-        <tr><td>Default 모델</td><td>google/gemini-3.1-pro-preview</td></tr>
-        <tr><td>Fast 모델</td><td>google/gemini-3-flash-preview</td></tr>
-        <tr><td>Lite 모델</td><td>google/gemini-3.1-flash-lite-preview</td></tr>
-    </table>
-    {% elif provider == 'openai_oauth' %}
-    <table>
+    {% if provider == 'openai_oauth' %}
         <tr><td>인증</td><td>OAuth (ChatGPT 계정)
             {% if token_status.valid %}<span style="color:green;"> 인증됨</span>
             {% else %}<span style="color:red;"> 미인증</span>{% endif %}
         </td></tr>
-        <tr><td>Default 모델</td><td>gpt-5.4-mini</td></tr>
-        <tr><td>Fast 모델</td><td>gpt-5.4-mini</td></tr>
-        <tr><td>Lite 모델</td><td>gpt-5.4-mini</td></tr>
+    {% endif %}
+    {% for label, key in (('Default', 'default'), ('Fast', 'fast'), ('Deep', 'deep'), ('Lite', 'lite')) %}
+        <tr><td>{{ label }} 모델</td><td>{{ models[key] }}</td></tr>
+    {% endfor %}
     </table>
     {% endif %}
 

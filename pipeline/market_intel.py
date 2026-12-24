@@ -6,9 +6,10 @@ import logging
 import sqlite3
 from datetime import datetime, timedelta, timezone
 
-from llm.client import create_llm_client
+from llm.client import DEEPSEEK_FLASH, create_llm_client
 from llm.prompts import MARKET_INTEL_PROMPT, MARKET_INTEL_US_PROMPT
 from llm.selection_experiment import attach_production_scan, capture_packet, utc_now
+from llm.selection_experiment_replay import parse_issues
 from market_data.fdr_fetcher import FDRFetcher
 from market_data.krx_fetcher import KRXFetcher
 from pipeline.web_search import WebSearcher
@@ -135,12 +136,15 @@ class MarketIntelScanner:
             search_results=search_text,
         )
         messages = [{"role": "user", "content": prompt}]
+        production_model = self.llm._resolve_model("lite")
+        # Allow room for reasoning without reducing the visible JSON budget.
+        max_tokens = 6144 if production_model == DEEPSEEK_FLASH else 4096
         packet_id = None
         try:
             packet_id = capture_packet(
                 captured_at=utc_now(), market=market, scan_type=scan_type, articles=search_results,
-                messages=messages, temperature=0.2, max_tokens=4096,
-                production_model=self.llm._resolve_model("lite"), detection_date=now.date(),
+                messages=messages, temperature=0.2, max_tokens=max_tokens,
+                production_model=production_model, detection_date=now.date(),
             )
         except (sqlite3.Error, OSError, TypeError, ValueError):
             logger.warning("Frozen market-intel packet could not be saved", exc_info=True)
@@ -149,7 +153,7 @@ class MarketIntelScanner:
                 messages=messages,
                 model="lite",
                 temperature=0.2,
-                max_tokens=4096,
+                max_tokens=max_tokens,
             )
         except Exception as e:
             logger.error(f"LLM call failed: {e}")
@@ -199,23 +203,18 @@ class MarketIntelScanner:
         return "\n\n".join(lines)
 
     def _parse_response(self, raw: str) -> list[dict] | None:
-        """Parse LLM response as JSON array."""
-        text = raw.strip()
-        if text.startswith("```"):
-            text = text.split("\n", 1)[1] if "\n" in text else text[3:]
-            if text.endswith("```"):
-                text = text[:-3].strip()
-            elif "```" in text:
-                text = text[:text.rfind("```")].strip()
-        try:
-            data = json.loads(text)
-            if isinstance(data, list):
-                return data
-            logger.error("LLM response is not a JSON array")
+        """Check the replay fields and the values used by ticker validation and SQLite."""
+        issues = parse_issues(raw)
+        if issues is None:
             return None
-        except json.JSONDecodeError as e:
-            logger.error(f"JSON parse error: {e}\nRaw: {text[:500]}")
-            return None
+        for issue in issues:
+            if issue.get("sentiment") not in ("positive", "negative", "neutral", "mixed"):
+                return None
+            if any(not isinstance(issue.get(key, ""), str) for key in ("summary", "source_info")):
+                return None
+            if any(not isinstance(link.get("name", ""), str) for link in issue["affected_tickers"]):
+                return None
+        return issues
 
     def _validate_tickers(self, issues: list[dict]) -> list[dict]:
         """Validate and fix ticker codes against KRX listings."""

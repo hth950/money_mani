@@ -5,12 +5,13 @@ from types import SimpleNamespace
 
 import pytest
 
+from llm.client import DEEPSEEK_FLASH
 from llm.selection_experiment import (
     BUDGET, FLASH, LITE, MODELS, ExperimentBlocked, ProviderBudget, capture_packet, cost_nanos,
     finish_attempt, read_experiment, reserve_pair,
 )
 from llm.selection_experiment_replay import replay_rank
-from llm.selection_experiment_report import build_report, review_worksheet
+from llm.selection_experiment_report import build_report, monthly_cost_summary, review_worksheet
 from llm.selection_experiment_runner import ExperimentClient, run_comparison
 from web.db import connection
 
@@ -159,7 +160,36 @@ def test_rank_replays_only_news_over_frozen_candidate_set():
         assert result["ranks"][method] == {"changed": True, "top1": {LITE: "AMD", FLASH: "NVDA"}}
 
 
-def test_live_scanner_freezes_exact_prompt_and_candidate_axes_before_inference(monkeypatch):
+def test_news_traffic_keeps_models_and_legacy_cost_estimates_separate():
+    cutoff = datetime(2026, 12, 24, tzinfo=timezone.utc)
+    with connection.get_db() as db:
+        db.executemany(
+            """INSERT INTO market_intel_scans(scan_time, scan_type, model_used, status, error_message, created_at)
+               VALUES ('10:00', ?, ?, ?, ?, ?)""",
+            [
+                ("us_midday", LITE, "success", None, "2026-12-01"),
+                ("us_midday", DEEPSEEK_FLASH, "success", None, "2026-12-22"),
+                ("us_midday", DEEPSEEK_FLASH, "failed", "JSON parse error", "2026-12-22"),
+                ("us_midday", DEEPSEEK_FLASH, "partial", None, "2026-12-23"),
+                ("us_midday", DEEPSEEK_FLASH, "failed", "No search results", "2026-12-23"),
+                ("us_midday", DEEPSEEK_FLASH, "success", None, "2026-12-25"),
+                ("us_midday", LITE, "success", None, "2026-11-01"),
+                ("midday", DEEPSEEK_FLASH, "success", None, "2026-12-23"),
+            ],
+        )
+        markets = monthly_cost_summary(db, cutoff)["markets"]
+    assert markets["US"]["observed_scans_last_30_days"] == 1
+    assert markets["US"]["production_models"] == [
+        {"model": DEEPSEEK_FLASH, "scans": 3, "succeeded": 1, "partial": 1, "failed": 1},
+        {"model": LITE, "scans": 1, "succeeded": 1, "partial": 0, "failed": 0},
+    ]
+    assert markets["KRX"]["observed_scans_last_30_days"] == 0
+    assert markets["KRX"]["production_models"][0]["scans"] == 1
+    assert markets["KRX"]["projected_flash_increment_usd"] is None
+
+
+@pytest.mark.parametrize("production_model,limit", [(LITE, 4096), (DEEPSEEK_FLASH, 6144)])
+def test_live_scanner_freezes_exact_prompt_and_candidate_axes_before_inference(monkeypatch, production_model, limit):
     from pipeline.market_intel import KST, MarketIntelScanner
     from pipeline.selection_shadow import ensure_shadow_schema
 
@@ -193,16 +223,38 @@ def test_live_scanner_freezes_exact_prompt_and_candidate_axes_before_inference(m
             frozen = json.loads(row["packet_json"])
             assert row["production_scan_id"] is None
             assert frozen["messages"] == kwargs["messages"]
+            assert frozen["production_model"] == production_model
+            assert frozen["max_tokens"] == kwargs["max_tokens"] == limit
+            assert kwargs["model"] == "lite"
             assert frozen["articles"] == [article]
             assert [candidate["ticker"] for candidate in frozen["rank"]["candidates"]] == ["AMD", "NVDA"]
             assert frozen["rank"]["candidates"][0]["features"]["sector_relative_strength"] == .01
         return json.dumps([{**_issue("AMD"), "sentiment": "positive"}])
 
     scanner = MarketIntelScanner.__new__(MarketIntelScanner)
-    scanner.llm = SimpleNamespace(chat=chat, _resolve_model=lambda _: LITE)
+    scanner.llm = SimpleNamespace(chat=chat, _resolve_model=lambda _: production_model)
     scanner.searcher = SimpleNamespace(multi_search=lambda *args, **kwargs: [article])
     monkeypatch.setattr(scanner, "_send_discord_alert", lambda *args: None)
     result = scanner.scan("us_midday")
     assert result["status"] == "success"
     with connection.get_db() as db:
         assert db.execute("SELECT production_scan_id FROM selection_intel_packets").fetchone()[0] == result["scan_id"]
+        assert db.execute("SELECT model_used FROM market_intel_scans").fetchone()[0] == production_model
+
+
+@pytest.mark.parametrize("bad_field", [
+    {"sentiment": "bullish"}, {"source_info": ["wire"]}, {"confidence": True},
+    {"affected_tickers": [{"ticker": "AMD", "name": None, "direction": "up"}]},
+])
+def test_malformed_news_is_recorded_as_failed_before_scoring_or_notification(monkeypatch, bad_field):
+    from pipeline.market_intel import MarketIntelScanner
+
+    scanner = MarketIntelScanner.__new__(MarketIntelScanner)
+    raw = json.dumps([{**_issue("AMD"), "sentiment": "positive", **bad_field}])
+    scanner.llm = SimpleNamespace(chat=lambda **kwargs: raw, _resolve_model=lambda _: DEEPSEEK_FLASH)
+    scanner.searcher = SimpleNamespace(multi_search=lambda *args, **kwargs: [{"title": "Earnings"}])
+    monkeypatch.setattr(scanner, "_send_discord_alert", lambda *args: pytest.fail("bad alert"))
+    assert scanner.scan("us_midday")["status"] == "failed"
+    with connection.get_db() as db:
+        assert db.execute("SELECT COUNT(*) FROM market_intel_issues").fetchone()[0] == 0
+        assert db.execute("SELECT discord_sent FROM market_intel_scans").fetchone()[0] == 0

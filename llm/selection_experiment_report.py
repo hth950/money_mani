@@ -115,14 +115,24 @@ def monthly_cost_summary(db, as_of):
     cutoff = as_of.isoformat() if isinstance(as_of, datetime) else as_of
     names = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
     traffic = {}
+    production = defaultdict(list)
     if "market_intel_scans" in names:
-        traffic = dict(db.execute(
-            """SELECT CASE WHEN scan_type GLOB 'us_*' THEN 'US' ELSE 'KRX' END AS market, COUNT(*) AS scans
-               FROM market_intel_scans WHERE model_used = ?
-                 AND julianday(created_at) BETWEEN julianday(?) - 30 AND julianday(?)
+        for market, model, scans, succeeded, partial, failed in db.execute(
+            """SELECT CASE WHEN scan_type GLOB 'us_*' THEN 'US' ELSE 'KRX' END AS market,
+                      model_used, COUNT(*), SUM(status = 'success'), SUM(status = 'partial'), SUM(status = 'failed')
+               FROM market_intel_scans
+               WHERE julianday(created_at) BETWEEN julianday(?) - 30 AND julianday(?)
+                 AND COALESCE(model_used, '') <> ''
                  AND COALESCE(error_message, '') <> 'No search results'
-               GROUP BY market""", (LITE, cutoff, cutoff),
-        ).fetchall())
+               GROUP BY market, model_used ORDER BY MAX(julianday(created_at)) DESC, model_used""",
+            (cutoff, cutoff),
+        ):
+            production[market].append({
+                "model": model, "scans": scans, "succeeded": succeeded, "partial": partial, "failed": failed,
+            })
+            # Historical Gemini projections apply only to the old Lite traffic.
+            if model == LITE:
+                traffic[market] = scans
     costs = defaultdict(list)
     if {"selection_intel_attempts", "selection_intel_packets"}.issubset(names):
         for market, lite, flash in db.execute(
@@ -134,7 +144,10 @@ def monthly_cost_summary(db, as_of):
             (LITE, FLASH, cutoff, cutoff),
         ):
             costs[market].append({LITE: lite, FLASH: flash})
-    return _monthly(costs, traffic)
+    summary = _monthly(costs, traffic)
+    for market, row in summary["markets"].items():
+        row["production_models"] = production[market]
+    return summary
 
 
 def _monthly(costs, traffic):

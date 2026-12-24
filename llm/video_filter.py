@@ -1,7 +1,7 @@
 """Video quality filter using LLM evaluation."""
 
 import json
-from llm.client import BaseLLMClient, create_llm_client
+from llm.client import BaseLLMClient, InvalidCompletionError, create_llm_client
 from llm.prompts import VIDEO_FILTER_PROMPT
 
 
@@ -31,13 +31,15 @@ class VideoFilter:
                 if raw.startswith("json"):
                     raw = raw[4:]
             result = json.loads(raw)
+            if not isinstance(result, dict):
+                raise ValueError("Expected a video score object")
             return {
                 **video,
                 "quality_score": int(result.get("quality_score", 5)),
                 "is_clickbait": bool(result.get("is_clickbait", False)),
                 "filter_reason": result.get("reason", ""),
             }
-        except (json.JSONDecodeError, KeyError, ValueError):
+        except (InvalidCompletionError, KeyError, TypeError, ValueError, OverflowError):
             # Default to mid-score on parse failure
             return {**video, "quality_score": 5, "is_clickbait": False, "filter_reason": "parse_error"}
 

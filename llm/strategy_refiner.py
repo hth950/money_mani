@@ -1,7 +1,7 @@
 """LLM-based strategy refiner: raw text -> structured strategy dicts."""
 
 import json
-from llm.client import BaseLLMClient, create_llm_client
+from llm.client import BaseLLMClient, InvalidCompletionError, create_llm_client
 from llm.prompts import STRATEGY_REFINE_PROMPT, STRATEGY_VALIDATE_PROMPT
 
 
@@ -36,13 +36,13 @@ class StrategyRefiner:
             raw = self._client.chat(
                 [{"role": "user", "content": prompt}],
                 model="default",
-                max_tokens=4096,
+                max_tokens=self._client.completion_budget("default", 4096, 8192),
             )
             result = self._parse_json(raw)
             if isinstance(result, list):
                 return result
             return []
-        except (json.JSONDecodeError, KeyError, ValueError):
+        except (InvalidCompletionError, KeyError, ValueError):
             return []
 
     def validate(self, strategy_dict: dict) -> dict:
@@ -60,13 +60,15 @@ class StrategyRefiner:
             raw = self._client.chat(
                 [{"role": "user", "content": prompt}],
                 model="default",
-                max_tokens=1024,
+                max_tokens=self._client.completion_budget("default", 1024, 4096),
             )
             result = self._parse_json(raw)
+            if not isinstance(result, dict):
+                raise ValueError("Expected a strategy validation object")
             return {
                 "is_codeable": bool(result.get("is_codeable", False)),
                 "issues": result.get("issues", []),
                 "refined_rules": result.get("refined_rules", {}),
             }
-        except (json.JSONDecodeError, KeyError, ValueError):
+        except (InvalidCompletionError, KeyError, ValueError):
             return {"is_codeable": False, "issues": ["LLM response parse error"], "refined_rules": {}}

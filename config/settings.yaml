@@ -67,10 +67,10 @@ pipeline:
 llm:
   provider: "openrouter"  # "openrouter" | "openai_oauth"
   api_key: "${OPENROUTER_KEY}"
-  default_model: "google/gemini-3.1-pro-preview"
-  fast_model: "google/gemini-3-flash-preview"
-  deep_model: "google/gemini-3.1-pro-preview"
-  lite_model: "google/gemini-3.1-flash-lite-preview"
+  default_model: "deepseek/deepseek-v4.1-flash-1214"
+  fast_model: "deepseek/deepseek-v4.1-flash-1214"
+  deep_model: "deepseek/deepseek-v4.1-flash-1214"
+  lite_model: "deepseek/deepseek-v4.1-flash-1214"
   max_tokens: 4096
   temperature: 0.3
   openai_oauth:

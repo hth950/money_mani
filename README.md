@@ -241,11 +241,11 @@ AI(LLM)가 뉴스·공시·시황 텍스트를 분석하여 **종목별 감성 �
     ↓
 Naver 검색 API로 최신 뉴스 수집
     ↓
-LLM(Gemini)이 각 뉴스를 읽고:
+OpenRouter의 뉴스 모델이 기사 묶음을 분석
   - 관련 종목 추출
   - 감성 판단 (POSITIVE/NEGATIVE/NEUTRAL)
-  - impact_score (0~1), confidence (0~1)
-  - category (earnings / regulation / macro / technical ...)
+  - confidence (0~1)
+  - category (earnings / policy / sector / global / event / supply_demand)
     ↓
 DB(market_intel_issues) 저장
     ↓
@@ -256,6 +256,20 @@ DB(market_intel_issues) 저장
     ↓
   Intel Score 0.0~1.0 반환
 ```
+
+### 운영 모델과 추론 설정
+
+OpenRouter의 기본 모델은 [DeepSeek V4.1 Flash 1214](https://openrouter.ai/deepseek/deepseek-v4.1-flash-1214)입니다. `/settings`에서 실제 설정을 확인할 수 있습니다. 기존 서버는 배포할 때 공유 설정을 유지하므로 `llm` 아래의 `default_model`, `fast_model`, `deep_model`, `lite_model`을 함께 확인합니다.
+
+| 작업 | 추론 강도 |
+|---|---|
+| 국내·미국 뉴스 분석, 백테스트 해석 | 낮음 |
+| 커뮤니티 심리, 종목 요약, 영상 선별, 연결 테스트 | 끔 |
+| 전략 발굴·정리·검증 | 높음 |
+
+이 모델은 [OpenRouter의 공급자 선택 설정](https://openrouter.ai/docs/guides/routing/provider-selection)으로 입력 100만 토큰당 0.08달러, 출력 100만 토큰당 0.30달러 이하의 공급자를 가격순으로 사용합니다. 별도 요청 수수료는 허용하지 않습니다. 조건을 만족하는 공급자가 없으면 해당 호출을 실패로 기록합니다. [추론 토큰](https://openrouter.ai/docs/guides/best-practices/reasoning-tokens)도 출력 한도에 포함됩니다. 뉴스는 추론을 포함해 최대 6,144토큰을 요청하며, 응답이 잘리거나 필수 형식이 깨지면 점수에 반영하지 않습니다.
+
+`/validation`에서 최근 30일간 시장별 뉴스 스캔 결과를 모델별로 확인할 수 있습니다. 처리 성공 여부와 투자 성과는 따로 해석합니다.
 
 ### 정확도 피드백 루프
 - 인텔 시그널 후 실제 주가 변동을 `IntelPriceTracker`가 추적 (매일 16:00)
@@ -400,7 +414,7 @@ python scripts/evaluate_selection.py --db research.db --market US
 python scripts/compare_intel_models.py
 ```
 
-마지막 명령은 저장된 뉴스 실험의 결과를 조회합니다. 같은 기사 묶음으로 Flash Lite와 Flash를 유료 비교하려면 운영 키와 분리한 `OPENROUTER_EXPERIMENT_KEY`를 실험 실행 환경에 지정합니다. 일회성 USD 8 한도에서 `--run --stage calibration`으로 20쌍을 측정한 뒤 `--run --stage holdout`으로 후속 표본을 평가합니다. `--review`로 종목 연결·중복·방향 근거를 검토할 입력을 내보낼 수 있습니다. 스케줄러의 실험 작업은 입력만 보존하며 유료 모델 비교는 명령 실행 시에만 시작됩니다.
+마지막 명령은 기존 Gemini Flash Lite와 Flash 비교 실험을 조회합니다. `--review`로 종목 연결·중복·방향 근거를 검토할 입력을 내보낼 수 있습니다. 이 실험은 과거 Flash Lite로 처리한 기사 묶음만 대상으로 하며 별도 키와 명시적인 `--run`이 필요합니다. 운영 스케줄러는 DeepSeek로 처리한 입력을 보존하고 Gemini 비교 호출은 실행하지 않습니다.
 
 ## 10. 데이터 소스 & 캐시 전략
 

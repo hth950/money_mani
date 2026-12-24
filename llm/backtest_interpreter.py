@@ -25,6 +25,6 @@ class BacktestInterpreter:
         prompt = BACKTEST_INTERPRET_PROMPT.format(metrics=metrics_text)
         return self._client.chat(
             [{"role": "user", "content": prompt}],
-            model="fast",
-            max_tokens=1024,
+            model="backtest",
+            max_tokens=self._client.completion_budget("backtest", 1024, 3072),
         )

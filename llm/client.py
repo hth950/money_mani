@@ -1,10 +1,30 @@
 """LLM client abstraction with OpenRouter implementation and provider factory."""
 
+import logging
 import time
 from abc import ABC, abstractmethod
 
 import requests
 from utils.config_loader import load_config, get_env
+
+logger = logging.getLogger("money_mani.llm.openrouter")
+
+DEEPSEEK_FLASH = "deepseek/deepseek-v4.1-flash-1214"
+DEEPSEEK_CANONICAL_SLUG = "deepseek/deepseek-v4.1-flash-20261214"
+DEFAULT_OPENROUTER_MODEL = DEEPSEEK_FLASH
+
+# Preserve each task's configured model alias for other providers.
+TASK_ALIASES = {"sentiment": "lite", "backtest": "fast"}
+DEEPSEEK_EFFORT = {"fast": "none", "sentiment": "none", "lite": "low", "backtest": "low"}
+
+
+class InvalidCompletionError(RuntimeError):
+    """The provider replied, but the answer cannot be used for this task."""
+
+
+def openrouter_model(config: dict, alias: str) -> str:
+    """Read the same effective model in the client and the settings page."""
+    return str(config.get(f"{alias}_model") or "").strip() or DEFAULT_OPENROUTER_MODEL
 
 
 class BaseLLMClient(ABC):
@@ -19,6 +39,7 @@ class BaseLLMClient(ABC):
         self._temperature = self._llm_cfg.get("temperature", 0.3)
 
     def _resolve_model(self, model: str | None) -> str:
+        model = TASK_ALIASES.get(model, model)
         if model is None or model == "default":
             return self._default_model
         if model == "fast":
@@ -28,6 +49,10 @@ class BaseLLMClient(ABC):
         if model == "lite":
             return self._lite_model
         return model
+
+    def completion_budget(self, model: str, standard: int, deepseek: int) -> int:
+        """Give the pinned reasoning model room to think, preserving other limits."""
+        return deepseek if self._resolve_model(model) == DEEPSEEK_FLASH else standard
 
     @abstractmethod
     def chat(
@@ -51,10 +76,10 @@ class OpenRouterClient(BaseLLMClient):
         if not api_key:
             raise ValueError("OPENROUTER_KEY not found in config or environment")
         self._api_key = api_key
-        self._default_model = self._llm_cfg.get("default_model", "anthropic/claude-sonnet-4")
-        self._fast_model = self._llm_cfg.get("fast_model", "anthropic/claude-haiku-4")
-        self._deep_model = self._llm_cfg.get("deep_model", "anthropic/claude-opus-4")
-        self._lite_model = self._llm_cfg.get("lite_model", "anthropic/claude-haiku-4")
+        self._default_model = openrouter_model(self._llm_cfg, "default")
+        self._fast_model = openrouter_model(self._llm_cfg, "fast")
+        self._deep_model = openrouter_model(self._llm_cfg, "deep")
+        self._lite_model = openrouter_model(self._llm_cfg, "lite")
         self._headers = {
             "Authorization": f"Bearer {self._api_key}",
             "Content-Type": "application/json",
@@ -71,9 +96,9 @@ class OpenRouterClient(BaseLLMClient):
 
         Args:
             messages: List of {role, content} dicts.
-            model: Model alias ("fast", "deep", "default", "lite") or full model ID.
+            model: Model alias, task ("sentiment", "backtest") or full model ID.
             temperature: Sampling temperature. Defaults to config value.
-            max_tokens: Max output tokens. Defaults to config value.
+            max_tokens: Max completion tokens including reasoning.
 
         Returns:
             Assistant response as a string.
@@ -87,6 +112,14 @@ class OpenRouterClient(BaseLLMClient):
             "temperature": temperature if temperature is not None else self._temperature,
             "max_tokens": max_tokens if max_tokens is not None else self._max_tokens,
         }
+        if payload["model"] == DEEPSEEK_FLASH:
+            payload["reasoning"] = {"effort": DEEPSEEK_EFFORT.get(model, "high"), "exclude": True}
+            payload["provider"] = {
+                "sort": "price",
+                "require_parameters": True,
+                # USD per million tokens, with no per-request fee.
+                "max_price": {"prompt": 0.08, "completion": 0.30, "request": 0},
+            }
 
         last_error = None
         for attempt in range(self.MAX_RETRIES):
@@ -95,22 +128,49 @@ class OpenRouterClient(BaseLLMClient):
                     self.BASE_URL,
                     headers=self._headers,
                     json=payload,
-                    timeout=60,
+                    timeout=(10, 120) if "reasoning" in payload else 60,
                 )
-                if resp.status_code in (429, 500, 502, 503, 504):
-                    wait = 2 ** attempt
-                    last_error = f"HTTP {resp.status_code}: {resp.text[:200]}"
-                    time.sleep(wait)
-                    continue
-                resp.raise_for_status()
-                data = resp.json()
-                return data["choices"][0]["message"]["content"]
+                if resp.status_code == 200:
+                    try:
+                        data = resp.json()
+                    except ValueError:
+                        raise InvalidCompletionError("OpenRouter returned invalid JSON") from None
+                    return self._read_completion(data, payload)
+                last_error = f"HTTP {resp.status_code}"
+                if resp.status_code not in (429, 500, 502, 503, 504):
+                    raise RuntimeError(f"OpenRouter request failed: {last_error}")
             except requests.exceptions.RequestException as exc:
-                last_error = str(exc)
-                if attempt < self.MAX_RETRIES - 1:
-                    time.sleep(2 ** attempt)
+                last_error = type(exc).__name__
+            if attempt < self.MAX_RETRIES - 1:
+                time.sleep(2 ** attempt)
 
-        raise RuntimeError(f"OpenRouter request failed after {self.MAX_RETRIES} retries: {last_error}")
+        raise RuntimeError(f"OpenRouter request failed after {self.MAX_RETRIES} attempts: {last_error}")
+
+    @staticmethod
+    def _read_completion(data: dict, payload: dict) -> str:
+        """Never pass partial JSON or a reasoning-only answer to a scorer."""
+        if not isinstance(data, dict) or data.get("error"):
+            raise InvalidCompletionError("OpenRouter returned an error response")
+        if payload["model"] == DEEPSEEK_FLASH and data.get("model") not in (DEEPSEEK_FLASH, DEEPSEEK_CANONICAL_SLUG):
+            raise InvalidCompletionError("OpenRouter returned an unexpected model")
+        choices = data.get("choices")
+        if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
+            raise InvalidCompletionError("OpenRouter returned no choices")
+        choice = choices[0]
+        if choice.get("error") or choice.get("finish_reason") != "stop":
+            raise InvalidCompletionError("OpenRouter returned an incomplete completion")
+        message = choice.get("message")
+        content = message.get("content") if isinstance(message, dict) else None
+        if not isinstance(content, str) or not content.strip():
+            raise InvalidCompletionError("OpenRouter returned no visible text")
+        usage = data.get("usage") or {}
+        if isinstance(usage, dict):
+            logger.info(
+                "OpenRouter model=%s provider=%s effort=%s prompt_tokens=%s completion_tokens=%s cost_usd=%s",
+                payload["model"], data.get("provider"), payload.get("reasoning", {}).get("effort"),
+                usage.get("prompt_tokens"), usage.get("completion_tokens"), usage.get("cost"),
+            )
+        return content
 
 
 def create_llm_client() -> BaseLLMClient:

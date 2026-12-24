@@ -124,7 +124,7 @@ class CommunitySentimentCollector:
             return []
 
     def _analyze_sentiment(self, titles: list[str]) -> tuple[float, str]:
-        """Use Gemini flash-lite to analyze sentiment of post titles.
+        """Analyze sentiment of post titles with the configured model.
 
         Returns (score, comment) tuple.
         """
@@ -137,7 +137,7 @@ class CommunitySentimentCollector:
             prompt = COMMUNITY_SENTIMENT_PROMPT.format(titles=titles_text)
             response = llm.chat(
                 messages=[{"role": "user", "content": prompt}],
-                model="lite",
+                model="sentiment",
                 temperature=0.1,
                 max_tokens=80,
             )
