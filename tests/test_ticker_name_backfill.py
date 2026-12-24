@@ -72,7 +72,7 @@ def test_actions_resolve_unique_krx_name_and_backfill_allowlisted_tables(
         return "SK이터닉스"
 
     monkeypatch.setattr(KRXFetcher, "get_ticker_name", fake_name)
-    actions = SignalService().get_actions()
+    actions = SignalService()._legacy_actions()
     by_ticker = {row["ticker"]: row for row in actions}
 
     assert by_ticker["475150"]["ticker_name"] == "SK이터닉스"
@@ -115,8 +115,8 @@ def test_failed_krx_name_resolution_is_cached_and_keeps_numeric_name(
         return ticker
 
     monkeypatch.setattr(KRXFetcher, "get_ticker_name", unresolved)
-    first = SignalService().get_actions()
-    second = SignalService().get_actions()
+    first = SignalService()._legacy_actions()
+    second = SignalService()._legacy_actions()
 
     assert first[0]["ticker_name"] == "185750"
     assert second[0]["ticker_name"] == "185750"

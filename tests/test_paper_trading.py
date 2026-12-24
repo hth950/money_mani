@@ -86,6 +86,11 @@ class CapturingExitScorer:
 
 @pytest.fixture
 def paper_db(tmp_path, monkeypatch):
+    # Reconstruct pre-lock receipts to retain coverage of fill accounting,
+    # stale acknowledgements, fees and partial exits. The live lock is tested
+    # independently, including replay of these immutable historical receipts.
+    monkeypatch.setattr(PaperTradingService, "_require_entry_allowed", staticmethod(lambda: None))
+    monkeypatch.setattr(SignalService, "get_actions", SignalService._legacy_actions)
     db_path = tmp_path / "paper.db"
     monkeypatch.setattr(connection, "DB_PATH", db_path)
     connection.init_db()

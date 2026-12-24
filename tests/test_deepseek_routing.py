@@ -95,20 +95,20 @@ def test_summary_video_and_trend_workflows_use_expected_effort(router, monkeypat
     from pipeline.trend_scanner import TrendScanner
     from web.services import signal_service
 
-    monkeypatch.setattr(signal_service, "_summary_cache", {})
     service = signal_service.SignalService()
     monkeypatch.setattr(service, "get_actions", lambda **kwargs: [])
     router.responses.extend((200, completion(text, model=api.DEEPSEEK_CANONICAL_SLUG)) for text in (
-        "요약", '{"quality_score": 8}', '[{"sector": "IT"}]', '["IT"]',
+        '{"quality_score": 8}', '[{"sector": "IT"}]', '["IT"]',
     ))
-    assert service.get_signal_summary("AMD", "US")["summary"] == "요약"
+    assert "없습니다" in service.get_signal_summary("AMD", "US")["summary"]
+    assert not router.calls
     assert VideoFilter().filter_videos([{"title": "IT"}])[0]["quality_score"] == 8
     scanner = TrendScanner.__new__(TrendScanner)
     scanner.scraper = SimpleNamespace(search=lambda *args, **kwargs: [{"id": "a", "title": "IT"}])
     scanner.llm = api.OpenRouterClient()
     assert scanner.generate_queries(scanner.scan_trends()) == ["IT"]
     assert [(c["reasoning"]["effort"], c["max_tokens"]) for c in router.calls] == [
-        ("none", 300), ("none", 256), ("high", 4096), ("high", 4096),
+        ("none", 256), ("high", 4096), ("high", 4096),
     ]
 
 

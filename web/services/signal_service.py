@@ -35,9 +35,10 @@ class SignalService:
         with get_db() as db:
             existing = db.execute(
                 """SELECT id FROM signals
-                   WHERE strategy_name = ? AND ticker = ? AND signal_type = ?
+                   WHERE strategy_name = ? AND ticker = ? AND signal_type = ? AND market = ?
                      AND date(detected_at) = date('now')""",
-                (signal_info.get("strategy_name", ""), signal_info["ticker"], signal_info["signal_type"]),
+                (signal_info.get("strategy_name", ""), signal_info["ticker"], signal_info["signal_type"],
+                 signal_info.get("market", "KRX")),
             ).fetchone()
             if existing:
                 logger.debug(f"Signal already exists today: {signal_info.get('strategy_name')}/{signal_info['ticker']}")
@@ -157,30 +158,15 @@ class SignalService:
                 logger.warning("Ticker-name ledger backfill failed: %s", exc)
         return resolved
 
-    def get_actions(
-        self, days: int = 7, *, include_paper_risk: bool = False
-    ) -> list[dict]:
-        """Return latest scoring-based actions per ticker for the trading dashboard.
+    def get_actions(self, days: int = 7, *, include_paper_risk: bool = False) -> list[dict]:
+        """Only frozen swing observations are visible to current clients."""
+        from web.services.swing_store import latest_actions
+        return latest_actions()
 
-        Queries scoring_results for the latest scan_date (same as /scoring page).
-        signal_id is NULL for BLOCKED decisions, so we derive action from composite_score.
-        Returns one entry per ticker.
-
-        The signals dashboard is a production recommendation surface, so paper
-        trades do not alter its tier, risk, or signed snapshot by default.
-        Paper-order flows opt in to the isolated paper ledger when they need to
-        assess the risk of an additional simulated purchase.
-        """
+    def _legacy_actions(self, days: int = 7, *, include_paper_risk: bool = False) -> list[dict]:
+        """Reconstruct archival risk snapshots for historical ledger replay only."""
         import json as _json
         with get_db() as db:
-            # Use latest scan_date (same as scoring page) for consistency
-            latest = db.execute(
-                "SELECT MAX(scan_date) FROM scoring_results WHERE source != 'backfill'"
-            ).fetchone()
-            scan_date = latest[0] if latest and latest[0] else None
-            if not scan_date:
-                return []
-
             rows = db.execute(
                 """
                 SELECT
@@ -204,17 +190,18 @@ class SignalService:
                 FROM scoring_results sr
                 LEFT JOIN (
                     SELECT
-                        ticker,
+                        market,ticker,
                         'open' AS position_status,
                         AVG(pnl_pct) AS pnl_pct
                     FROM positions
                     WHERE status = 'open'
-                    GROUP BY ticker
-                ) p ON sr.ticker = p.ticker
-                WHERE sr.scan_date = ? AND sr.source != 'backfill'
+                    GROUP BY market,ticker
+                ) p ON sr.ticker=p.ticker AND sr.market=p.market
+                WHERE sr.source!='backfill' AND sr.scan_date=(
+                    SELECT MAX(x.scan_date) FROM scoring_results x
+                    WHERE x.market=sr.market AND x.source!='backfill')
                 ORDER BY sr.composite_score DESC
                 """,
-                (scan_date,),
             ).fetchall()
             portfolio_state_rows = self._portfolio_state_rows(
                 db, include_paper_risk=include_paper_risk
@@ -625,10 +612,10 @@ class SignalService:
                        sr.composite_score, sr.scan_date,
                        p.entry_price, p.entry_date, p.pnl_pct
                 FROM scoring_results sr
-                JOIN positions p ON sr.ticker = p.ticker AND p.status = 'open'
+                JOIN positions p ON sr.ticker=p.ticker AND sr.market=p.market AND p.status = 'open'
                 WHERE sr.exit_score IS NOT NULL
                   AND sr.scan_date = (
-                      SELECT MAX(scan_date) FROM scoring_results WHERE ticker = sr.ticker
+                      SELECT MAX(scan_date) FROM scoring_results WHERE ticker=sr.ticker AND market=sr.market
                   )
                 ORDER BY sr.exit_score ASC
                 """
@@ -636,49 +623,12 @@ class SignalService:
         return [dict(r) for r in rows]
 
     def get_signal_summary(self, ticker: str, market: str) -> dict:
-        """Generate an AI-powered plain-language summary for a ticker's current signals.
-
-        Uses a module-level TTL cache (5 min) to avoid repeated LLM calls.
-        Returns {"ticker": str, "summary": str, "generated_at": float}.
-        """
-        cache_key = f"{ticker}:{market}"
-        now = time.time()
-        cached = _summary_cache.get(cache_key)
-        if cached and now - cached["generated_at"] < 300:
-            return cached
-
-        # Gather context
-        actions = self.get_actions(days=7)
-        item = next((a for a in actions if a["ticker"] == ticker), None)
-
-        try:
-            from llm.prompts import SIGNAL_SUMMARY_PROMPT
-            from llm.client import OpenRouterClient
-            breakdown = item.get("score_breakdown", {}) if item else {}
-            composite = item.get("composite_score", 0.0) if item else 0.0
-            action = item.get("action", "WATCH") if item else "WATCH"
-            prompt = SIGNAL_SUMMARY_PROMPT.format(
-                ticker=ticker,
-                market=market,
-                action=action,
-                composite_score=f"{composite:.2f}",
-                score_breakdown=json.dumps(breakdown, ensure_ascii=False),
-            )
-            client = OpenRouterClient()
-            summary_text = client.chat(
-                messages=[{"role": "user", "content": prompt}],
-                model="fast",
-                max_tokens=300,
-                temperature=0.3,
-            )
-        except Exception as e:
-            logger.warning(f"Signal summary LLM failed for {ticker}: {e}")
-            summary_text = f"{ticker} 신호 요약을 생성할 수 없습니다."
-
-        result = {"ticker": ticker, "summary": summary_text, "generated_at": now}
-        _summary_cache[cache_key] = result
-        return result
-
-
-# Module-level summary cache: {cache_key: {ticker, summary, generated_at}}
-_summary_cache: dict = {}
+        """Only describe the last in-session snapshot, without an extra model call."""
+        item = next((row for row in self.get_actions()
+                     if row["ticker"] == ticker and row["market"] == market), None)
+        return {
+            "ticker": ticker, "market": market,
+            "summary": item["reason"] if item else "현재 유효한 관찰 기록이 없습니다.",
+            "decided_at": item["decided_at"] if item else None,
+            "generated_at": time.time(),
+        }

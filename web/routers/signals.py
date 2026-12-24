@@ -26,5 +26,5 @@ async def get_exit_scores():
 
 @router.get("/summary/{ticker}")
 async def get_signal_summary(ticker: str, market: str = "KRX"):
-    """Return AI-generated plain-language summary for a ticker's current signals."""
+    """Explain the active frozen decision without calling a model."""
     return service.get_signal_summary(ticker, market)

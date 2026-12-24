@@ -65,7 +65,7 @@ def test_actions_expose_two_axis_contract_and_upgrade_conditions(isolated_db):
     _seed("EARLY", 0.59, 40, "EARLY_WATCH")
     _seed("NOQUOTE", 0.71, None, "UNAVAILABLE", hard_block_reason="시세 없음")
 
-    actions = {item["ticker"]: item for item in SignalService().get_actions()}
+    actions = {item["ticker"]: item for item in SignalService()._legacy_actions()}
 
     assert actions["READY"]["action"] == "BUY"
     assert actions["COND"]["action"] == "BUY_CONDITIONAL"
@@ -131,7 +131,7 @@ def test_legacy_watch_at_55_to_64_is_promoted_to_early_watch(isolated_db):
             """
         )
 
-    action = SignalService().get_actions()[0]
+    action = SignalService()._legacy_actions()[0]
     assert action["recommendation_tier"] == "EARLY_WATCH"
     assert action["action"] == "WATCH"
     assert len(action["risk_snapshot_hash"]) == 64
@@ -174,7 +174,7 @@ def test_live_recalculation_preserves_stored_volatility_inputs(isolated_db):
             ),
         )
 
-    action = SignalService().get_actions()[0]
+    action = SignalService()._legacy_actions()[0]
     inputs = action["risk_breakdown"]["volatility"]["inputs"]
     assert inputs["atr_pct"] == pytest.approx(0.08)
     assert inputs["volatility_percentile"] == pytest.approx(90.0)
@@ -225,7 +225,7 @@ def test_paper_position_does_not_change_dashboard_recommendation(
             (json.dumps(breakdown), json.dumps(scores)),
         )
 
-    before = SignalService().get_actions()[0]
+    before = SignalService()._legacy_actions()[0]
     assert before["recommendation_tier"] == "BUY_READY"
 
     with connection.get_db() as db:
@@ -238,8 +238,8 @@ def test_paper_position_does_not_change_dashboard_recommendation(
             """
         )
 
-    display = SignalService().get_actions()[0]
-    order_risk = SignalService().get_actions(
+    display = SignalService()._legacy_actions()[0]
+    order_risk = SignalService()._legacy_actions(
         include_paper_risk=True
     )[0]
 

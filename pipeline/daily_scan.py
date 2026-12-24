@@ -189,9 +189,6 @@ class DailyScan:
         # Get strategies: all validated if USE_ALL_STRATEGIES, else top N ranked
         strategies = self._get_top_strategies()
         if not strategies:
-            strategies = self.registry.get_validated()
-            logger.info(f"Fallback to all validated strategies: {len(strategies)}")
-        if not strategies:
             logger.warning("No validated strategies found.")
             return {
                 "date": str(today),
@@ -552,25 +549,21 @@ class DailyScan:
         """Apply multi-layer scoring to ensemble signals.
 
         Returns every scored cohort, including SKIP, for decision auditing.
-        Falls back to original signals if scoring fails or is disabled.
+        Unscored rows remain auditable and cannot pass the gate.
         """
         try:
             from scoring.multi_layer_scorer import MultiLayerScorer
             scorer = MultiLayerScorer()
 
             if not scorer.enabled:
-                logger.info("Multi-layer scoring disabled, using consensus only")
-                return ensemble_signals
+                raise RuntimeError("multi-layer scoring disabled")
 
-            # Build combined OHLCV lookup {ticker: df} across both markets
-            all_ohlcv = {}
-            all_ohlcv.update(self._last_krx_ohlcv)
-            all_ohlcv.update(self._last_us_ohlcv)
+            markets = {"KRX": self._last_krx_ohlcv, "US": self._last_us_ohlcv}
 
             scored_signals = []
             for sig in ensemble_signals:
                 try:
-                    ohlcv_df = all_ohlcv.get(sig["ticker"])
+                    ohlcv_df = markets[sig.get("market", "KRX")].get(sig["ticker"])
                     result = scorer.score(
                         ticker=sig["ticker"],
                         market=sig.get("market", "KRX"),
@@ -586,6 +579,8 @@ class DailyScan:
                     sig["score_breakdown"] = result["scores"]
                     sig["score_details"] = result["details"]
                     sig["score_weights"] = result["weights"]
+                    if result.get("failed_axes"):
+                        sig["hard_block_reason"] = "수집 실패 " + ", ".join(result["failed_axes"])
 
                     # Preserve every scored cohort for append-only decision
                     # evidence. The caller separates SKIP before alerts.
@@ -596,8 +591,8 @@ class DailyScan:
                 except Exception as e:
                     logger.warning(f"Scoring failed for {sig['ticker']}, keeping signal: {e}")
                     sig["composite_score"] = None
-                    sig["score_decision"] = "FALLBACK"
-                    sig["opportunity_decision"] = "FALLBACK"
+                    sig.update(score_decision="BLOCKED", opportunity_decision="UNAVAILABLE",
+                               hard_block_reason="점수 계산 실패")
                     scored_signals.append(sig)
 
             execute_count = sum(1 for s in scored_signals if s.get("score_decision") == "EXECUTE")
@@ -608,11 +603,11 @@ class DailyScan:
 
             return scored_signals
 
-        except ImportError:
-            logger.warning("scoring module not available, using consensus only")
-            return ensemble_signals
-        except Exception as e:
-            logger.error(f"Multi-layer scoring error, falling back: {e}")
+        except Exception:
+            logger.exception("Multi-layer scoring unavailable")
+            for sig in ensemble_signals:
+                sig.update(score_decision="BLOCKED", opportunity_decision="UNAVAILABLE",
+                           hard_block_reason="점수 계산 실패")
             return ensemble_signals
 
     def _apply_risk_gate(self, ensemble_signals: list[dict]) -> tuple[list[dict], list[dict]]:
@@ -703,6 +698,8 @@ class DailyScan:
                     sector=sector,
                     legacy_soft_reason=legacy_soft_reason,
                 )
+                if sig.get("signal_type") == "SELL":
+                    risk_snapshot["recommendation_tier"] = "EXIT_REVIEW"
                 sig.update(risk_snapshot)
                 hard_block = risk_snapshot.get("hard_block_reason")
                 if hard_block:
@@ -717,12 +714,12 @@ class DailyScan:
                 logger.info("Entry risk: %d hard-blocked, %d available", len(blocked_list), len(passed))
             return passed, blocked_list
 
-        except ImportError:
-            logger.warning("risk_manager module not available, skipping risk gate")
-            return ensemble_signals, []
-        except Exception as e:
-            logger.error(f"Risk gate error, passing all: {e}")
-            return ensemble_signals, []
+        except Exception:
+            logger.exception("Entry risk unavailable")
+            for sig in ensemble_signals:
+                sig.update(score_decision="BLOCKED", recommendation_tier="UNAVAILABLE",
+                           hard_block_reason="위험 평가 실패", block_reason="위험 평가 실패")
+            return [], ensemble_signals
 
     @staticmethod
     def _portfolio_policy_warnings(manager, positions: list[dict], ticker: str,
@@ -800,6 +797,11 @@ class DailyScan:
         data_quality = {
             "score_available": sig.get("composite_score") is not None,
             "score_details_available": bool(details),
+            "fundamentals_available": (details.get("fundamental") or {}).get("data_status") == "available",
+            "intel_available": (details.get("intel") or {}).get("data_status") == "available",
+            "flow_available": sig.get("market") == "US" or (
+                (details.get("flow") or {}).get("data_status") == "available"
+            ),
         }
         signal_price = sig.get("price")
         if signal_price is not None:
@@ -829,17 +831,7 @@ class DailyScan:
             except Exception as error:
                 logger.warning("Entry risk scoring failed for %s: %s", sig.get("ticker"), error)
 
-        # Fallback has no authority to hard-block an otherwise valid signal.
-        # Its explicit model version lets the UI/API identify this degraded
-        # snapshot until the configured model is restored.
-        if opportunity_decision == "EXECUTE":
-            tier = "BUY_CONDITIONAL" if legacy_soft_reason else "BUY_READY"
-        elif opportunity >= 55:
-            tier = "EARLY_WATCH"
-        elif opportunity >= 40:
-            tier = "WATCH"
-        else:
-            tier = "AVOID"
+        tier = "UNAVAILABLE"
         fallback_breakdown = {
             "model_status": "unavailable",
             "legacy_soft_reason": legacy_soft_reason,
@@ -852,7 +844,7 @@ class DailyScan:
             "risk_level": "UNKNOWN",
             "risk_breakdown": fallback_breakdown,
             "recommendation_tier": tier,
-            "hard_block_reason": None,
+            "hard_block_reason": "위험 평가 실패",
             "risk_model_version": "unavailable",
             "upgrade_conditions": [],
         }
@@ -1084,10 +1076,6 @@ class DailyScan:
                         recommendation=sig.get("score_decision", "UNKNOWN"),
                         execution_state=(
                             "BLOCKED" if sig.get("score_decision") == "BLOCKED" else
-                            "PENDING_OPEN" if sig.get("signal_type") == "BUY"
-                            and sig.get("score_decision") == "EXECUTE"
-                            and sig.get("recommendation_tier") in (None, "BUY_READY") else
-                            "PENDING_CLOSE" if sig.get("signal_type") == "SELL" and sig.get("score_decision") == "EXECUTE" else
                             "WATCH_ONLY" if sig.get("score_decision") in ("WATCH", "EXECUTE") else
                             "NOT_EXECUTED"
                         ),
@@ -1215,125 +1203,9 @@ class DailyScan:
                 logger.error(f"Failed to save signal to DB: {e}")
 
     def _send_alerts(self, signals, date_str, consensus_summary=None):
-        """Send alerts via Discord and email, skipping duplicates.
-
-        Signals here are already ensemble-filtered (consensus >= N).
-        """
-        global _sent_signals_today
-
-        # Initialize today's set if needed
-        if date_str not in _sent_signals_today:
-            _sent_signals_today.clear()  # Clear old dates
-            _sent_signals_today[date_str] = set()
-
-        # Filter out already-sent signals
-        new_signals = []
+        """Close legacy audit states without issuing orders or buy solicitations."""
         for sig in signals:
-            key = _signal_key(sig)
-            if key not in _sent_signals_today[date_str]:
-                _sent_signals_today[date_str].add(key)
-                new_signals.append(sig)
-            else:
-                logger.info(f"Skipping duplicate signal: {key}")
-
-        if not new_signals:
-            logger.info(f"{date_str}: All signals already sent. Skipping alerts.")
-            return
-
-        # Manage positions for consensus signals (performance already tracked above)
-        for sig in new_signals:
-            try:
-                sig_id = self.signal_service.save_signal(sig)
-                score_decision = sig.get("score_decision")
-                event_id = sig.get("decision_event_id")
-                if event_id:
-                    self.scoring_service.link_decision_event_signal(event_id, sig_id)
-
-                if sig["signal_type"] == "BUY":
-                    # Conditional entries are a manual paper-trading choice,
-                    # never an automatic strategy position.  Legacy snapshots
-                    # without a tier retain their former EXECUTE behaviour.
-                    buy_ready = (
-                        score_decision == "EXECUTE"
-                        and sig.get("recommendation_tier") in (None, "BUY_READY")
-                    )
-                    if buy_ready:
-                        self.position_service.open_position(
-                            strategy_name=sig["strategy_name"],
-                            ticker=sig["ticker"],
-                            ticker_name=sig.get("ticker_name", sig["ticker"]),
-                            market=sig.get("market", "KRX"),
-                            entry_price=sig["price"],
-                            entry_date=sig.get("date", date_str),
-                            signal_id=sig_id,
-                        )
-                        if event_id:
-                            self.scoring_service.mark_decision_event(event_id, "OPENED")
-                    elif event_id:
-                        self.scoring_service.mark_decision_event(
-                            event_id,
-                            "WATCH_ONLY" if score_decision in ("WATCH", "EXECUTE") else "NOT_EXECUTED",
-                        )
-                elif sig["signal_type"] == "SELL":
-                    # SELL consensus still uses the legacy scorer for now, so
-                    # only an explicit EXECUTE may close. WATCH is alert-only;
-                    # the independent ExitScorer remains the future close path.
-                    if score_decision == "EXECUTE":
-                        closed_id = self.position_service.close_position(
-                            strategy_name=sig["strategy_name"],
-                            ticker=sig["ticker"],
-                            exit_price=sig["price"],
-                            exit_date=sig.get("date", date_str),
-                            signal_id=sig_id,
-                        )
-                        if event_id:
-                            self.scoring_service.mark_decision_event(
-                                event_id,
-                                "CLOSED" if closed_id else "NOT_EXECUTED",
-                            )
-                    elif event_id:
-                        self.scoring_service.mark_decision_event(
-                            event_id,
-                            "WATCH_ONLY" if score_decision == "WATCH" else "NOT_EXECUTED",
-                        )
-            except Exception as e:
-                logger.error(f"Failed to save signal to DB: {e}")
-                if sig.get("decision_event_id"):
-                    self.scoring_service.mark_decision_event(
-                        sig["decision_event_id"], "FAILED", str(e)
-                    )
-
-        # Send consensus signal alerts
-        for sig in new_signals:
-            consensus_n = sig.get("consensus_count", 1)
-            strat_names = sig.get("consensus_strategies", [sig["strategy_name"]])
-            extra = {
-                "consensus": f"{consensus_n}개 전략 합의 (기준: {ENSEMBLE_CONSENSUS_N})",
-                "strategies": ", ".join(strat_names[:5]) + (f" 외 {len(strat_names)-5}개" if len(strat_names) > 5 else ""),
-            }
-            # Add scoring info if available
-            if sig.get("composite_score") is not None:
-                breakdown = sig.get("score_breakdown", {})
-                extra["composite_score"] = f"{sig['composite_score']:.0%}"
-                extra["score_decision"] = sig.get("score_decision", "N/A")
-                extra["score_breakdown"] = " | ".join(
-                    f"{k}:{v:.0%}" for k, v in breakdown.items()
-                ) if breakdown else ""
-            self.discord.send_signal_alert(sig, extra_info=extra)
-
-        # Daily summary with consensus info
-        self.discord.send_daily_summary(new_signals, date_str, ensemble_n=ENSEMBLE_CONSENSUS_N, consensus_summary=consensus_summary)
-
-        # Email backup
-        if self.config.get("notifications", {}).get("email", {}).get("enabled"):
-            summary = "\n".join(
-                f"- {s['signal_type']} {s['ticker_name']}({s['ticker']}) @ {s['price']:,.0f} "
-                f"[합의 {s.get('consensus_count', 1)}개 전략]"
-                for s in new_signals
-            )
-            self.email.send(
-                subject=f"[money_mani] {date_str} 앙상블 시그널 ({len(new_signals)}건, N>={ENSEMBLE_CONSENSUS_N})",
-                body=f"앙상블 합의 스캔 결과:\n\n{summary}",
-            )
-
-        logger.info(f"Sent {len(new_signals)} consensus alerts (skipped {len(signals) - len(new_signals)} duplicates)")
+            event_id = sig.get("decision_event_id")
+            if event_id:
+                state = "WATCH_ONLY" if sig.get("signal_type") == "BUY" else "NOT_EXECUTED"
+                self.scoring_service.mark_decision_event(event_id, state)

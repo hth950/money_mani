@@ -154,15 +154,7 @@ def _assess_entry_risk(entry_scorer, *, composite: float, scores: dict,
         except Exception as error:
             logger.warning("Entry risk rescore failed for %s: %s", ticker, error)
 
-    # A scorer outage cannot convert a score into a synthetic hard block.
-    if opportunity_decision == "EXECUTE":
-        tier = "BUY_READY"
-    elif composite >= 0.55:
-        tier = "EARLY_WATCH"
-    elif opportunity_decision == "WATCH":
-        tier = "WATCH"
-    else:
-        tier = "AVOID"
+    tier = "UNAVAILABLE"
     return {
         "opportunity_score": round(composite * 100, 4),
         "opportunity_decision": opportunity_decision,
@@ -170,7 +162,7 @@ def _assess_entry_risk(entry_scorer, *, composite: float, scores: dict,
         "risk_level": "UNKNOWN",
         "risk_breakdown": {"model_status": "unavailable"},
         "recommendation_tier": tier,
-        "hard_block_reason": existing_hard_block_reason,
+        "hard_block_reason": existing_hard_block_reason or "위험 평가 실패",
         "risk_model_version": "unavailable",
         "upgrade_conditions": [],
     }
@@ -264,6 +256,9 @@ def _rescore_item(item: dict, collectors: tuple, risk_mgr, scoring_service,
         existing_hard_block_reason=item.get("hard_block_reason"),
         volatility=previous_volatility,
     )
+    if signal_action == "SELL":
+        risk_snapshot["recommendation_tier"] = "EXIT_REVIEW"
+        opportunity_decision = "WATCH"
     hard_block_reason = risk_snapshot.get("hard_block_reason")
     decision = "BLOCKED" if hard_block_reason else opportunity_decision
     block_reason = hard_block_reason
@@ -327,36 +322,17 @@ def run_rescore(tickers: list[str] | None = None) -> int:
             (today,),
         ).fetchall()
 
-        if not rows:
-            # No daily scan today (e.g., weekend): fall back to most recent scan date
-            recent = db.execute(
-                "SELECT MAX(scan_date) as latest FROM scoring_results"
-            ).fetchone()
-            latest_date = recent["latest"] if recent else None
-            if latest_date and latest_date != today:
-                logger.info(f"Rescore: no rows for today ({today}), using latest scan_date={latest_date}")
-                rows = db.execute(
-                    """SELECT sr.id, sr.ticker, sr.ticker_name, sr.market, sr.scan_date,
-                              sr.technical_score, sr.weights_used_json, sr.hard_block_reason,
-                              sr.risk_breakdown_json,
-                              (SELECT de.signal_action FROM decision_events de
-                               WHERE de.scoring_result_id=sr.id
-                               ORDER BY de.id DESC LIMIT 1) AS signal_action
-                       FROM scoring_results sr
-                       WHERE sr.scan_date = ? ORDER BY sr.id DESC""",
-                    (latest_date,),
-                ).fetchall()
-
     if not rows:
         logger.info("Rescore: no rows found")
         return 0
 
-    # ticker별 최신 1건만
-    seen: set[str] = set()
+    # A matching symbol in a different market or direction is independent.
+    seen: set[tuple] = set()
     to_update: list[dict] = []
     for row in rows:
-        if row["ticker"] not in seen:
-            seen.add(row["ticker"])
+        key = (row["market"], row["ticker"], row["signal_action"])
+        if key not in seen:
+            seen.add(key)
             if tickers is None or row["ticker"] in tickers:
                 to_update.append(dict(row))
 
@@ -418,8 +394,8 @@ def run_rescore(tickers: list[str] | None = None) -> int:
                         with get_db() as db:
                             db.execute(
                                 "UPDATE scoring_results SET exit_score=?, exit_decision=? "
-                                "WHERE ticker=? AND scan_date=(SELECT MAX(scan_date) FROM scoring_results WHERE ticker=?)",
-                                (result["exit_score"], result["decision"], p_ticker, p_ticker),
+                                "WHERE ticker=? AND market=? AND scan_date=?",
+                                (result["exit_score"], result["decision"], p_ticker, p_market, today),
                             )
                         logger.info(f"Exit score updated: {p_ticker} score={result['exit_score']} [{result['decision']}]")
                 except Exception as ex:

@@ -49,15 +49,15 @@
 <section aria-labelledby="paper-recommendations-title">
   <div class="paper-section-header">
     <div>
-      <h2 id="paper-recommendations-title">추천으로 주문 연습</h2>
+      <h2 id="paper-recommendations-title">보유 종목 관리</h2>
       <p class="paper-muted" style="margin:0.25rem 0 0;">주문 전 예상 가격과 수수료를 반드시 다시 확인합니다.</p>
     </div>
-    <a href="/signals" role="button" class="outline paper-compact-button">전체 신호 보기</a>
+    <a href="/signals" role="button" class="outline paper-compact-button">관찰 후보 보기</a>
   </div>
   <div class="paper-recommendation-grid">
     <article class="paper-panel">
-      <h3 class="paper-positive">매수 후보</h3>
-      <div id="paper-buy-recommendations" class="paper-card-grid"></div>
+      <h3>관찰 기간</h3>
+      <p>신규 매수와 추가 매수가 잠겨 있습니다. 보유 종목의 매도와 평가금액 갱신은 계속 사용할 수 있습니다.</p>
     </article>
     <article class="paper-panel">
       <h3 class="paper-negative">매도 후보</h3>
@@ -567,7 +567,6 @@
       const summaries = overview.summaries || {};
       byId('paper-summary-krx').innerHTML = renderSummary('KRX', summaries.KRX || {});
       byId('paper-summary-us').innerHTML = renderSummary('US', summaries.US || {});
-      renderRecommendations(overview.buy_recommendations, 'BUY', 'paper-buy-recommendations');
       renderRecommendations(overview.sell_recommendations, 'SELL', 'paper-sell-recommendations');
       renderPositions(positions);
       byId('paper-last-updated').textContent = `최근 확인 ${new Date().toLocaleTimeString('ko-KR')}`;
@@ -582,7 +581,6 @@
       setPageMessage(`모의 계좌 로딩 실패: ${error.message}`, 'negative');
       byId('paper-summary-krx').innerHTML = renderSummary('KRX', {});
       byId('paper-summary-us').innerHTML = renderSummary('US', {});
-      renderRecommendations([], 'BUY', 'paper-buy-recommendations');
       renderRecommendations([], 'SELL', 'paper-sell-recommendations');
       renderPositions([]);
     }
@@ -637,6 +635,7 @@
 
   function openOrder(button) {
     const side = String(button.dataset.side || '').toUpperCase();
+    if (side !== 'SELL') return;
     const market = String(button.dataset.market || '').toUpperCase();
     const ticker = button.dataset.ticker || '';
     const name = button.dataset.name || ticker;

@@ -3,6 +3,7 @@
 import logging
 from datetime import datetime, timedelta, timezone
 
+from scoring.swing_policy import ENTRY_LOCK_REASON
 from web.db.connection import get_db
 
 KST = timezone(timedelta(hours=9))
@@ -23,26 +24,8 @@ class PositionService:
         entry_date: str,
         signal_id: int = None,
     ) -> int:
-        """Open a new position. Idempotent: returns existing id if already open."""
-        existing = self._get_open(strategy_name, ticker)
-        if existing:
-            logger.warning(
-                f"Position already open for {strategy_name}/{ticker} (id={existing['id']}). Skipping."
-            )
-            return existing["id"]
-
-        with get_db() as db:
-            cursor = db.execute(
-                """INSERT INTO positions
-                   (strategy_name, ticker, ticker_name, market, status,
-                    entry_signal_id, entry_date, entry_price)
-                   VALUES (?, ?, ?, ?, 'open', ?, ?, ?)""",
-                (strategy_name, ticker, ticker_name, market,
-                 signal_id, entry_date, entry_price),
-            )
-            pos_id = cursor.lastrowid
-            logger.info(f"Opened position {pos_id}: {strategy_name} BUY {ticker} @ {entry_price}")
-            return pos_id
+        """Historical entry point, closed for the entire observation period."""
+        raise PermissionError(ENTRY_LOCK_REASON)
 
     def close_position(
         self,
@@ -51,9 +34,10 @@ class PositionService:
         exit_price: float,
         exit_date: str,
         signal_id: int = None,
+        *, market: str | None = None, position_id: int | None = None,
     ) -> int | None:
         """Close an open position for (strategy, ticker). Returns position_id or None."""
-        existing = self._get_open(strategy_name, ticker)
+        existing = self._get_open(strategy_name, ticker, market=market, position_id=position_id)
         if not existing:
             logger.info(f"No open position for {strategy_name}/{ticker}. Nothing to close.")
             return None
@@ -73,7 +57,7 @@ class PositionService:
 
         pos_id = existing["id"]
         with get_db() as db:
-            db.execute(
+            updated = db.execute(
                 """UPDATE positions
                    SET status = 'closed',
                        exit_signal_id = ?,
@@ -83,10 +67,12 @@ class PositionService:
                        pnl_amount = ?,
                        pnl_pct = ?,
                        updated_at = datetime('now')
-                   WHERE id = ?""",
+                   WHERE id = ? AND status = 'open'""",
                 (signal_id, exit_date, exit_price, holding_days,
                  pnl_amount, pnl_pct, pos_id),
             )
+            if not updated.rowcount:
+                return None
             logger.info(
                 f"Closed position {pos_id}: {strategy_name} SELL {ticker} "
                 f"@ {exit_price} | P&L: {pnl_pct:+.2f}% ({holding_days}d)"
@@ -120,11 +106,12 @@ class PositionService:
                     logger.error(f"Failed to fetch close price for {row['ticker']}: {e}")
 
             if close_price is None:
-                close_price = row["entry_price"]  # fallback: no P&L
+                logger.warning("Missing exit price for position %s", row["id"])
+                continue
 
             pos_id = self.close_position(
                 row["strategy_name"], row["ticker"],
-                close_price, today,
+                close_price, today, market=row["market"], position_id=row["id"],
             )
             if pos_id:
                 closed_ids.append(pos_id)
@@ -160,14 +147,15 @@ class PositionService:
 
     # --- internals ---
 
-    def _get_open(self, strategy_name: str, ticker: str) -> dict | None:
+    def _get_open(self, strategy_name: str, ticker: str, *, market=None, position_id=None) -> dict | None:
         with get_db() as db:
-            row = db.execute(
+            rows = db.execute(
                 """SELECT * FROM positions
-                   WHERE strategy_name = ? AND ticker = ? AND status = 'open'""",
-                (strategy_name, ticker),
-            ).fetchone()
-            return dict(row) if row else None
+                   WHERE strategy_name=? AND ticker=? AND status='open'
+                     AND (? IS NULL OR market=?) AND (? IS NULL OR id=?) LIMIT 2""",
+                (strategy_name, ticker, market, market, position_id, position_id),
+            ).fetchall()
+        return dict(rows[0]) if len(rows) == 1 else None
 
     def _query_positions(
         self, status: str, strategy_name: str = None,

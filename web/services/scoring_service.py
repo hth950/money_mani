@@ -139,8 +139,8 @@ class ScoringService:
 
                 db.execute("""
                     DELETE FROM scoring_results
-                    WHERE ticker = ? AND scan_date = ?
-                """, (ticker, scan_date))
+                    WHERE ticker = ? AND market = ? AND scan_date = ?
+                """, (ticker, market, scan_date))
                 scoring_cursor = db.execute("""
                     INSERT INTO scoring_results
                     (ticker, ticker_name, market, scan_date, technical_score, fundamental_score,

@@ -285,7 +285,7 @@ def test_skip_is_not_sell_in_signal_actions(isolated_db):
         "SKIP", signal_action="BUY", recommendation="SKIP",
     )
 
-    action = SignalService().get_actions()[0]
+    action = SignalService()._legacy_actions()[0]
     assert action["action"] == "NONE"
     assert action["recommendation"] == "SKIP"
 

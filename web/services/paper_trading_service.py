@@ -12,6 +12,7 @@ from pathlib import Path
 
 import yaml
 
+from scoring.swing_policy import ENTRY_LOCK_REASON
 from web.db.connection import get_db
 from web.services.paper_quote_service import (
     PaperQuoteService,
@@ -159,7 +160,8 @@ class PaperTradingService:
     @staticmethod
     def _latest_recommendation(db, market: str, ticker: str) -> dict | None:
         latest = db.execute(
-            "SELECT MAX(scan_date) FROM scoring_results WHERE source != 'backfill'"
+            "SELECT MAX(scan_date) FROM scoring_results WHERE market=? AND source != 'backfill'",
+            (market,),
         ).fetchone()
         scan_date = latest[0] if latest and latest[0] else None
         if not scan_date:
@@ -492,8 +494,15 @@ class PaperTradingService:
             )
         return item
 
+    @staticmethod
+    def _require_entry_allowed():
+        # The research protocol has no runtime switch or user override.
+        raise PaperTradingConflict(ENTRY_LOCK_REASON)
+
     def preview_order(self, payload) -> dict:
         order = self._normalize_order(payload)
+        if order["side"] == "BUY":
+            self._require_entry_allowed()
         quote = self.quote_service.get_quote(order["market"], order["ticker"])
         if order["side"] == "BUY":
             snapshot = self._require_buy_recommendation(
@@ -509,10 +518,7 @@ class PaperTradingService:
                 order["market"], order["ticker"], order["quantity"]
             )
             ticker_name = position["ticker_name"]
-            with get_db() as db:
-                snapshot = self._latest_recommendation(
-                    db, order["market"], order["ticker"]
-                )
+            snapshot = None
 
         gross = _round_money(quote["price"] * order["quantity"])
         fee = self._fee(order["market"], order["side"], gross)
@@ -542,6 +548,11 @@ class PaperTradingService:
             replay["idempotent_replay"] = True
             replay["quote_changed"] = False
             return replay
+
+        # An identical receipt from before the lock is still readable. A
+        # fresh request must fail before any quote, scoring or ledger work.
+        if order["side"] == "BUY":
+            self._require_entry_allowed()
 
         # All market/sector work stays outside the write transaction. The
         # transaction only performs pure compare-and-swap checks against the
@@ -574,6 +585,7 @@ class PaperTradingService:
                 trade_id = int(existing["id"])
                 position_id = int(existing["position_id"])
             elif order["side"] == "BUY":
+                self._require_entry_allowed()
                 from web.services.signal_service import SignalService
 
                 fresh = self._latest_recommendation(
@@ -675,9 +687,10 @@ class PaperTradingService:
                     (status, new_qty, remaining_cost, realized_pnl, fee,
                      status, position["id"]),
                 )
-                snapshot = self._latest_recommendation(
-                    db, order["market"], order["ticker"]
-                ) or previous_scoring
+                snapshot = {
+                    **previous_scoring, "recommendation": "EXIT_REVIEW",
+                    "recommendation_tier": "EXIT_REVIEW", "entry_allowed": False,
+                }
                 snapshot.setdefault("ticker_name", position["ticker_name"])
                 trade_id = self._insert_trade(
                     db, int(position["id"]), order, snapshot, quote, gross, fee,
@@ -1029,69 +1042,6 @@ class PaperTradingService:
             ).fetchall()
         return [self._position_dict(row) for row in rows]
 
-    def _buy_recommendations(self) -> list[dict]:
-        # Reuse the exact action mapping and KRX ticker-name resolver used by
-        # /signals. The order transaction still independently revalidates the
-        # latest EXECUTE row in SQLite.
-        from web.services.signal_service import SignalService
-
-        actions = [
-            item for item in SignalService().get_actions(
-                days=7, include_paper_risk=True
-            )
-            if item.get("recommendation_tier") in {
-                "BUY_READY", "BUY_CONDITIONAL"
-            }
-        ]
-        with get_db() as db:
-            rows = db.execute(
-                """
-                SELECT id, market, ticker, quantity FROM paper_positions
-                WHERE status='open'
-                """
-            ).fetchall()
-        holdings = {
-            (row["market"], row["ticker"]): {
-                "paper_position_id": int(row["id"]),
-                "held_quantity": int(row["quantity"]),
-            }
-            for row in rows
-        }
-        result = []
-        seen = set()
-        for action in actions:
-            item = dict(action)
-            key = (item["market"], item["ticker"])
-            if key in seen:
-                continue
-            seen.add(key)
-            holding = holdings.get(key, {})
-            scores = item.get("score_breakdown") or {}
-            result.append({
-                "ticker": item["ticker"],
-                "ticker_name": item.get("ticker_name") or item["ticker"],
-                "market": item["market"],
-                "action": "BUY",
-                "recommendation": item.get("recommendation") or "EXECUTE",
-                "composite_score": item.get("composite_score"),
-                "scores": {
-                    axis: scores.get(axis) for axis in
-                    ("technical", "fundamental", "flow", "intel", "macro")
-                },
-                "scan_date": str(item.get("last_signal_date") or "")[:10],
-                "signal_price": item.get("signal_price"),
-                "opportunity_score": item.get("opportunity_score"),
-                "risk_score": item.get("risk_score"),
-                "risk_level": item.get("risk_level"),
-                "risk_breakdown": item.get("risk_breakdown") or {},
-                "recommendation_tier": item.get("recommendation_tier"),
-                "risk_snapshot_hash": item.get("risk_snapshot_hash"),
-                "upgrade_conditions": item.get("upgrade_conditions") or [],
-                "paper_position_id": holding.get("paper_position_id"),
-                "held_quantity": holding.get("held_quantity", 0),
-            })
-        return result
-
     def get_overview(self) -> dict:
         positions = self.list_positions("open")
         summaries = {}
@@ -1138,7 +1088,9 @@ class PaperTradingService:
         )
         return {
             "summaries": summaries,
-            "buy_recommendations": self._buy_recommendations(),
+            "buy_recommendations": [],
+            "entry_allowed": False,
+            "entry_block_reason": ENTRY_LOCK_REASON,
             "sell_recommendations": sell,
             "positions": positions,
         }

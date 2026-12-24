@@ -230,7 +230,9 @@ def test_risk_gate_does_not_call_short_circuiting_legacy_gate(
     assert blocked == []
     assert execute["score_decision"] == "EXECUTE"
     assert execute["opportunity_decision"] == "EXECUTE"
-    assert execute["recommendation_tier"] == "BUY_READY"
+    # Missing feeds now contribute to the archived data-quality risk score.
+    assert execute["recommendation_tier"] == "BUY_CONDITIONAL"
+    assert execute["risk_breakdown"]["data_quality"]["inputs"]["unavailable"]
 
 
 def test_portfolio_policy_warnings_include_all_independent_limits(daily_scan_module):
