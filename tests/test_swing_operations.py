@@ -564,8 +564,9 @@ def test_evening_resumes_at_next_half_hour_after_previous_retry_limit(ledger, mo
         assert tuple(db.execute("SELECT state,attempts FROM swing_jobs").fetchone()) == ("done", 4)
 
 
+@pytest.mark.parametrize("market,begin", [("KRX", "2026-12-27T23:00:00Z"), ("US", "2026-12-28T13:30:00Z")])
 @pytest.mark.parametrize("resume", [True, False])
-def test_pre_open_interrupted_krx_batch_gets_at_most_one_delayed_recheck(ledger, monkeypatch, resume):
+def test_interrupted_preparation_gets_at_most_one_delayed_recheck(ledger, monkeypatch, resume, market, begin):
     calls = []
 
     def execute(market, day, group, clock):
@@ -573,13 +574,29 @@ def test_pre_open_interrupted_krx_batch_gets_at_most_one_delayed_recheck(ledger,
         return {"status": "partial", "recheck_prices": resume}
 
     monkeypatch.setattr(swing_clock, "_execute", execute)
-    start = stamp("2026-12-27T23:00:00Z")
+    start = stamp(begin)
     for minutes in (0, 1, 9, 10, 11, 20, 35, 40, 44):
-        swing_clock.tick("KRX", "prepare", clock=lambda: start+timedelta(minutes=minutes))
+        swing_clock.tick(market, "prepare", clock=lambda: start+timedelta(minutes=minutes))
     assert [row[-1] for row in calls] == ([start, start+timedelta(minutes=10)] if resume else [start])
     with connection.get_db() as db:
-        row = db.execute("SELECT state,attempts FROM swing_jobs WHERE market='KRX' AND phase='prepare'").fetchone()
+        row = db.execute("SELECT state,attempts FROM swing_jobs WHERE market=? AND phase='prepare'", (market,)).fetchone()
         assert tuple(row) == ("done", len(calls))
+
+
+@pytest.mark.parametrize("failure,expect", [
+    ("provider_5xx", True), ("provider_connection_failed", True),
+    ("provider_http_rejected", False), ("KIS half-day reference mismatch", False),
+])
+def test_us_preparation_retries_only_incomplete_screens_after_a_transport_error(failure, expect):
+    from pipeline.swing_inputs import _us_rank_interrupted
+
+    source = {"source": None, "rejected": {"kis_trade_pbmn": failure}}
+    data = {"status": "partial", "ranking_sources": {"NASDAQ": source, "NYSE": {"source": "ok"}}}
+    assert _us_rank_interrupted(data) is expect
+    assert not _us_rank_interrupted({**data, "weekly_screen": {"complete": True}})
+    assert not _us_rank_interrupted({**data, "status": "available"})
+    source["rejected"]["naver_priceTop_usd"] = "provider_http_rejected"
+    assert not _us_rank_interrupted(data)
 
 
 def test_interrupted_krx_batch_never_restarts_near_freeze(ledger, monkeypatch):

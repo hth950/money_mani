@@ -486,3 +486,69 @@ def test_weekly_coverage_includes_both_archived_screens_and_the_original_instrum
         assert price_evidence(data, final, ["A1"], cutoff)["coverage_pct"] == 80
         assert price_evidence(data, final, ["ABSENT"], cutoff)["weekly_complete"] is False
         assert price_evidence(data, final, [], cutoff-timedelta(seconds=1))["weekly_complete"] is False
+
+
+@pytest.mark.parametrize("problem", ["single_venue", "too_few", "coverage", "overlap", "boundary"])
+def test_us_partial_screen_keeps_only_watchlist_until_both_venues_qualify(monkeypatch, tmp_path, problem):
+    monkeypatch.setattr(connection, "DB_PATH", tmp_path / "incomplete.db")
+    now = [datetime(2026, 12, 28, 13, 30, tzinfo=UTC)]
+    monkeypatch.setattr(universe, "utc_now", lambda: now[0])
+    boards = {b: [_issuer(f"T{i:03}", str(i+1), board=b) for i in range(60*n, 60*n+60)]
+              for n, b in enumerate(("NASDAQ", "NYSE"))}
+    if problem == "too_few":
+        for group in boards.values():
+            for item in group:
+                if int(item["ticker"][1:]) >= 29:
+                    item["kind"] = "etf"
+    with connection.get_db() as db:
+        universe.ensure_schema(db)
+        master._save_master(db, "US", boards, [], master.stamp(now[0]-timedelta(minutes=1)))
+    reads = []
+
+    def fetch(market, day, missing):
+        assert day == "2026-12-24"
+        reads.append(missing)
+        available = ["NASDAQ"] if len(reads) == 1 and problem == "single_venue" else missing
+        found = {b: dict(rows=[dict(ticker=r["ticker"]) for r in boards[b]],
+                         session=day, observed_at=master.stamp(now[0])) for b in available}
+        if problem == "overlap":
+            found["NYSE"]["rows"][0]["ticker"] = "T000"
+        return found, ([] if available == missing else ["nyse_dated_turnover_missing"]), {
+            b: {"source": "test" if b in found else None} for b in missing}
+
+    monkeypatch.setattr(universe, "fetch_ranks", fetch)
+    index = universe.exchange_schedule("US").loc[:"2026-12-24"].index[-64:]
+    fetched = []
+
+    def prices(market, item, *a, **kw):
+        ticker = item["ticker"]
+        fetched.append(ticker)
+        limit = {"coverage": 107, "boundary": 108}.get(problem, 120)
+        if ticker.startswith("T") and int(ticker[1:]) >= limit:
+            return pd.DataFrame()
+        volume = 400_000 + (int(ticker[1:]) if ticker.startswith("T") else 0)
+        frame = pd.DataFrame({"Open": 99., "High": 101., "Low": 97., "Close": 100.,
+                              "Volume": volume, "Amount": volume * 100, "Stock Splits": 0.}, index=index)
+        frame.attrs.update(source="test", observed_at=master.stamp(now[0]), evidence_id=len(fetched))
+        return frame
+
+    monkeypatch.setattr(universe, "_frame_for", prices)
+    out = universe.prepare("US", "2026-12-28", ["T000"], now=now[0])
+    if problem == "boundary":
+        assert out["weekly_screen"]["resolved"] == 108 and out["weekly_screen"]["complete"]
+        assert sum(m["in_weekly_universe"] for m in out["members"]) == 30
+        return
+    assert [r["ticker"] for r in out["members"]] == ["T000"]
+    assert out["members"][0]["eligible"] and not out["members"][0]["in_weekly_universe"]
+    assert out["status"] == "partial" and not out["weekly_screen"]["complete"]
+    if problem == "coverage":
+        assert out["weekly_screen"]["resolved"] == 107 and "weekly_price_coverage_low" in out["reason"]
+    with connection.get_db() as db:
+        assert db.execute("SELECT count(*) FROM swing_weekly_universe").fetchone()[0] == 0
+    if problem == "single_venue":
+        assert sorted(fetched) == ["T000", "^GSPC"]
+        now[0] += timedelta(minutes=2)
+        second = universe.prepare("US", "2026-12-28", ["T000"], now=now[0])
+        assert reads == [["NASDAQ", "NYSE"], ["NYSE"]]
+        assert second["weekly_screen"]["complete"] and second["weekly_screen"]["resolved"] == 120
+        assert sum(m["in_weekly_universe"] for m in second["members"]) == 30

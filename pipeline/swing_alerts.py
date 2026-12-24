@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
+import json
 import logging
 import re
 
@@ -43,6 +44,9 @@ def observations(run_id, *, send=None, now=None):
     with get_db() as db:
         run = db.execute("SELECT * FROM swing_runs WHERE id=?", (run_id,)).fetchone()
         if not store.is_current(run, stamp):
+            return "unavailable"
+        proof = json.loads(run["details_json"]).get("price_evidence")
+        if not isinstance(proof, dict) or proof.get("weekly_complete") is not True:
             return "unavailable"
         rows = [m for m in store.observations(db, run_id) if m["action"] == "OBSERVE"]
     if not rows:

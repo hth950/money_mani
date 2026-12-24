@@ -91,6 +91,7 @@ def _policy_spec(market, catalog):
         spec["regular_close"] = KRX_CLOSE_BASIS
         spec["krx_multiples"] = swing_valuation.KRX_MULTIPLES
     if market == "US":
+        spec["price_coverage"] = "two_venues_weekly_min90_v2"
         spec["turnover"] = {
             "source": "dated_usd_stable_or_regular_naver_v1",
             "half_day_common_sample": swing_ranks.HALF_DAY_SAMPLE_SIZE,
@@ -292,6 +293,17 @@ def _enrich(data, rows, sources, save, deadline, clock):
     save()
 
 
+def _us_rank_interrupted(data):
+    """Revisit transport failures before the first weekly selection, never a rejection."""
+    if data.get("status") != "partial" or (data.get("weekly_screen") or {}).get("complete"):
+        return False
+    sources = data.get("ranking_sources") or {}
+    failures = {reason for source in sources.values() if not source.get("source")
+                for reason in source.get("rejected", {}).values()}
+    return ("provider_http_rejected" not in failures
+            and bool(failures & {"provider_5xx", "provider_connection_failed"}))
+
+
 def prepare(market, session, *, clock=utc_now, confirm=False):
     cutoff, _, _ = clocks(market, session)
     if not cutoff - timedelta(minutes=45) <= clock() < cutoff:
@@ -364,8 +376,10 @@ def prepare(market, session, *, clock=utc_now, confirm=False):
         finally:
             sources.close()
     batch = data.get("krx_quote_batch") or {}
-    if (market == "KRX" and batch.get("provisional") and batch.get("interrupted")
-            and not batch.get("rejected") and clock() + timedelta(minutes=15) < cutoff):
+    krx_retry = (market == "KRX" and batch.get("provisional") and batch.get("interrupted")
+                 and not batch.get("rejected"))
+    us_retry = market == "US" and not confirm and _us_rank_interrupted(data)
+    if (krx_retry or us_retry) and clock() + timedelta(minutes=15) < cutoff:
         delta["recheck_prices"] = True
     return {"status": data["status"], "reason": data.get("reason"), "version": version,
             "eligible": len(rows), "members": len(data["members"]), **delta}

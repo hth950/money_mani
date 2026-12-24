@@ -35,10 +35,17 @@ def app_for_test(role):
     return app
 
 
-def seed_market(market, changes, monkeypatch):
+def seed_market(market, changes, monkeypatch, *, complete=False):
     version = "test-" + market
     cutoff = inputs.clocks(market, DAY)[0]
+    if complete:
+        changes = {**changes, **{f"T{i:02}": -.02 for i in range(30 - len(changes))}}
     prepared = prices(market, DAY, changes, cutoff)
+    if complete:
+        prepared.update(market=market, weekly_screen={"complete": True, "resolved": 120, "expected": 120},
+                        weekly_observed_at=prepared["observed_at"], weekly_turnover={"confirmed": True})
+        for row in prepared["members"]:
+            row["in_weekly_universe"] = True
     prepared["prices"] = {t: inputs.encode_bars(df) for t, df in prepared.pop("bars").items()}
     inputs.save_preparation(market, DAY, version, prepared, cutoff - timedelta(minutes=12), cutoff)
     monkeypatch.setattr(inputs, "policy", lambda m: ("test-" + m, {"model": "demo"}, E()))
@@ -173,7 +180,7 @@ def test_previous_version_is_identified_without_rewriting_its_report(board_db, m
     assert missing["window"] == original["window"]
 
 
-def test_new_board_links_only_active_evidence_and_never_sends_twice(board_db, monkeypatch):
+def test_board_links_only_active_evidence_and_withholds_incomplete_notice(board_db, monkeypatch):
     seed_market("KRX", {"0126Z0": .12}, monkeypatch)
     first = seed_market("US", {"NVDA": .18, "LMT": .17, "TSLA": .12, "AMD": -.02}, monkeypatch)
     now = datetime(2026,12,24,15,tzinfo=timezone.utc)
@@ -192,6 +199,26 @@ def test_new_board_links_only_active_evidence_and_never_sends_twice(board_db, mo
     assert "실적 발표 원문 (테스트)" in html and "https://example.org/release" in html
     assert "주간 심사 확인" in html and "주간 종목 범위 미확인" in html and "성과 비교 제외" in html
     assert "0.00000" in html and "테스트 보유 종목" in html and "진입 보류" in html
+    assert "기존 관심주만 확인했습니다" in html
+    assert swing_alerts.observations(first["run_id"], send=lambda **k: pytest.fail("incomplete"), now=now) == "unavailable"
+    with connection.get_db() as db:
+        assert not db.execute("SELECT 1 FROM swing_notices").fetchone()
+
+
+@pytest.mark.parametrize("complete", [False, True])
+def test_missing_weekly_scope_is_distinct_from_a_verified_cash_day(board_db, monkeypatch, complete):
+    seed_market("US", {"NVDA": -.04}, monkeypatch, complete=complete)
+    now = datetime(2026, 12, 24, 15, tzinfo=timezone.utc)
+    board = swing_board.board(now=now)
+    monkeypatch.setattr(swing_board, "board", lambda **k: board)
+    html = TestClient(app_for_test("viewer")).get("/signals").text
+    assert ("이번 거래일은 현금 보유로 기록합니다." in html) == complete
+    assert ("이번 거래일은 평가할 수 없습니다." in html) == (not complete)
+
+
+def test_verified_observations_never_send_twice(board_db, monkeypatch):
+    first = seed_market("US", {"NVDA": .18, "LMT": .17, "TSLA": .12}, monkeypatch, complete=True)
+    now = datetime(2026, 12, 24, 15, tzinfo=timezone.utc)
     notices = []
     def sender(**kw):
         notices.append(kw["content"])

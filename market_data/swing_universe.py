@@ -362,15 +362,20 @@ def capture_turnover(market: str, session_date: str, *, now: datetime | None = N
     }
 
 
-def _screen_summary(market, session, audit, selected):
-    """Reconstruct the weekly denominator from both archived venue screens."""
-    rankings, candidates = audit.get("rankings", {}), audit.get("candidates", [])
+def _screen_boards(market, session, rankings):
     by_board = {}
     for board in BOARDS[market]:
         ranking = rankings.get(board, {})
         rows = ranking.get("rows", []) if ranking.get("session") == session else []
         tickers = {item["ticker"] for item in rows if item.get("ticker")}
         by_board[board] = tickers if len(tickers) == len(rows) == 60 else set()
+    return by_board
+
+
+def _screen_summary(market, session, audit, selected):
+    """Reconstruct the weekly denominator from both archived venue screens."""
+    by_board = _screen_boards(market, session, audit.get("rankings", {}))
+    candidates = audit.get("candidates", [])
     ranked = set().union(*by_board.values())
     # A known exclusion is a resolved screening decision. Unknown symbols,
     # provider failures and unverifiable volumes cannot count toward coverage.
@@ -516,14 +521,20 @@ def prepare(market: str, session_date: str, watchlist: list[str], *, now: dateti
     if not weekly:
         ranks, rank_problems, ranking_sources = _ranks_for(market, sessions[-1], evidence_cutoff(), live)
         reasons.extend(rank_problems)
-        candidates = [row["ticker"] for board in ranks.values() for row in board["rows"]]
+        boards = _screen_boards(market, sessions[-1], ranks)
+        if len(set().union(*boards.values())) == 60 * len(boards):
+            candidates = [row["ticker"] for b in boards for row in ranks[b]["rows"]]
+        else:
+            # Keep any valid venue in the archive for retry. A single venue
+            # must not supply a country's entire weekly observation pool.
+            reasons.append("weekly_universe_unavailable")
     if weekly:
         candidates = [r["ticker"] for r in weekly["members"]]
     all_tickers = list(dict.fromkeys(watch + candidates))
     with get_db() as db:
         for t in all_tickers:
             identity[t] = resolve_instrument(db, market, t, evidence_cutoff()) or _unresolved(t)
-    rank_meta = {r["ticker"]: (board, r) for board, v in ranks.items() for r in v["rows"]}
+    rank_meta = {r["ticker"]: (board, r) for board, v in ranks.items() for r in v["rows"]} if candidates else {}
     securities = {m["ticker"]: m.get("security_proof") for m in (weekly or {}).get("members", [])}
     krx_batch = KrxHistoryRequests(target_open - timedelta(minutes=15)) if live and market == "KRX" else None
     for t, item in identity.items():
@@ -565,24 +576,24 @@ def prepare(market: str, session_date: str, watchlist: list[str], *, now: dateti
         selected = _top_members(stats[t] for t in set(candidates))
         if any(stats[t]["reason"] and stats[t]["reason"] not in KNOWN_EXCLUSIONS for t in candidates):
             reasons.append("preliminary_candidates_missing_evidence")
-        if len(selected) < 30:
+        if candidates and len(selected) < 30:
             reasons.append("fewer_than_30_eligible")
+        check = _screen_summary(market, sessions[-1],
+                                {"rankings": ranks, "candidates": [stats[t] for t in candidates]}, selected)
         if market == "KRX":
             turnover = _krx_turnover([stats[t] for t in candidates])
-            check = _screen_summary(market, sessions[-1],
-                                    {"rankings": ranks, "candidates": [stats[t] for t in candidates]}, selected)
-            if not turnover["confirmed"]:
+            if candidates and not turnover["confirmed"]:
                 # Do not lock a proxy-based basket for the week. Keep the
                 # dated screens and the quote evidence for a later attempt.
                 reasons.append("weekly_turnover_unconfirmed")
                 selected = []
-            if check["resolved"] < .9 * check["expected"]:
-                reasons.append("weekly_price_coverage_low")
-                selected = []
-            elif not check["complete"] and len(selected) == 30:
-                reasons.append("weekly_universe_unavailable")
-                selected = []
-        complete = len(ranks) == len(BOARDS[market]) and len(selected) == 30
+        if candidates and check["resolved"] < .9 * check["expected"]:
+            reasons.append("weekly_price_coverage_low")
+            selected = []
+        elif not check["complete"]:
+            reasons.append("weekly_universe_unavailable")
+            selected = []
+        complete = check["complete"] and len(selected) == 30
         weekly = {
             "session": sessions[-1],
             "observed_at": stamp(utc_now()),
@@ -591,10 +602,11 @@ def prepare(market: str, session_date: str, watchlist: list[str], *, now: dateti
             "reasons": sorted(set(reasons)),
             "ranking_sources": ranking_sources,
         }
+        if not complete:
+            weekly["screen"] = {**check, "complete": False}
         if market == "KRX":
             weekly["turnover"] = turnover
             if not complete:
-                weekly["screen"] = {**check, "complete": False}
                 weekly["provisional"] = [
                     {k: stats[t].get(k) for k in ("ticker", "instrument_id", "reason", "liquidity",
                                                   "liquidity_method", "quote_evidence_id")} for t in candidates]

@@ -81,7 +81,7 @@ def _claim(market, day, phase, now):
             WHERE market=? AND session_date=? AND phase=?""", (market, day, phase)).fetchone()
         if row:
             evening = market == "KRX" and phase == "turnover:evening"
-            recheck = market == "KRX" and phase == "prepare" and row["state"] == "deferred"
+            recheck = phase == "prepare" and row["state"] == "deferred"
             late_us = market == "US" and phase == "turnover" and row["state"] == "deferred"
             if late_us:
                 retry = us_half_day_turnover_retry(day, datetime.fromisoformat(row["claimed_at"]))
@@ -242,7 +242,7 @@ def tick(market, group, *, clock=utc_now):
         payload = json.dumps(result)
         state = "error"
     with get_db() as db:
-        recheck_prices = market == "KRX" and phase == "prepare" and result.get("recheck_prices")
+        recheck_prices = phase == "prepare" and result.get("recheck_prices")
         delayed_rank = (market == "US" and phase == "turnover" and result.get("status") in ("missing", "partial")
                         and us_half_day_turnover_retry(day, now) is not None)
         if recheck_prices or delayed_rank:
