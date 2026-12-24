@@ -6,7 +6,7 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from backtester.engine import EXECUTION_MODEL, WARMUP_BARS
+from backtester.engine import BacktestEngine, WARMUP_BARS
 from scoring.swing_comparator import LegacyComparator, StrategyRetestEvidence
 from strategy.models import Strategy
 from strategy.registry import StrategyRegistry
@@ -95,7 +95,7 @@ def test_missing_or_failing_strategy_cannot_trigger_entry():
 
 
 def _evidence():
-    execution = {"model": EXECUTION_MODEL, "market": "US", "warmup_bars": WARMUP_BARS}
+    execution = BacktestEngine.for_market("US").execution_policy("US", WARMUP_BARS, _strategy("New"))
     bt = {
         "id": 7, "strategy_name": "New", "ticker": "ABC", "market": "US",
         "period": "2025-01-02~2026-10-02", "is_valid": 1, "num_trades": 10,
@@ -193,3 +193,43 @@ def test_incompatible_execution_costs_cannot_qualify_a_rule():
         "US", "ABC", "New", as_of=pd.Timestamp(AS_OF), last_completed=AS_OF.date())
     assert result["walk_forward"]["ready"] and result["backtest"]["ready"]
     assert not result["matching_execution"] and not result["ready_for_review"]
+
+
+@pytest.mark.parametrize("change", [
+    {"model": "long_only_next_open_v1"}, {"commission": None}, {"commission": float("nan")},
+    {"slippage": -0.01}, {"initial_capital": 0}, {"equity_basis": "first_mark"},
+    {"exit_policy": "with_stops"}, {"terminal_position": "forced_sale"},
+])
+def test_even_matching_stale_or_incomplete_execution_cannot_qualify(change):
+    bt, wf, windows, execution = _evidence()
+    execution.update(change)
+    bt["validation_policy_json"] = json.dumps({"execution": execution})
+    wf["windows_json"] = json.dumps({"execution": execution, "windows": windows})
+    result = StrategyRetestEvidence([bt], [wf]).report(
+        "US", "ABC", "New", as_of=pd.Timestamp(AS_OF), last_completed=AS_OF.date())
+    assert not result["backtest"]["ready"] and not result["walk_forward"]["ready"]
+    assert not result["ready_for_review"]
+
+
+def test_latest_evidence_sorts_offsets_and_filters_future_rows():
+    bt, _, _, _ = _evidence()
+    rows = [{**bt, "id": 10, "created_at": "2026-12-02T11:00:00+09:00"},
+            {**bt, "id": 11, "created_at": "2026-12-02T03:00:00+00:00"},
+            {**bt, "id": 12, "created_at": "2026-12-02T03:00:00Z"},
+            {**bt, "id": 13, "created_at": "2027-01-02T03:00:00Z"}]
+    latest, _ = StrategyRetestEvidence(rows).latest_by_strategy(pd.Timestamp("2026-12-02T04:00Z"))
+    assert latest["New"]["US", "ABC"]["id"] == 12
+
+
+def test_review_requires_current_rules_even_if_the_name_and_both_historical_reports_match():
+    bt, wf, _, _ = _evidence()
+    evidence = StrategyRetestEvidence([bt], [wf])
+    results = []
+    for rule in (_strategy("New", value=11), replace(_strategy("New"), parameters={"position_size": .2})):
+        comparator = _comparator([rule], evidence=evidence)
+        data = comparator.evaluate("US", "ABC", _bars(), as_of=AS_OF, flow=None, news=None)
+        check = data["details"]["evidence"]["retest"]["New"]
+        assert check["matching_execution"] and not check["matching_strategy"]
+        assert not check["ready_for_review"]
+        results.append(comparator.policy_digest)
+    assert results[0] != results[1]

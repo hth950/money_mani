@@ -56,24 +56,6 @@ def main():
         for strat in strategies:
             result = validator.validate(strat, df, ticker, args.market, evaluation_start=args.start)
 
-            # Save to DB
-            windows_data = [
-                {
-                    "idx": w.window_idx,
-                    "train": f"{w.train_start}~{w.train_end}",
-                    "test": f"{w.test_start}~{w.test_end}",
-                    "train_sharpe": round(w.train_sharpe, 3),
-                    "test_sharpe": round(w.test_sharpe, 3),
-                    "train_return": w.train_return,
-                    "test_return": w.test_return,
-                    "train_trades": w.train_trades,
-                    "test_trades": w.test_trades,
-                    "valid": w.valid,
-                    "invalid_reason": w.invalid_reason,
-                }
-                for w in result.windows
-            ]
-
             with get_db() as db:
                 db.execute("""
                     INSERT INTO walk_forward_results
@@ -90,8 +72,7 @@ def main():
                     round(result.sharpe_degradation, 4),
                     1 if result.is_overfit else 0,
                     result.overfit_reason,
-                    json.dumps({"execution": result.execution_policy, "windows": windows_data},
-                               ensure_ascii=False),
+                    json.dumps(result.evidence_payload(), ensure_ascii=False, allow_nan=False),
                     validator.train_days,
                     validator.test_days,
                     validator.step_days,

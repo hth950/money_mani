@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import logging
 import math
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from statistics import mean
 
 import pandas as pd
@@ -49,6 +49,19 @@ class WalkForwardResult:
     valid_windows: int = 0
     execution_policy: dict = field(default_factory=dict)
 
+    def evidence_payload(self) -> dict:
+        """Persist exact dates and unrounded metrics used to determine eligibility."""
+        windows = []
+        for window in self.windows:
+            data = asdict(window)
+            for key in ("train_return", "test_return", "train_sharpe", "test_sharpe"):
+                if not math.isfinite(data[key]):
+                    data[key] = None
+                    data["valid"] = False
+                    data["invalid_reason"] = data["invalid_reason"] or "non-finite metrics in one or both legs"
+            windows.append(data)
+        return {"execution": self.execution_policy, "windows": windows}
+
 
 class WalkForwardValidator:
     """Evaluate successive chronological train/test pairs from flat."""
@@ -85,7 +98,7 @@ class WalkForwardValidator:
         result = WalkForwardResult(
             strategy_name=strategy.name,
             ticker=ticker,
-            execution_policy=engine.execution_policy(market, self.warmup_bars),
+            execution_policy=engine.execution_policy(market, self.warmup_bars, strategy),
         )
         if df.empty:
             result.overfit_reason = "no market data"

@@ -4,7 +4,7 @@ import json
 
 import pytest
 
-from backtester.engine import EXECUTION_MODEL, WARMUP_BARS
+from backtester.engine import BacktestEngine, WARMUP_BARS
 from strategy.models import Strategy
 from web.db import connection, migrate
 from web.services.backtest_evidence_service import BacktestEvidenceService
@@ -44,15 +44,21 @@ def _save_evidence(db, strategy, market):
         "INSERT INTO strategies(name, status) VALUES (?, ?)",
         (strategy.name, strategy.status),
     ).lastrowid
-    policy = {"execution": {"model": EXECUTION_MODEL, "market": market, "warmup_bars": WARMUP_BARS}}
+    policy = {"execution": BacktestEngine.for_market(market).execution_policy(market, WARMUP_BARS, strategy)}
     db.executemany(
         """INSERT INTO backtest_results
            (strategy_id, strategy_name, ticker, market, is_valid, num_trades,
-            avg_holding_days, annual_trade_rate, validation_policy_json)
-           VALUES (?, ?, ?, ?, 1, 15, 8, 4, ?)""",
+            avg_holding_days, annual_trade_rate, validation_policy_json, period)
+           VALUES (?, ?, ?, ?, 1, 15, 8, 4, ?, '2023-01-03~2024-05-31')""",
         [(strategy_id, strategy.name, f"K{number}", market, json.dumps(policy)) for number in range(5)],
     )
-    policy["windows"] = [{"valid": True, "train_trades": 12, "test_trades": 3}] * 3
+    policy["windows"] = [
+        {"valid": True, "train_trades": 12, "test_trades": 3,
+         "train_start": "2023-01-03", "train_end": "2023-12-28",
+         "test_start": f"2024-0{idx}-05", "test_end": f"2024-0{idx}-25",
+         "train_return": .08, "train_sharpe": .9, "test_return": .015, "test_sharpe": .8}
+        for idx in (1, 2, 3)
+    ]
     db.execute(
         """INSERT INTO walk_forward_results
            (strategy_name, ticker, market, total_windows, valid_windows,

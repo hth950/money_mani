@@ -6,24 +6,22 @@ import hashlib
 import json
 import logging
 import math
-import sqlite3
 from collections import defaultdict
-from contextlib import closing
-from datetime import date, datetime
-from pathlib import Path
-from statistics import fmean
+from datetime import datetime
 
 import pandas as pd
 import yaml
 
-from backtester.engine import EXECUTION_MODEL, WARMUP_BARS
+from backtester.engine import EXECUTION_MODEL, strategy_signature
 from backtester.signals import SignalGenerator
 from scoring.diversity_scorer import DiversityScorer
+from scoring.retest_evidence import (
+    StrategyRetestEvidence, evidence_time, finite_number, last_completed_session,
+)
 from scoring.technical_scorer import TechnicalScorer
 from strategy.models import Strategy
 from strategy.registry import StrategyRegistry
 from utils.config_loader import load_config
-from web.services.decision_label_service import exchange_schedule
 
 logger = logging.getLogger(__name__)
 LEGACY_STATUSES = {"validated", "validated_v2"}
@@ -31,39 +29,6 @@ RETEST_STATUSES = {"draft", "testing"}
 MARKETS = {"KRX", "US"}
 PRICE_COLUMNS = ["Open", "High", "Low", "Close", "Volume"]
 LEGACY_EXECUTE_THRESHOLD = 0.65
-
-
-def _finite(value) -> float | None:
-    if isinstance(value, bool):
-        return None
-    try:
-        value = float(value)
-    except (TypeError, ValueError):
-        return None
-    return value if math.isfinite(value) else None
-
-
-def _stamp(value) -> pd.Timestamp | None:
-    try:
-        stamp = pd.Timestamp(value)
-    except (TypeError, ValueError, OverflowError):
-        return None
-    if pd.isna(stamp):
-        return None
-    return stamp.tz_localize("UTC") if stamp.tzinfo is None else stamp.tz_convert("UTC")
-
-
-def _date(value) -> date | None:
-    try:
-        return date.fromisoformat(value)
-    except (TypeError, ValueError):
-        return None
-
-
-def _last_completed(market: str, timestamp: pd.Timestamp) -> date | None:
-    schedule = exchange_schedule(market)
-    position = int(schedule["close"].searchsorted(timestamp, side="right")) - 1
-    return schedule.index[position].date() if position >= 0 else None
 
 
 def _json(value) -> str:
@@ -88,153 +53,6 @@ def _rule_key(strategy: Strategy) -> str:
     return hashlib.sha256(_json([rules, indicators]).encode()).hexdigest()
 
 
-def _execution_payload(raw, market: str) -> dict:
-    try:
-        payload = json.loads(raw or "null")
-    except (TypeError, ValueError):
-        return {}
-    execution = payload.get("execution") if isinstance(payload, dict) else None
-    if (isinstance(execution, dict) and execution.get("model") == EXECUTION_MODEL
-            and execution.get("market") == market
-            and isinstance(execution.get("warmup_bars"), int)
-            and execution["warmup_bars"] >= WARMUP_BARS):
-        return payload
-    return {}
-
-
-class StrategyRetestEvidence:
-    """Index persisted evidence by market, exact symbol and strategy name."""
-
-    def __init__(self, backtests=(), walk_forward=(), *, min_windows: int = 3, source: str = "provided"):
-        self.min_windows = max(min_windows, 1)
-        self.source = source
-        self.backtests = self._index(backtests)
-        self.walk_forward = self._index(walk_forward)
-
-    @staticmethod
-    def _index(rows) -> dict:
-        result = defaultdict(list)
-        for row in rows:
-            timestamp = _stamp(row.get("created_at"))
-            if timestamp is not None:
-                key = (str(row.get("market") or "").upper(), row.get("ticker"), row.get("strategy_name"))
-                result[key].append((timestamp, row))
-        for records in result.values():
-            records.sort(key=lambda item: (item[0], item[1].get("id") or 0), reverse=True)
-        return result
-
-    @classmethod
-    def from_database(cls, market: str, names, *, min_windows: int, path: Path | None = None):
-        if path is None:
-            from web.db.connection import DB_PATH
-
-            path = DB_PATH
-        if not names:
-            return cls(min_windows=min_windows, source="no_retest_strategies")
-        fields = {
-            "backtest_results": "id, strategy_name, ticker, market, created_at, period, is_valid, "
-                                "num_trades, validation_policy_json",
-            "walk_forward_results": "id, strategy_name, ticker, market, created_at, total_windows, "
-                                    "valid_windows, is_overfit, min_windows, windows_json",
-        }
-        try:
-            with closing(sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True)) as db:
-                db.row_factory = sqlite3.Row
-                placeholders = ", ".join("?" for _ in names)
-                rows = [
-                    [dict(row) for row in db.execute(
-                        f"SELECT {columns} FROM {table} WHERE UPPER(market) = ? "
-                        f"AND strategy_name IN ({placeholders})",
-                        (market, *names),
-                    )]
-                    for table, columns in fields.items()
-                ]
-        except sqlite3.DatabaseError:
-            logger.info("No readable strategy retest evidence for %s", market, exc_info=True)
-            return cls(min_windows=min_windows, source="database_unavailable")
-        return cls(*rows, min_windows=min_windows, source="persisted_as_of")
-
-    def report(self, market: str, ticker: str, strategy: str, *, as_of: pd.Timestamp,
-               last_completed: date | None) -> dict:
-        """Require published evidence and fully completed, disjoint test windows."""
-        key = (market, ticker, strategy)
-        bt_stamp, backtest = next(
-            ((stamp, row) for stamp, row in self.backtests.get(key, ()) if stamp <= as_of), (None, {}),
-        )
-        wf_stamp, walk = next(
-            ((stamp, row) for stamp, row in self.walk_forward.get(key, ()) if stamp <= as_of), (None, {}),
-        )
-        bt_available = _last_completed(market, bt_stamp) if bt_stamp is not None else None
-        wf_available = _last_completed(market, wf_stamp) if wf_stamp is not None else None
-        period = str(backtest.get("period") or "").split("~")
-        start, end = map(_date, period) if len(period) == 2 else (None, None)
-        bt_policy = _execution_payload(backtest.get("validation_policy_json"), market).get("execution")
-        walk_policy = _execution_payload(walk.get("windows_json"), market)
-        backtest_ready = bool(
-            last_completed and bt_available and start and end and start < end <= min(last_completed, bt_available)
-            and backtest.get("is_valid") == 1 and (_finite(backtest.get("num_trades")) or 0) > 0
-            and bt_policy
-        )
-
-        windows = walk_policy.get("windows")
-        window_periods, returns, sharpes = [], [], []
-        all_windows_as_of = isinstance(windows, list)
-        if all_windows_as_of:
-            for window in windows:
-                if not isinstance(window, dict):
-                    all_windows_as_of = False
-                    continue
-                train_start, train_end, test_start, test_end = (
-                    _date(window.get(field)) for field in ("train_start", "train_end", "test_start", "test_end")
-                )
-                if not (
-                    last_completed and wf_available and train_start and train_end and test_start and test_end
-                    and train_start < train_end < test_start < test_end <= min(last_completed, wf_available)
-                ):
-                    all_windows_as_of = False
-                    continue
-                if (window.get("valid") is True and (_finite(window.get("train_trades")) or 0) > 0
-                        and (_finite(window.get("test_trades")) or 0) > 0
-                        and all(_finite(window.get(field)) is not None for field in (
-                            "train_return", "train_sharpe", "test_return", "test_sharpe",
-                        ))):
-                    window_periods.append((test_start, test_end))
-                    returns.append(float(window["test_return"]))
-                    sharpes.append(float(window["test_sharpe"]))
-        window_periods.sort()
-        non_overlapping = all(
-            previous[1] < current[0] for previous, current in zip(window_periods, window_periods[1:])
-        )
-        mean_return = fmean(returns) if returns else None
-        mean_sharpe = fmean(sharpes) if sharpes else None
-        matching_execution = bool(bt_policy and bt_policy == walk_policy.get("execution"))
-        # A negative training Sharpe skips the old relative degradation test.
-        # Require positive results on the actual held-out windows as well.
-        qualified = bool(
-            all_windows_as_of and walk.get("total_windows") == len(windows)
-            and walk.get("valid_windows") == len(window_periods)
-            and len(window_periods) >= max(self.min_windows, _finite(walk.get("min_windows")) or 0)
-            and non_overlapping and walk.get("is_overfit") == 0
-        )
-        walk_ready = qualified and mean_return > 0 and mean_sharpe > 0
-        return {
-            "ready_for_review": backtest_ready and walk_ready and matching_execution,
-            "matching_execution": matching_execution,
-            "source": self.source,
-            "backtest": {
-                "ready": backtest_ready, "id": backtest.get("id"), "period": backtest.get("period"),
-                "created_at": backtest.get("created_at"), "closed_trades": backtest.get("num_trades"),
-            },
-            "walk_forward": {
-                "ready": walk_ready, "id": walk.get("id"), "created_at": walk.get("created_at"),
-                "qualified_windows": len(window_periods), "non_overlapping": non_overlapping if window_periods else None,
-                "window_checks_passed": qualified,
-                "mean_test_return": mean_return, "mean_test_sharpe": mean_sharpe,
-                "as_of": all_windows_as_of, "overfit": walk.get("is_overfit"),
-            },
-        }
-
-
 def legacy_catalog(market: str, *, strategies=None, config=None):
     """Identify the predeclared rules separately from runtime scoring or DB availability."""
     if market not in MARKETS:
@@ -249,23 +67,24 @@ def legacy_catalog(market: str, *, strategies=None, config=None):
             except (OSError, TypeError, ValueError, yaml.YAMLError) as exc:
                 logger.warning("Could not read legacy strategy %s: %s", name, exc)
     legacy = []
-    retest = []
+    retest = {}
     for strategy in sorted({strategy.name: strategy for strategy in strategies}.values(), key=lambda row: row.name):
         if strategy.market not in ("ALL", market) or strategy.timeframe != "1d":
             continue
         if strategy.status in LEGACY_STATUSES and strategy.strategy_type == "indicator":
-            retest.append(strategy.name)
+            retest[strategy.name] = strategy_signature(strategy)
             try:
                 legacy.append((strategy, _rule_key(strategy)))
             except (AttributeError, KeyError, TypeError, ValueError) as exc:
                 logger.warning("Legacy strategy %s has incomplete rules: %s", strategy.name, exc)
                 legacy.append((strategy, None))
         elif strategy.status in RETEST_STATUSES:
-            retest.append(strategy.name)
+            retest[strategy.name] = strategy_signature(strategy)
     policy_identity = {
+        "retest_execution_model": EXECUTION_MODEL,
         "weights": config["weights"][market], "ensemble": config.get("ensemble", {}), "consensus": config.get("consensus", {}),
         "strategies": [
-            [strategy.name, strategy.category, strategy.allowed_signal_types, group]
+            [strategy.name, strategy.category, strategy.allowed_signal_types, group, retest[strategy.name]]
             for strategy, group in legacy
         ],
     }
@@ -318,7 +137,7 @@ class LegacyComparator:
         """
         if market != self.market:
             raise ValueError("comparator market does not match input market")
-        cutoff = _stamp(as_of)
+        cutoff = evidence_time(as_of)
         if cutoff is None:
             raise ValueError("as_of must be a valid timestamp")
         bars, status = self._price_bars(bars, cutoff)
@@ -350,8 +169,10 @@ class LegacyComparator:
                 "legacy_policy": "legacy_indicator_strategies_research_only",
                 "retest_policy": "same_symbol_execution_positive_nonoverlapping_tests_v2",
                 "retest": {
-                    name: self.evidence.report(market, ticker, name, as_of=cutoff, last_completed=last_completed)
-                    for name in self.retest
+                    name: self.evidence.report(
+                        market, ticker, name, as_of=cutoff, last_completed=last_completed, current_signature=signature,
+                    )
+                    for name, signature in self.retest.items()
                 },
             },
         }
@@ -402,7 +223,7 @@ class LegacyComparator:
         if result["buy_consensus"] and not details["strategy_errors"]:
             try:
                 technical = self.technical.score(ticker, bars)
-                score = _finite(technical["score"])
+                score = finite_number(technical["score"])
                 if technical["details"].get("error") or score is None or not 0 <= score <= 1:
                     raise ValueError("invalid technical score")
             except Exception as exc:
@@ -415,7 +236,7 @@ class LegacyComparator:
 
     @staticmethod
     def _axis(value, source: str, minimum: int, maximum: int, *, discrete: bool = False) -> dict:
-        observed = _finite(value)
+        observed = finite_number(value)
         valid = observed is not None and minimum <= observed <= maximum and (
             not discrete or observed in {-1, 0, 1}
         )
@@ -433,7 +254,7 @@ class LegacyComparator:
         # Daily timestamps are exchange-local session labels. The caller
         # supplies completed bars and the exchange schedule verifies the cutoff.
         session_dates = bars.index.tz_localize(None).normalize()
-        last_completed = _last_completed(self.market, cutoff)
+        last_completed = last_completed_session(self.market, cutoff)
         if last_completed is None:
             return pd.DataFrame(), "insufficient_history"
         allowed = session_dates <= pd.Timestamp(last_completed)

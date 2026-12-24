@@ -64,6 +64,37 @@ def test_252_prior_sessions_are_indicator_only_and_first_evaluated_close_can_ent
     assert result.trades[0]["entry_time"].startswith(df.index[WARMUP_BARS + 1].date().isoformat())
 
 
+@pytest.mark.parametrize("first_mark", [90, 100, 110, 125])
+def test_first_next_open_round_trip_starts_with_cash(first_mark):
+    df = _bar_frame([110, first_mark, 90, 100], [110, 100, 100, 100])
+    engine = BacktestEngine.for_market("US", {"initial_capital_us": 100_000, "commission_us": 0, "slippage": 0})
+    result = engine.run(df, _strategy(), market="US")
+    assert result.num_trades == 1 and result.trades[0]["pnl"] == 0
+    assert result.total_return == pytest.approx(0)
+    if first_mark == 90:
+        assert result.max_drawdown == pytest.approx(-.0999)
+
+
+def test_first_trade_includes_both_commissions_and_spread():
+    df = _bar_frame([110, 125, 90, 105], [110, 100, 100, 105])
+    engine = BacktestEngine.for_market("KRX", {"initial_capital_krx": 100_000, "commission_krx": .001, "slippage": .002})
+    result = engine.run(df, _strategy(), market="KRX")
+    trade, = result.trades
+    expected = trade["size"] * (105 - 100.2 - .001 * (105 + 100.2))
+    assert trade["pnl"] == pytest.approx(expected)
+    assert result.total_return == pytest.approx(expected / 100_000)
+    assert engine.execution_policy("KRX", 252)["model"] == "long_only_next_open_v2"
+
+
+def test_final_unclosed_position_respects_the_same_initial_cash():
+    df = _bar_frame([110, 125, 120], [110, 100, 120])
+    engine = BacktestEngine.for_market("US", {"initial_capital_us": 100_000, "commission_us": 0, "slippage": 0})
+    with pytest.warns(UserWarning, match="Some trades remain open"):
+        result = engine.run(df, _strategy(), market="US")
+    assert result.num_trades == 0
+    assert result.total_return == pytest.approx(.1998)
+
+
 def test_walk_forward_matches_the_engine_and_excludes_no_trade_or_failed_folds():
     prefix = [100] * WARMUP_BARS
     leg = [110, 100, 100, 90, 100, 100]

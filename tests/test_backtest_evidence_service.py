@@ -5,7 +5,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from backtester.engine import EXECUTION_MODEL, WARMUP_BARS
+from backtester.engine import BacktestEngine, WARMUP_BARS
 from strategy.models import Strategy
 from web.db import connection, migrate
 from web.services.backtest_evidence_service import BacktestEvidenceService
@@ -39,15 +39,20 @@ def _strategy(name, status="validated_v2", strategy_type="indicator"):
 
 
 def _policy(market="KRX", *, windows=None):
-    policy = {"execution": {"model": EXECUTION_MODEL, "market": market, "warmup_bars": WARMUP_BARS}}
+    policy = {"execution": BacktestEngine.for_market(market).execution_policy(market, WARMUP_BARS, _strategy("ready"))}
     if windows is not None:
         policy["windows"] = windows
     return json.dumps(policy)
 
 
 def _windows(valid):
-    return [{"valid": idx < valid, "train_trades": 1, "test_trades": int(idx < valid)}
-            for idx in range(4)]
+    return [
+        {"valid": idx < valid, "train_trades": 1, "test_trades": int(idx < valid),
+         "train_start": "2023-01-03", "train_end": "2023-12-28",
+         "test_start": f"2024-{idx + 1:02}-05", "test_end": f"2024-{idx + 1:02}-25",
+         "train_return": .03, "train_sharpe": .9, "test_return": .015, "test_sharpe": .8}
+        for idx in range(4)
+    ]
 
 
 @pytest.fixture
@@ -111,9 +116,9 @@ def test_evidence_report_uses_latest_rows_without_promoting_status(evidence_db):
         ]:
             db.execute(
                 """INSERT INTO backtest_results
-                   (strategy_name, ticker, market, is_valid, created_at,
+                   (strategy_name, ticker, market, is_valid, created_at, period,
                     num_trades, avg_holding_days, annual_trade_rate, validation_policy_json)
-                   VALUES ('ready', ?, 'KRX', ?, ?, 9, 8.0, 4.0, ?)""",
+                   VALUES ('ready', ?, 'KRX', ?, ?, '2023-01-03~2024-05-31', 9, 8.0, 4.0, ?)""",
                 (ticker, valid, created_at, _policy()),
             )
         for idx in range(5):
@@ -169,8 +174,8 @@ def test_walk_forward_overfit_is_not_ready(evidence_db):
             db.execute(
                 """INSERT INTO backtest_results
                    (strategy_name, ticker, market, is_valid, avg_holding_days,
-                    annual_trade_rate, validation_policy_json, num_trades)
-                   VALUES ('overfit', ?, 'KRX', 1, 8.0, 4.0, ?, 10)""",
+                    annual_trade_rate, validation_policy_json, num_trades, period)
+                   VALUES ('overfit', ?, 'KRX', 1, 8.0, 4.0, ?, 10, '2023-01-03~2024-05-31')""",
                 (f"K{idx}", _policy()),
             )
         db.execute(
@@ -294,3 +299,78 @@ def test_latest_evidence_cannot_pass_using_other_markets_or_no_trade_windows(evi
     assert result["evidence_by_market"]["KRX"]["walk_forward"]["usable_latest_results"] == 0
     assert result["evidence_by_market"]["US"]["walk_forward"]["usable_latest_results"] == 1
     assert service.build_report(market="US")["strategies"][0]["backtest"]["latest_results"] == 0
+
+
+@pytest.mark.parametrize("invalid", ["other_ticker", "negative", "overlap", "mismatched_fee", "unpublished"])
+def test_evidence_report_enforces_shared_symbol_and_window_gate(evidence_db, invalid):
+    strategy = _strategy("incomplete")
+    windows = _windows(3)
+    if invalid == "negative":
+        windows[1]["test_return"] = -.25
+    elif invalid == "overlap":
+        windows[1]["test_start"] = windows[0]["test_end"]
+    elif invalid == "unpublished":
+        windows[2]["test_end"] = "2099-01-02"
+    policy = json.loads(_policy(windows=windows))
+    if invalid == "mismatched_fee":
+        policy["execution"]["commission"] += .001
+    with connection.get_db() as db:
+        db.execute("INSERT INTO strategies(name, status) VALUES ('incomplete', 'validated_v2')")
+        db.execute(
+            """INSERT INTO backtest_results (strategy_name, ticker, market, is_valid, num_trades,
+                   period, avg_holding_days, annual_trade_rate, validation_policy_json)
+               VALUES ('incomplete', 'K0', 'KRX', 1, 20, '2023-01-03~2024-05-31', 8, 4, ?)""",
+            (_policy(),),
+        )
+        db.execute(
+            """INSERT INTO walk_forward_results (strategy_name, ticker, market, total_windows,
+                   valid_windows, is_overfit, min_windows, windows_json)
+               VALUES ('incomplete', ?, 'KRX', 4, 3, 0, 3, ?)""",
+            ("K1" if invalid == "other_ticker" else "K0", json.dumps(policy)),
+        )
+    row = BacktestEvidenceService(_Registry([strategy]), min_tested_tickers=1).build_report()["strategies"][0]
+    assert row["backtest"]["supported"]
+    assert row["walk_forward"]["passing_latest_results"] == 0
+    assert row["evidence_state"] == "insufficient_walk_forward"
+
+
+def test_cli_walk_forward_result_is_readable_without_losing_dates_or_rounding_to_zero(evidence_db, monkeypatch):
+    import sys
+    from backtester.walk_forward import WalkForwardResult, WindowResult
+    from scripts import walk_forward_validate as cli
+
+    strategy = _strategy("cli")
+    engine = BacktestEngine.for_market("KRX")
+    execution = engine.execution_policy("KRX", WARMUP_BARS, strategy)
+    windows = [WindowResult(window_idx=i, **data) for i, data in enumerate(_windows(3))]
+    for window in windows[:3]:
+        window.train_sharpe = .0004
+        window.test_sharpe = .00025
+    windows[3].test_sharpe = float("nan")
+    result = WalkForwardResult(
+        strategy.name, "K0", windows=windows, total_windows=4, valid_windows=3, execution_policy=execution,
+    )
+    with connection.get_db() as db:
+        db.execute("INSERT INTO strategies(name, status) VALUES ('cli', 'validated_v2')")
+        db.execute(
+            """INSERT INTO backtest_results (strategy_name, ticker, market, is_valid, num_trades,
+                   period, avg_holding_days, annual_trade_rate, validation_policy_json)
+               VALUES ('cli', 'K0', 'KRX', 1, 20, '2023-01-03~2024-05-31', 8, 4, ?)""",
+            (json.dumps({"execution": execution}),),
+        )
+    monkeypatch.setattr(cli.StrategyRegistry, "get_validated", lambda self: [strategy])
+    monkeypatch.setattr(cli, "KRXFetcher", lambda **_: SimpleNamespace(get_ohlcv=lambda *a: None))
+    monkeypatch.setattr(cli.WalkForwardValidator, "validate", lambda *args, **kw: result)
+    monkeypatch.setattr(sys, "argv", ["walk_forward_validate.py", "--tickers", "K0"])
+    cli.main()
+    with connection.get_db() as db:
+        raw = db.execute("SELECT windows_json FROM walk_forward_results WHERE ticker='K0'").fetchone()[0]
+        data = json.loads(raw)
+        assert data["windows"][1]["test_end"] == "2024-02-25"
+        assert data["windows"][0]["test_sharpe"] == .00025
+        assert data["windows"][3]["test_sharpe"] is None and "NaN" not in raw
+    report = BacktestEvidenceService(_Registry([strategy]), min_tested_tickers=1)
+    assert report.build_report()["strategies"][0]["evidence_ready"]
+    strategy.parameters["position_size"] = .5
+    changed = report.build_report()["strategies"][0]
+    assert not changed["evidence_ready"] and changed["evidence_state"] == "legacy_backtest_evidence"

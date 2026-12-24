@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 import logging
 
 import pandas as pd
 from backtesting import Backtest
 from backtesting import Strategy as BtStrategy
+from backtesting.lib import compute_stats
 
 from strategy.models import Strategy
 from utils.config_loader import load_config
@@ -14,8 +17,17 @@ from .metrics import BacktestResult
 from .signals import SignalGenerator
 
 logger = logging.getLogger("money_mani.backtester.engine")
-EXECUTION_MODEL = "long_only_next_open_v1"
+EXECUTION_MODEL = "long_only_next_open_v2"
 WARMUP_BARS = 252
+
+
+def strategy_signature(strategy: Strategy) -> str:
+    """Bind evidence to the actual signal definition and sizing, not a mutable name."""
+    definition = {
+        "rules": strategy.rules, "indicators": strategy.indicators, "parameters": strategy.parameters,
+        "timeframe": strategy.timeframe, "type": strategy.strategy_type,
+    }
+    return hashlib.sha256(json.dumps(definition, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
 
 
 def history_start(evaluation_start: str, warmup_bars: int = WARMUP_BARS) -> str:
@@ -92,7 +104,7 @@ class BacktestEngine:
         engine._market = market
         return engine
 
-    def execution_policy(self, market: str, warmup_bars: int) -> dict:
+    def execution_policy(self, market: str, warmup_bars: int, strategy: Strategy | None = None) -> dict:
         return {
             "model": EXECUTION_MODEL,
             "market": market,
@@ -100,6 +112,10 @@ class BacktestEngine:
             "commission": self._commission_for(market),
             "slippage": self.slippage,
             "warmup_bars": warmup_bars,
+            "strategy_signature": strategy_signature(strategy) if strategy is not None else None,
+            "equity_basis": "initial_capital",
+            "exit_policy": "signal_next_open",
+            "terminal_position": "mark_to_market",
         }
 
     def run(
@@ -139,6 +155,16 @@ class BacktestEngine:
         )
 
         stats = bt.run()
+        # A market order queued in init() can fill at the second bar's open.
+        # backtesting.py backfills the first equity point from that bar's close,
+        # losing the first P&L and fees. No fills can occur on the signal bar.
+        # Keep the actual trade ledger and all subsequent mark-to-market values.
+        curve = stats["_equity_curve"]
+        if curve["Equity"].iloc[0] != self.initial_capital:
+            curve = curve.copy()
+            curve.iat[0, curve.columns.get_loc("Equity")] = self.initial_capital
+            stats["_equity_curve"] = curve
+            stats = compute_stats(stats=stats, data=bt_df)
 
         # Determine period string from data index
         start = str(bt_df.index[0].date()) if hasattr(bt_df.index[0], "date") else str(bt_df.index[0])

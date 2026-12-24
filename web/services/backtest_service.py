@@ -38,7 +38,7 @@ class BacktestService:
         fetcher = KRXFetcher(delay=0.5) if market == "KRX" else USFetcher()
         backtest_config = load_config().get("backtest", {})
         engine = BacktestEngine.for_market(market, backtest_config)
-        execution_policy = engine.execution_policy(market, WARMUP_BARS)
+        execution_policy = engine.execution_policy(market, WARMUP_BARS, strat)
         period_start = backtest_config.get("default_period", "2013-01-01")
         fetch_start = history_start(period_start)
 

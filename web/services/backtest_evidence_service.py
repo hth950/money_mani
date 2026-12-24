@@ -7,11 +7,12 @@ the latest persisted backtest and walk-forward rows.
 
 from __future__ import annotations
 
-import json
-from collections import Counter, defaultdict
-from datetime import datetime, timezone
+from collections import Counter
 
-from backtester.engine import EXECUTION_MODEL, WARMUP_BARS
+import pandas as pd
+
+from backtester.engine import strategy_signature
+from scoring.retest_evidence import StrategyRetestEvidence, last_completed_session
 from strategy.registry import StrategyRegistry
 from utils.config_loader import load_config
 from web.db.connection import get_db
@@ -35,7 +36,7 @@ class BacktestEvidenceService:
         self.registry = registry or StrategyRegistry()
         self.min_tested_tickers = max(int(min_tested_tickers), 1)
         self.min_walk_forward_tickers = max(int(min_walk_forward_tickers), 1)
-        self.min_walk_forward_windows = max(int(min_walk_forward_windows), 1)
+        self.min_walk_forward_windows = max(int(min_walk_forward_windows), 3)
         if min_ticker_pass_rate is None:
             try:
                 thresholds = load_config().get("backtest", {}).get(
@@ -47,22 +48,6 @@ class BacktestEvidenceService:
             except Exception:
                 min_ticker_pass_rate = 0.20
         self.min_ticker_pass_rate = min(max(float(min_ticker_pass_rate), 0.0), 1.0)
-
-    @staticmethod
-    def _latest_by_key(rows: list[dict], key_fields: tuple[str, ...]) -> dict[str, dict]:
-        """Keep the newest row for each strategy/evidence key.
-
-        Queries are ordered oldest-first, so assignment naturally replaces a
-        stale append-only record with the latest one.
-        """
-        latest: dict[str, dict] = defaultdict(dict)
-        for row in rows:
-            name = row.get("strategy_name")
-            if not name:
-                continue
-            key = tuple((row.get(field) or "") for field in key_fields)
-            latest[name][key] = row
-        return dict(latest)
 
     def _load_strategies(self) -> tuple[list, list[dict]]:
         strategies = []
@@ -80,39 +65,18 @@ class BacktestEvidenceService:
             strategies.append(strategy)
         return strategies, errors
 
-    @staticmethod
-    def _execution_payload(raw: str | None, market: str) -> dict:
-        try:
-            payload = json.loads(raw or "null")
-        except (TypeError, ValueError):
-            return {}
-        if not isinstance(payload, dict):
-            return {}
-        execution = payload.get("execution")
-        if (
-            not isinstance(execution, dict)
-            or execution.get("model") != EXECUTION_MODEL
-            or execution.get("market") != market
-            or not isinstance(execution.get("warmup_bars"), int)
-            or execution["warmup_bars"] < WARMUP_BARS
-        ):
-            return {}
-        return payload
-
-    def _valid_walk_forward_count(self, row: dict, market: str) -> int:
-        windows = self._execution_payload(row.get("windows_json"), market).get("windows")
-        if not isinstance(windows, list) or len(windows) != row["total_windows"]:
-            return 0
-        closed_trade_windows = sum(
-            isinstance(window, dict)
-            and window.get("valid") is True
-            and isinstance(window.get("train_trades"), int) and window["train_trades"] > 0
-            and isinstance(window.get("test_trades"), int) and window["test_trades"] > 0
-            for window in windows
-        )
-        return closed_trade_windows if closed_trade_windows == row["valid_windows"] else 0
-
-    def _assess_market(self, strategy, db_status, market, bt_rows, wf_rows, bt_history, wf_history):
+    def _assess_market(self, strategy, db_status, market, bt_rows, wf_rows, bt_history, wf_history, *,
+                       evidence, as_of):
+        # Keep the cross-symbol coverage requirement, but require the same
+        # ticker to have both kinds of evidence under the same fill policy.
+        cutoff = last_completed_session(market, as_of) if bt_rows or wf_rows else None
+        signature = strategy_signature(strategy)
+        by_symbol = {
+            ticker: evidence.report(
+                market, ticker, strategy.name, as_of=as_of, last_completed=cutoff, current_signature=signature,
+            )
+            for ticker in {row["ticker"] for row in (*bt_rows, *wf_rows)}
+        }
         tested_count = len(bt_rows)
         valid_count = sum(
             row["is_valid"] == 1 and (row["num_trades"] or 0) > 0 for row in bt_rows
@@ -121,7 +85,7 @@ class BacktestEvidenceService:
             row for row in bt_rows
             if row["avg_holding_days"] is not None
             and row["annual_trade_rate"] is not None
-            and self._execution_payload(row["validation_policy_json"], market)
+            and by_symbol[row["ticker"]]["backtest"]["auditable"]
         ]
         pass_rate = valid_count / tested_count if tested_count else 0.0
         policy_auditable = len(audited_bt) == tested_count and tested_count > 0
@@ -131,14 +95,10 @@ class BacktestEvidenceService:
             and valid_count > 0
             and policy_auditable
         )
-        usable_wf = [
-            row for row in wf_rows
-            if self._valid_walk_forward_count(row, market) >= max(
-                self.min_walk_forward_windows, row["min_windows"] or 0,
-            )
-        ]
-        overfit_wf = [row for row in usable_wf if row["is_overfit"] == 1]
-        passing_wf = [row for row in usable_wf if row["is_overfit"] == 0]
+        checks = [by_symbol[row["ticker"]] for row in wf_rows]
+        usable_wf = [check for check in checks if check["walk_forward"]["usable"]]
+        overfit_wf = [check for check in usable_wf if check["walk_forward"]["overfit"] == 1]
+        passing_wf = [check for check in usable_wf if check["ready_for_review"]]
         walk_forward_supported = len(passing_wf) >= self.min_walk_forward_tickers and not overfit_wf
 
         reason = ""
@@ -168,7 +128,7 @@ class BacktestEvidenceService:
             reason = f"{len(overfit_wf)} usable {market} walk-forward result(s) flag overfit"
         elif len(passing_wf) < self.min_walk_forward_tickers:
             state = "insufficient_walk_forward"
-            reason = (f"usable {market} walk-forward coverage is {len(passing_wf)}, "
+            reason = (f"matched positive {market} walk-forward coverage is {len(passing_wf)}, "
                       f"minimum {self.min_walk_forward_tickers}")
         else:
             state = "ready"
@@ -212,7 +172,7 @@ class BacktestEvidenceService:
             backtest_rows = [
                 dict(row)
                 for row in db.execute(
-                    """SELECT id, strategy_name, ticker, UPPER(market) AS market, is_valid, num_trades,
+                    """SELECT id, strategy_name, ticker, UPPER(market) AS market, period, is_valid, num_trades,
                               avg_holding_days, annual_trade_rate,
                               validation_policy_json, created_at
                        FROM backtest_results
@@ -232,10 +192,11 @@ class BacktestEvidenceService:
 
         bt_history = Counter((row["strategy_name"], row["market"]) for row in backtest_rows)
         wf_history = Counter((row["strategy_name"], row["market"]) for row in walk_forward_rows)
-        latest_backtests = self._latest_by_key(backtest_rows, ("market", "ticker"))
-        latest_walk_forward = self._latest_by_key(
-            walk_forward_rows, ("market", "ticker")
+        as_of = pd.Timestamp.now(tz="UTC")
+        evidence = StrategyRetestEvidence(
+            backtest_rows, walk_forward_rows, min_windows=self.min_walk_forward_windows,
         )
+        latest_backtests, latest_walk_forward = evidence.latest_by_strategy(as_of)
 
         report_rows = []
         for strategy in strategies:
@@ -258,7 +219,7 @@ class BacktestEvidenceService:
                            if key[0] == venue]
                 by_market[venue] = self._assess_market(
                     strategy, db_status, venue, bt_rows, wf_rows,
-                    bt_history[(strategy.name, venue)], wf_history[(strategy.name, venue)],
+                    bt_history[(strategy.name, venue)], wf_history[(strategy.name, venue)], evidence=evidence, as_of=as_of,
                 )
             evidence_market = max(markets, key=lambda venue: (
                 by_market[venue]["evidence_ready"],
@@ -285,7 +246,7 @@ class BacktestEvidenceService:
         yaml_names = {strategy.name for strategy in strategies}
 
         return {
-            "generated_at": datetime.now(timezone.utc).isoformat(),
+            "generated_at": as_of.isoformat(),
             "policy": {
                 "min_tested_tickers": self.min_tested_tickers,
                 "min_ticker_pass_rate": self.min_ticker_pass_rate,
@@ -320,7 +281,8 @@ class BacktestEvidenceService:
             "limitations": [
                 "readiness is evidence reporting only and never changes a strategy status",
                 "legacy backtest rows without validation_policy_json are counted as recorded but not policy-auditable",
-                "readiness requires current execution evidence within a single market",
+                "passing walk-forward results require a matching valid backtest on the same symbol and policy",
+                "held-out windows must be disjoint with positive mean return and mean Sharpe",
             ],
             "strategies": sorted(report_rows, key=lambda row: row["name"]),
         }
