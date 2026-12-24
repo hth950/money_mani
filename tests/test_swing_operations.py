@@ -310,3 +310,47 @@ def test_delayed_report_defers_without_consuming_another_session_or_budget(ledge
         assert list(map(tuple, db.execute("SELECT phase, state, attempts FROM swing_jobs ORDER BY claimed_at"))) == [
             ("turnover", "deferred", 1), ("turnover:evening", "done", 1)]
     assert swing_clock.due("US", "turnover", stamp("2026-12-25T00:30Z")) is None
+
+
+@pytest.mark.parametrize("ready", [0, 3, 4, None])
+def test_evening_krx_uses_full_publication_window_without_burst_or_second_collection(ledger, monkeypatch, ready):
+    jobs = []
+    missing = {"status": "missing", "ranking_sources": {"KOSPI": {
+        "rejected": {"dated_krx_report": "KRX report not published after close"}}}}
+    def execute(market, day, group, clock):
+        jobs.append(clock())
+        return {"status": "available"} if ready == len(jobs)-1 else missing
+    monkeypatch.setattr(swing_clock, "_execute", execute)
+    start = stamp(DAY + "T12:30Z")
+    for minute in range(151):
+        now = start + timedelta(minutes=minute, seconds=minute % 2)
+        swing_clock.tick("KRX", "turnover", clock=lambda: now)
+    assert jobs == [start + timedelta(minutes=i*30) for i in range(5 if ready is None else ready+1)]
+    with connection.get_db() as db:
+        row = db.execute("SELECT phase,state,attempts FROM swing_jobs").fetchone()
+        assert tuple(row) == ("turnover:evening", "deferred" if ready is None else "done", len(jobs))
+    assert not swing_clock.due("US", "turnover", start)
+
+
+def test_krx_reports_failed_final_validation_as_error(ledger, monkeypatch):
+    rejected = {"dated_krx_report": "KRX report not published after close",
+                "kis_krx_turnover": "KRX ranking totals mismatch"}
+    missing = {"status": "missing", "ranking_sources": {"KOSPI": {"rejected": rejected}}}
+    monkeypatch.setattr(swing_clock, "_execute", lambda *args: missing)
+    swing_clock.tick("KRX", "turnover", clock=lambda: stamp(DAY + "T14:30Z"))
+    with connection.get_db() as db:
+        assert db.execute("SELECT state FROM swing_jobs WHERE phase='turnover:evening'").fetchone()[0] == "error"
+
+
+def test_evening_resumes_at_next_half_hour_after_previous_retry_limit(ledger, monkeypatch):
+    claimed = stamp(DAY + "T12:42:00.100Z")
+    with connection.get_db() as db:
+        db.execute("""INSERT INTO swing_jobs(market,session_date,phase,state,attempts,claimed_at)
+                      VALUES('KRX',?,'turnover:evening','error',3,?)""", (DAY, claimed.isoformat()))
+    monkeypatch.setattr(swing_clock, "_execute", lambda *args: {"status": "available"})
+    for minute in (43, 71, 72, 102):
+        now = stamp(DAY + "T12:00Z") + timedelta(minutes=minute)
+        result = swing_clock.tick("KRX", "turnover", clock=lambda: now)
+        assert (result is not None) == (minute == 72)
+    with connection.get_db() as db:
+        assert tuple(db.execute("SELECT state,attempts FROM swing_jobs").fetchone()) == ("done", 4)

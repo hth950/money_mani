@@ -7,6 +7,7 @@ import re
 from datetime import datetime, timedelta
 from functools import lru_cache
 
+from market_data import swing_krx_turnover
 from market_data.swing_master import BOARDS, get, stamp, symbol, utc_now
 from market_data.swing_prices import _PROVIDER_ERRORS, kis_quote
 
@@ -207,6 +208,12 @@ def _kis_us(board, day):
 
 def _rejection(exc):
     if type(exc) is ValueError and str(exc) in (
+        "KRX ranking totals mismatch", "KRX ranking day mismatch",
+        "KRX master unavailable", "KRX ranking listing mismatch",
+        "KRX subranges do not reproduce parent", "KRX ranking changed during verification",
+        "unresolved KRX rank boundary", "unfinished KRX ranking", "invalid KRX ranking page",
+        "invalid KRX turnover quantity", "duplicate KRX ranking row", "overlapping KRX price ranges",
+        "insufficient KRX ranking depth", "ambiguous KRX listing",
         "unverified KIS ranking session",
         "unexpected KIS rank or exchange",
         "incomplete or duplicate turnover ranking",
@@ -245,6 +252,26 @@ def fetch_ranks(market, day, boards=None):
                 b: {"source": None, "rejected": {"dated_krx_report": _rejection(exc)}}
                 for b in BOARDS[market]
             }
+            # Preserve the dated exchange report as the primary source. In the
+            # last evening slot (or the next preparation) require both verified
+            # KRX-only KIS screens together. Never freeze just one venue.
+            if re.fullmatch(r"\d{4}-\d{2}-\d{2}", day) and utc_now() >= datetime.fromisoformat(day + "T23:30:00+09:00"):
+                try:
+                    rankings = {b: swing_krx_turnover.verified_ranking(b, day) for b in BOARDS[market]}
+                    unique = {r["ticker"] for result in rankings.values() for r in result["rows"]}
+                    if (len(unique) != 120 or any(len(r["rows"]) != 60 for r in rankings.values())
+                            or len({r["master_observed_at"] for r in rankings.values()}) != 1):
+                        raise ValueError("incomplete or duplicate turnover ranking")
+                except _PROVIDER_ERRORS as secondary:
+                    for detail in diagnostics.values():
+                        detail["rejected"]["kis_krx_turnover"] = _rejection(secondary)
+                else:
+                    for b, ranking in rankings.items():
+                        diagnostics[b].update({k: ranking[k] for k in (
+                            "source", "observed_at", "requested_at", "master_observed_at", "venue",
+                            "currency", "verified", "bounds",
+                        )})
+                    return rankings, [], diagnostics
             return {}, ["krx_dated_turnover_missing"], diagnostics
     rankings, reasons = {}, []
     for board in boards or BOARDS[market]:

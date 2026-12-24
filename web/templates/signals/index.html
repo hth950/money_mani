@@ -128,7 +128,8 @@
       <p>종목 목록 {{ q.master_at or '—' }} · 주간 선정일 {{ q.weekly_session or '—' }} · 가격 수집 {{ q.price_at or '—' }}</p>
       {% for warning in q.master_warnings %}<p>{{ reason(warning) }}</p>{% endfor %}
       {% for venue, source in q.rankings.items() %}
-        <p>{{ venue }} · {{ source.source }}
+        <p>{{ venue }} · {{ reason(source.source) }}
+          {% if source.get('verified') %}<small>{{ source.verified }}종목 확인 · {{ source.currency }}</small>{% endif %}
           {% for provider, error in source.get('rejected',{}).items() %}<small>{{ provider }} 제외 · {{ reason(error) }}</small>{% endfor %}
         </p>
       {% endfor %}

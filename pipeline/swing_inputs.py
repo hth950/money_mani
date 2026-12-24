@@ -74,6 +74,8 @@ def policy(market):
         "macro": {k: value for k, value in load_config("scoring.yaml").get("macro", {}).items()
                   if k in {"enabled", "vix_anchors", "vix_thresholds", "scores"}},
     }
+    if market == "KRX":
+        spec["turnover"] = "dated_krx_or_verified_kis_v1"
     version = RULES + "-" + hashlib.sha256(store.dumps(spec).encode()).hexdigest()[:16]
     return version, spec, comparator
 

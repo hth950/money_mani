@@ -31,9 +31,9 @@ def due(market: str, group: str, now: datetime):
     opening, closing = times
     minute = int((now - opening).total_seconds() // 60)
     after = int((now - closing).total_seconds() // 60)
-    if market == "KRX" and group == "turnover" and 360 <= after < 450:
-        # The public KRX daily archive often replaces its midday file around 21:00 KST.
-        # The capture path reuses already verified boards and only requests missing ones.
+    if market == "KRX" and group == "turnover" and 360 <= after < 510:
+        # Publication of the closing revision can slip past 23:00 KST.
+        # The lease backs off on delays and stops immediately on success.
         return day, "turnover:evening"
     if ((group == "prepare" and -60 <= minute < -15)
             or (group == "news" and -30 <= minute < -15)
@@ -61,17 +61,26 @@ def _claim(market, day, phase, now):
         row = db.execute("""SELECT state,claimed_at,finished_at,attempts FROM swing_jobs
             WHERE market=? AND session_date=? AND phase=?""", (market, day, phase)).fetchone()
         if row:
-            if row["state"] not in ("running", "error") or row["attempts"] >= 3:
+            evening = market == "KRX" and phase == "turnover:evening"
+            if row["state"] not in ("running", "error") and not (evening and row["state"] == "deferred"):
+                return False
+            if not evening and row["attempts"] >= 3:
                 return False
             # A crashed scheduler must not burn a second news budget or publish
             # a second alert. Only deterministic, idempotent work can resume.
             if phase not in ("prepare", "freeze", "turnover", "turnover:evening", "settle"):
                 return False
-            if row["state"] == "error":
+            if evening:
+                # At most five half-hour slots on a regular day. Count from
+                # the start of the claimed minute to avoid drift from network latency.
+                since = datetime.fromisoformat(row["claimed_at"]).replace(second=0, microsecond=0)
+                ttl = 30
+            elif row["state"] == "error":
+                since = datetime.fromisoformat(row["finished_at"] or row["claimed_at"])
                 ttl = 1 if phase == "freeze" else 5
             else:
+                since = datetime.fromisoformat(row["claimed_at"])
                 ttl = 5 if phase == "freeze" else 25
-            since = datetime.fromisoformat(row["finished_at"] or row["claimed_at"])
             if now - since < timedelta(minutes=ttl):
                 return False
             db.execute("""UPDATE swing_jobs SET claimed_at=?,attempts=attempts+1,
@@ -158,8 +167,9 @@ def tick(market, group, *, clock=utc_now):
         result = _execute(market, day, group, clock)
         payload = store.dumps(result)
         state = "error" if group in ("prepare", "turnover") and result.get("status") == "missing" else "done"
-        if market == "KRX" and phase == "turnover" and state == "error" and any(
+        if market == "KRX" and phase in ("turnover", "turnover:evening") and state == "error" and any(
             src.get("rejected", {}).get("dated_krx_report") == "KRX report not published after close"
+            and "kis_krx_turnover" not in src.get("rejected", {})
             for src in result.get("ranking_sources", {}).values()
         ):
             state = "deferred"
