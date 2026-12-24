@@ -48,6 +48,7 @@ class Day:
     outcomes: dict = field(default_factory=lambda: defaultdict(dict))
     axis_count: int = 0
     comparison_complete: bool = True
+    tickers: dict = field(default_factory=dict)
 
     def available(self, arm):
         return self.complete and (arm != "E" or self.comparison_complete)
@@ -161,8 +162,24 @@ def _nonoverlap(days, net, horizon):
     return phases
 
 
-def _sensitivity(days, baskets, horizon, arm):
-    """Drop each eligible symbol globally. Re-rank both portfolios and shrink the basket."""
+def _display_names(days):
+    """Keep renames together and distinguish reused symbols without exposing internal IDs."""
+    history, owners = defaultdict(dict), defaultdict(set)
+    for day in days:
+        for mid, instrument in day.symbols.items():
+            ticker = day.tickers.get(mid, instrument)
+            history[instrument].setdefault(ticker, day.date)
+            owners[ticker].add(instrument)
+    return {
+        instrument: " → ".join(tickers) + (
+            f" ({min(tickers.values())})" if any(len(owners[t]) > 1 for t in tickers) else ""
+        )
+        for instrument, tickers in history.items()
+    }
+
+
+def _sensitivity(days, baskets, horizon, arm, names):
+    """Drop one instrument across all dates. Re-rank both portfolios and shrink the basket."""
     worst = {"net": None, "index": None, "basket": None, "price": None}
     failed, worst_ticker = [], None
     symbols, portfolios = set(), []
@@ -187,7 +204,8 @@ def _sensitivity(days, baskets, horizon, arm):
                 symbol = day.symbols[mid]
                 alternate_price[symbol] = _returns(day.picks("B", symbol), outcomes)
         portfolios.append((basket, (base, bool(ids)), alternate, base_price, alternate_price))
-    for symbol in sorted(symbols):
+    rows = []
+    for symbol in sorted(symbols, key=names.get):
         nets, indices, basket_deltas, price_deltas = [], [], [], []
         for basket, base, alternate, base_price, alternate_price in portfolios:
             value, invested = alternate.get(symbol, base)
@@ -215,10 +233,14 @@ def _sensitivity(days, baskets, horizon, arm):
             if mean is not None and (worst[key] is None or mean < worst[key]):
                 worst[key] = mean
                 if key == "basket":
-                    worst_ticker = symbol
+                    worst_ticker = names[symbol]
         if not passed:
-            failed.append(symbol)
+            failed.append(names[symbol])
+        rows.append({"ticker": names[symbol], "passed": passed,
+                     "days": {k: len(v) for k, v in series.items()},
+                     "mean_pct": {k: _mean(v) for k, v in series.items()}})
     return {"tested": len(symbols), "passed": bool(symbols) and not failed,
+            "rows": rows,
             "worst_mean_pct": worst, "worst_basket_ticker": worst_ticker, "failed": failed}
 
 
@@ -229,6 +251,7 @@ def _ticker_weights(day, ids):
 
 
 def _summarize(days, baskets, horizon, arm, mature):
+    names = _display_names(days)
     net, doubled, index_spread, doubled_spread, basket_delta, price_delta = [], [], [], [], [], []
     allocation, turnovers, previous = Counter(), [], None
     picked = cash = valid_picked = wins = 0
@@ -266,7 +289,7 @@ def _summarize(days, baskets, horizon, arm, mature):
     drawdowns = [row["max_drawdown_pct"] for row in phases if row["max_drawdown_pct"] is not None]
     sensitivity = None
     if mature and horizon == PRIMARY and arm not in ("A", "E"):
-        sensitivity = _sensitivity(days, baskets, horizon, arm)
+        sensitivity = _sensitivity(days, baskets, horizon, arm, names)
     return {
         "planned_days": len(days), "valid_days": valid, "missing_days": len(days) - valid,
         "coverage_pct": _pct(valid, len(days)), "picked_days": picked, "valid_picked_days": valid_picked,
@@ -277,7 +300,7 @@ def _summarize(days, baskets, horizon, arm, mature):
         "vs_price": _comparison(price_delta, horizon), "distinct_tickers": len(allocation),
         "turnover_pct": _mean(turnovers), "max_drawdown_pct": max(drawdowns, default=None),
         "concentration_pct": _pct(max(allocation.values(), default=0), sum(allocation.values())),
-        "most_selected_ticker": allocation.most_common(1)[0][0] if allocation else None,
+        "most_selected_ticker": names[allocation.most_common(1)[0][0]] if allocation else None,
         "nonoverlap": phases, "leave_one_out": sensitivity,
     }
 
@@ -309,14 +332,15 @@ def _read_days(db, market, version, schedule, dates, as_of):
         return list(days.values())
     axis = "flow" if market == "KRX" else "news"
     for row in db.execute(f"""
-        SELECT m.id,m.run_id,m.ticker,m.{axis} axis,
+        SELECT m.id,m.run_id,m.ticker,m.instrument_id,m.{axis} axis,
                json_extract(m.features_json, '$.comparison.status') AS comparison_status
         FROM swing_members m
         JOIN swing_runs r ON r.id=m.run_id WHERE {where} AND m.eligible=1
     """, args):
         day = runs.get(row["run_id"])
         if day is not None:
-            day.symbols[row["id"]] = row["ticker"]
+            day.symbols[row["id"]] = row["instrument_id"]
+            day.tickers[row["id"]] = row["ticker"]
             day.eligible.append(row["id"])
             day.comparison_complete &= row["comparison_status"] == "available"
             day.axis_count += isinstance(row["axis"], (int, float)) and isfinite(row["axis"])
@@ -498,10 +522,10 @@ def _read_report(db, market, version, as_of, *, adjudicating):
         "caveats": [
             "Each return is a percentage-point, price-only cohort result. Cash days earn zero. "
             "A missing run or any missing selected outcome stays missing.",
-            "The index follows the invested names' boards. The basket holds every eligible name "
-            "at equal weight on invested days and cash on an arm's cash days.",
+            "The basket holds all eligible instruments at equal weight, including on an arm's cash days. "
+            "The index follows selected instruments' boards or the equal-weight basket's boards on cash days.",
             "Turnover is mean one-way change between adjacent planned allocations including cash. "
-            "Concentration is the largest symbol share of invested daily allocations.",
+            "Concentration is the largest instrument share of invested daily allocations.",
             "Drawdown is the worst observed non-overlapping phase drawdown. A missing label breaks "
             "the equity curve. Overlapping cohort returns are never compounded.",
             "The fixed review uses 2,000 paired circular date-block bootstrap samples of holding-period "

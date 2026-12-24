@@ -102,3 +102,17 @@ def test_new_board_links_only_active_evidence_and_never_sends_twice(board_db, mo
     assert swing_alerts.observations(first["run_id"], send=sender, now=now) == "duplicate"
     assert len(notices) == 1 and "NVDA" in notices[0] and "LMT" not in notices[0]
     assert "매수" not in notices[0]
+
+
+def test_owner_sees_per_instrument_sensitivity_table(board_db, monkeypatch):
+    base = swing_board.validation("US")
+    row = {"ticker": "GOLD (2026-02-03)", "passed": False, "days": {"basket": 58},
+           "mean_pct": {"net": 2.2, "index": .12, "basket": -.41, "price": .05}}
+    base["horizons"]["10"]["D"]["leave_one_out"] = {
+        "tested": 1, "failed": [row["ticker"]], "worst_mean_pct": {"basket": -.41}, "rows": [row],
+    }
+    monkeypatch.setattr(swing_board, "validation", lambda *a: base)
+    screen = TestClient(app_for_test("owner")).get("/validation?venue=US&period=10")
+    assert screen.status_code == 200
+    assert "GOLD (2026-02-03)" in screen.text and "58일" in screen.text
+    assert "현금일에도 전체 적격" in screen.text and "제외 종목" in screen.text

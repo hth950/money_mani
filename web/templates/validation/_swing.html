@@ -63,13 +63,25 @@
      {% endfor %}<td>{{ pct(r.turnover_pct,False) }}</td>
    </tr>{% endfor %}</tbody>
  </table></div>
- <p class="s-caption">종목을 고른 날은 전체 적격 종목을 같은 비중으로 보유한 경우와, 현금일은 현금 보유와 비교합니다. {{ period }}거래일 묶음을 2,000번 재표집합니다. 가격 기반 선별은 B입니다.</p>
+ <p class="s-caption">현금일에도 전체 적격 종목을 같은 비중으로 보유한 수익률과 비교합니다. {{ period }}거래일 묶음을 2,000번 재표집합니다. 가격 기반 선별은 B입니다.</p>
  {% for arm,r in primary.items() %}
  <details class="s-more"><summary>{{ arm }} · {{ arm_name(arm) }}의 비중복 결과와 종목 의존도</summary>
    <p>최다 선정 종목 {{ r.most_selected_ticker or '—' }} · 서로 다른 종목 {{ r.distinct_tickers }}개 · 누락 {{ r.missing_days }}일</p>
    {% if r.leave_one_out %}
      <p>{{ r.leave_one_out.tested }}개 종목을 하나씩 제외해 재계산했습니다. 동일 비중 대비 최소 평균 차이는 {{ pct(r.leave_one_out.worst_mean_pct.basket,True,'%p') }}입니다.</p>
-     {% if r.leave_one_out.failed %}<p>제외 시 기준 미달 · {{ r.leave_one_out.failed|join(', ') }}</p>{% endif %}
+     {% if r.leave_one_out.rows %}
+     <div class="s-scroll"><table class="s-table">
+       <thead><tr><th>제외 종목</th><th>동일 비중 비교일</th><th>순수익률</th><th>지수 대비</th><th>동일 비중 대비</th>
+         {% if arm in ('C','D') %}<th>가격 선별 대비</th>{% endif %}<th>결과</th></tr></thead>
+       <tbody>{% for item in r.leave_one_out.rows %}<tr>
+         <th>{{ item.ticker }}</th><td>{{ item.days.basket }}일</td><td>{{ pct(item.mean_pct.net) }}</td>
+         <td>{{ pct(item.mean_pct.index,True,'%p') }}</td><td>{{ pct(item.mean_pct.basket,True,'%p') }}</td>
+         {% if arm in ('C','D') %}<td>{{ pct(item.mean_pct.price,True,'%p') }}</td>{% endif %}
+         <td>{{ '유지' if item.passed else '기준 미달' }}</td>
+       </tr>{% endfor %}</tbody>
+     </table></div>
+     {% elif r.leave_one_out.failed %}<p>제외 시 기준 미달 · {{ r.leave_one_out.failed|join(', ') }}</p>{% endif %}
+   {% elif arm in ('A','E') %}<p>참고군은 개별 종목 제외 판정 대상에서 제외합니다.</p>
    {% else %}<p>종목별 제외 결과는 최초 평가 만기 후 10거래일 기준으로 공개합니다.</p>{% endif %}
    {% for phase in r.nonoverlap %}<small>시작 간격 {{ phase.offset }}일 · {{ phase.valid_days }}건 · 평균 {{ pct(phase.avg_net_pct) }} · 낙폭 {{ pct(phase.max_drawdown_pct,False) }}</small>{% endfor %}
  </details>

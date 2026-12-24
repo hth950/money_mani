@@ -199,3 +199,31 @@ def test_comparator_outage_is_missing_not_uninvested_cash(database):
         arms = report["horizons"]["5"]
         assert arms["B"]["cash_days"] == 1 and arms["E"]["cash_days"] == 0
         assert arms["E"]["missing_days"] == 1
+
+
+def test_reused_ticker_counts_as_new_security_but_verified_rename_does_not(database):
+    schedule = calendar.exchange_schedule("US").loc["2025-02-03":]
+    dates = schedule.index[:3].strftime("%Y-%m-%d").tolist()
+    with connection.get_db() as db:
+        for i, (ticker, stable_id) in enumerate([("GOLD", "old"), ("GOLD", "new"), ("RENAMED", "new")]):
+            stamp = schedule["close"].iloc[i].isoformat()
+            rid = add_run(db, "US", dates[i], stamp, stamp)
+            mid = db.execute("""INSERT INTO swing_members(run_id,ticker,instrument_id,board,benchmark,eligible)
+                VALUES(?,?,?,'NYSE','^GSPC',1)""", (rid, ticker, stable_id)).lastrowid
+            db.execute("INSERT INTO swing_ranks VALUES(?,?,'B',10,1,1)", (rid, mid))
+            _insert_label(db, mid, schedule, i, 10, 2)
+            other = member(db, rid, "ALWAYS", "NYSE", "^GSPC")
+            _insert_label(db, other, schedule, i, 10, 1)
+        days = metrics._read_days(db, "US", "one", schedule, dates, schedule["close"].iloc[15])
+    baskets = [metrics.Basket.from_day(day, 10) for day in days]
+    result = metrics._summarize(days, baskets, 10, "B", True)
+    assert result["distinct_tickers"] == 2
+    assert result["concentration_pct"] == pytest.approx(200 / 3)
+    assert result["turnover_pct"] == 50
+    assert result["most_selected_ticker"] == f"GOLD → RENAMED ({dates[1]})"
+    exclusions = result["leave_one_out"]
+    assert exclusions["tested"] == 3 and len(exclusions["rows"]) == 3
+    assert {r["ticker"] for r in exclusions["rows"]} == {
+        "ALWAYS", f"GOLD ({dates[0]})", f"GOLD → RENAMED ({dates[1]})"}
+    assert all(r["days"]["basket"] == 3 for r in exclusions["rows"])
+    assert all("net" in r["mean_pct"] for r in exclusions["rows"])
