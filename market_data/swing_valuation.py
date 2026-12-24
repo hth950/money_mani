@@ -1,0 +1,155 @@
+"""Bind valuation observations to a specific listing and completed trading session."""
+from __future__ import annotations
+
+from datetime import datetime, timedelta, timezone
+import math
+from zoneinfo import ZoneInfo
+
+from market_data.calendar import completed_sessions, session_times
+from market_data.swing_master import stamp, symbol
+from market_data.swing_prices import ZONES, kis_quote
+
+VERSION = "listing_quote_v1"
+EXCHANGES = {
+    "KOSPI": ("KSC",),
+    "KOSDAQ": ("KOE",),
+    "NASDAQ": ("NMS", "NGM", "NCM"),
+    "NYSE": ("NYQ",),
+}
+
+
+def _number(value):
+    if isinstance(value, bool):
+        return None
+    try:
+        result = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return result if math.isfinite(result) else None
+
+
+def _yahoo_info(code):
+    import yfinance as yf
+
+    return yf.Ticker(code).get_info()
+
+
+def _yahoo(market, ticker, board, session, close, clock):
+    code = ticker + {"KOSPI": ".KS", "KOSDAQ": ".KQ"}.get(board, "")
+    info = _yahoo_info(code)
+    observed = clock()
+    if (
+        not isinstance(info, dict)
+        or info.get("symbol") != code
+        or info.get("exchange") not in EXCHANGES[board]
+        or info.get("quoteType") != "EQUITY"
+        or info.get("currency") != ("KRW" if market == "KRX" else "USD")
+    ):
+        return {}, {"status": "invalid", "reason": "quote_identity_mismatch"}
+    timestamp = _number(info.get("regularMarketTime"))
+    price = _number(info.get("regularMarketPrice"))
+    if timestamp is None or timestamp <= 0 or timestamp > observed.timestamp():
+        return {}, {"status": "invalid", "reason": "invalid_quote_time"}
+    quoted = datetime.fromtimestamp(timestamp, tz=timezone.utc)
+    closing = session_times(market, session)[1]
+    reference = {"symbol": code, "exchange": info["exchange"], "regular_quote_at": stamp(quoted),
+                 "price": price, "observed_at": stamp(observed)}
+    if quoted.astimezone(ZoneInfo(ZONES[market])).date().isoformat() != session or quoted < closing - timedelta(minutes=1):
+        return {}, {**reference, "status": "stale", "reason": "unconfirmed_session_close"}
+    if not price or not math.isclose(price, close, rel_tol=1e-6, abs_tol=0.01 if market == "US" else 0.1):
+        return {}, {**reference, "status": "invalid", "reason": "quote_close_mismatch"}
+    values = {key: _number(info.get(field)) for key, field in (
+        ("per", "trailingPE"), ("pbr", "priceToBook"), ("roe", "returnOnEquity"),
+        ("div", "dividendYield"), ("profit_margin", "profitMargins"),
+    )}
+    dividend = _number(info.get("dividendRate"))
+    basis = "reported_dividend_yield" if values["div"] is not None else None
+    if dividend is not None and dividend >= 0 and (market == "KRX" or values["div"] is None):
+        values["div"] = dividend / price * 100
+        basis = "dividend_rate_over_regular_close"
+    if values["div"] is not None and values["div"] < 0:
+        values["div"] = basis = None
+    if market == "KRX":
+        values.pop("profit_margin")
+    present = {k: v for k, v in values.items() if v is not None}
+    return present, {**reference, "status": "available" if present else "missing",
+                      "sector": info.get("sector"), "dividend_basis": basis}
+
+
+def _kis(ticker, close, volume, clock):
+    # FHKST01010100 has no session date. Require the exact symbol, price AND
+    # volume of the dated daily bar, then independently check the two ratios.
+    data = kis_quote(
+        "/uapi/domestic-stock/v1/quotations/inquire-price", "FHKST01010100",
+        {"FID_COND_MRKT_DIV_CODE": "J", "FID_INPUT_ISCD": ticker},
+    )["output"]
+    if (
+        data.get("stck_shrn_iscd") != ticker or _number(data.get("stck_prpr")) != close
+        or _number(data.get("acml_vol")) != volume or volume <= 0 or data.get("temp_stop_yn") != "N"
+    ):
+        return {}, {"status": "invalid", "reason": "kis_dated_bar_mismatch"}
+    values, checks = {}, {}
+    for name, denominator in (("per", "eps"), ("pbr", "bps")):
+        ratio, divisor = _number(data.get(name)), _number(data.get(denominator))
+        if ratio is None or ratio <= 0 or divisor is None or divisor <= 0:
+            checks[name] = "missing_or_nonpositive"
+        elif abs(close / divisor - ratio) > 0.011:
+            checks[name] = "ratio_mismatch"
+        else:
+            checks[name] = "verified"
+            values[name] = ratio
+    return values, {
+        "status": "available" if len(values) == 2 else "partial" if values else "missing",
+        "checks": checks, "basis": "matched_dated_close_and_volume", "price": close, "shares": volume,
+        "observed_at": stamp(clock()), "time_precision": "observation_only",
+    }
+
+
+def _attempt(fn, clock):
+    started = clock()
+    try:
+        values, proof = fn()
+    except Exception as exc:
+        values, proof = {}, {"status": "error", "reason": type(exc).__name__}
+    return values, {"requested_at": stamp(started), **proof, "completed_at": stamp(clock())}
+
+
+def snapshot(collector, market, member, bars, clock):
+    """One verified Yahoo listing and optional Korean multiples from a read-only KIS quote."""
+    board, ticker = member["board"], member["ticker"]
+    session = member["as_of_session"]
+    close, volume = _number(member.get("close")), _number(bars["data"][-1][-1])
+    if (
+        board not in EXCHANGES or board not in (("KOSPI", "KOSDAQ") if market == "KRX" else ("NASDAQ", "NYSE"))
+        or not member.get("instrument_id") or symbol(market, ticker) != ticker
+        or not close or close <= 0 or not volume or volume <= 0
+        or bars["days"][-1] != session or _number(bars["data"][-1][-2]) != close
+        or completed_sessions(market, clock(), 1) != [session]
+    ):
+        return {"status": "invalid", "reason": "valuation_reference_mismatch", "details": {}}
+
+    values, yahoo = _attempt(lambda: _yahoo(market, ticker, board, session, close, clock), clock)
+    providers = dict.fromkeys(values, "yfinance")
+    sources = {"yfinance": yahoo}
+    if market == "KRX" and not {"per", "pbr"} <= values.keys():
+        fallback, sources["kis"] = _attempt(lambda: _kis(ticker, close, volume, clock), clock)
+        for key, value in fallback.items():
+            if key not in values:
+                providers[key] = "kis"
+                values[key] = value
+    provenance = {
+        "source": "+".join(sorted(set(providers.values()))) or "none",
+        "instrument_id": member["instrument_id"], "symbol": yahoo.get("symbol") or ticker,
+        "board": board, "reference_session": session, "metric_sources": providers,
+        "quote_checks": sources, "observed_at": stamp(clock()), "period_verified": False,
+        "roe_unit": "ratio", "dividend_unit": "percentage_points", "dividend_basis": yahoo.get("dividend_basis"),
+    }
+    result = collector.score_observed(market, ticker, values, yahoo.get("sector"), provenance)
+    result["details"].update(provenance)
+    if not values:
+        statuses = {s["status"] for s in sources.values()}
+        result["details"]["data_status"] = next(
+            (s for s in ("invalid", "stale", "error") if s in statuses), "missing"
+        )
+        result["score"] = None
+    return result

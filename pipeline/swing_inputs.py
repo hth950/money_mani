@@ -13,7 +13,7 @@ import zlib
 import pandas as pd
 
 from llm.client import openrouter_model
-from market_data import swing_universe
+from market_data import swing_universe, swing_valuation
 from market_data.calendar import completed_sessions, session_times
 from market_data.swing_master import get
 from market_data.selection_shadow_sources import ShadowSources
@@ -58,7 +58,7 @@ def policy(market):
         "comparator": catalog[-1] if catalog else None,
         "provider": cfg.get("provider", "openrouter"),
         "model": openrouter_model(cfg, "lite"),
-        "news": swing_news.VERSION,
+        "news": swing_news.VERSION, "valuation": swing_valuation.VERSION,
         "prompt": hashlib.sha256(swing_news._PROMPT.encode()).hexdigest(),
         "watchlist": watchlist(market), "label": VERSION, "horizons": list(HORIZONS),
         "cost_pct": COST_PCT[market],
@@ -211,7 +211,8 @@ def _enrich(data, rows, sources, save, deadline, clock):
             break
         ticker = member["ticker"]
         fund = member["fundamental"] = observe(
-            lambda: fundamentals.score(ticker, market), "fundamentals", clock)
+            lambda: swing_valuation.snapshot(fundamentals, market, member, data["prices"][ticker], clock),
+            "fundamentals", clock)
         filings = member.get("filings", {})
         if filings.get("status") in ("available", "partial") and clock() < deadline:
             metric = "roe" if market == "KRX" else "profit_margin"

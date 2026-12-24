@@ -217,7 +217,7 @@ class FundamentalCollector:
             and supplied_sector != "Unknown"
             else None
         )
-        if not eng_sector:
+        if not eng_sector and not values.get("listing_bound"):
             eng_sector = _get_ticker_sector_eng(str(values.get("ticker", "")))
         raw_sector = eng_sector or "Unknown"
         benchmarks = self._get_sector_benchmarks(raw_sector)
@@ -421,13 +421,30 @@ class FundamentalCollector:
             "roe_unit": "ratio",
         }
         values = {name: self._optional_float(data.get(field)) for name, field in fields.items()}
+        return self._score_us_values(values, data, provenance)
+
+    def score_observed(self, market, ticker, metrics, sector, provenance):
+        """Score one listing-bound observation without a second provider query or cache lookup."""
+        keys = ("per", "pbr", "div", "roe")
+        if market == "US":
+            keys += ("profit_margin",)
+        values = {key: self._optional_float(metrics.get(key)) for key in keys}
+        if market == "KRX":
+            return self._score_krx_values({
+                **values, "ticker": ticker, "sector": sector, "listing_bound": True, "provenance": provenance,
+            }, provenance["source"])
+        if market != "US":
+            raise ValueError("unsupported market")
+        return self._score_us_values(values, {"sector": sector}, provenance)
+
+    def _score_us_values(self, values, data, provenance):
         available = [name for name, value in values.items() if value is not None]
         missing = [name for name, value in values.items() if value is None]
         scored_metrics = ("per", "roe", "div", "profit_margin")
         if data.get("status") == "error" or not any(metric in available for metric in scored_metrics):
             result = self._neutral_result(
                 "error" if data.get("status") == "error" else "unavailable",
-                data.get("reason") or "no_scored_metrics", "yfinance", metrics=tuple(fields),
+                data.get("reason") or "no_scored_metrics", "yfinance", metrics=tuple(values),
             )
             result["details"].update(
                 **values, **provenance, available_metrics=available, missing_metrics=missing, profit_score=0.5,
