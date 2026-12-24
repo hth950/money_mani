@@ -20,10 +20,28 @@
     <p>{{ {'^KS11':'코스피', '^KQ11':'코스닥', '^GSPC':'S&P 500'}.get(item.benchmark, item.benchmark) }} 수익률 {{ pct(item.index_ret20 * 100) }} · {{ item.price_source }}</p>
     {% set risk = item.risk %}
     {% if risk.risk_score is number %}
-    <p>위험 점수 {{ '%.1f'|format(risk.risk_score) }} / 100 · {{ {'HIGH':'높음','MEDIUM':'보통','LOW':'낮음','EXTREME':'매우 높음'}.get(risk.risk_level, risk.risk_level) }}
+    <p>위험 점수 {{ '%.1f'|format(risk.risk_score) }} / 100 · {{ {'HIGH':'높음','MEDIUM':'보통','LOW':'낮음','EXTREME':'매우 높음','VERY_HIGH':'매우 높음'}.get(risk.risk_level, risk.risk_level) }}
       {% if risk.volatility %} · 14일 평균 변동폭 {{ pct(risk.volatility.atr_pct * 100, False) }}{% endif %}
     </p>
-    {% if item.warnings %}<p>미확인 자료 {% for warning in item.warnings %}{{ {'fundamentals_available':'재무', 'flow_available':'수급', 'intel_available':'뉴스', 'macro_available':'VIX'}.get(warning,warning) }}{% if not loop.last %}, {% endif %}{% endfor %}</p>{% endif %}
+    {% if risk.axes and risk.axes.rsi is number %}
+      <p>14일 RSI {{ '%.1f'|format(risk.axes.rsi) }}{% if risk.axes.rsi >= 70 %} · 과매수 주의{% endif %}</p>
+    {% endif %}
+    {% if current_user.role == 'owner' and risk.portfolios %}
+      <div class="s-caption">
+      {% for ledger,p in risk.portfolios.items() %}
+        <p>{{ '전략' if ledger == 'strategy' else '모의' }} 장부 · 위험 {{ '%.1f'|format(p.risk_score) }}점
+        {% if p.known_sector_weight is number %}
+          · {{ p.sector }} 업종 {{ p.same_sector_positions }}종목 보유
+          · 후보 포함 추정 {{ '%.0f'|format(p.known_sector_weight * 100) }}%
+          {% if p.known_sector_weight > p.max_sector_weight %} · 업종 기준 {{ '%.0f'|format(p.max_sector_weight * 100) }}% 초과{% endif %}
+        {% else %} · 후보 업종 미확인{% endif %}
+        {% if p.unknown_sector_positions %} · 업종을 확인할 수 없는 보유 종목 {{ p.unknown_sector_positions }}개 제외{% endif %}
+        </p>
+      {% endfor %}
+      <p>종목당 {{ '%.0f'|format((risk.portfolios.values()|first).assumed_position_weight * 100) }}%를 가정한 추정치입니다. 실제 보유 비중은 반영하지 않습니다. 두 장부에 모두 보유분이 있으면 높은 위험 점수를 표시합니다.</p>
+      </div>
+    {% endif %}
+    {% if item.warnings %}<p>미확인·일부 누락 {% for warning in item.warnings %}{{ {'technical_available':'기술 지표', 'fundamentals_available':'재무', 'flow_available':'수급', 'intel_available':'뉴스', 'macro_available':'VIX'}.get(warning,warning) }}{% if not loop.last %}, {% endif %}{% endfor %}</p>{% endif %}
     {% endif %}
     {% for filing in item.disclosures %}
       <p>{{ filing.provider|upper }} 공시 · {% if filing.url %}<a href="{{ filing.url }}" target="_blank" rel="noopener noreferrer">{{ filing.description }} ↗</a>{% else %}{{ filing.description }}{% endif %}

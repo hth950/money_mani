@@ -82,7 +82,7 @@ def _latest_holdings(db, market, now, venue):
     return result
 
 
-def _quality(db, run, details, jobs):
+def _quality(db, run, details, jobs, *, owner=False):
     market_data = details.get("news", {})
     rows, coverage, missing = [], Counter(), Counter()
     if run:
@@ -104,6 +104,8 @@ def _quality(db, run, details, jobs):
             FROM swing_members m JOIN swing_decisions d ON m.id=d.member_id
             WHERE m.run_id=? ORDER BY m.eligible DESC,m.liquidity DESC,m.ticker""", (run["id"],)):
             member = dict(row)
+            if not owner and member["action"] == "WATCH":
+                member["explanation"] = "장전 관찰을 보류합니다."
             rows.append(member)
             if row["eligible"]:
                 coverage["eligible"] += 1
@@ -194,7 +196,11 @@ def board(*, now=None, owner=False):
             is_current = store.is_current(run, now)
             jobs = _jobs(db, market, clock["session"])
             details = json.loads(run["details_json"]) if run else {}
-            rows = store.observations(db, run["id"]) if is_current else []
+            rows = store.observations(db, run["id"], owner=owner) if is_current else []
+            if not owner:
+                for phase, job in jobs.items():
+                    if phase.startswith("holdings:"):
+                        job["result"] = {"status": job["result"].get("status", job["state"])}
             if rows:
                 from pipeline.swing_news import session_window
                 start = session_window(market, run["session_date"]).start
@@ -247,7 +253,7 @@ def board(*, now=None, owner=False):
                 "count": sum(r["action"] == "OBSERVE" for r in rows),
                 "decided": kst(run["decided_at"]) if run else None,
                 "state": run["state"] if run else None, "reason": run["reason"] if run else None,
-                "quality": _quality(db, run, details, jobs),
+                "quality": _quality(db, run, details, jobs, owner=owner),
                 "jobs": jobs, "validation": summary, "disclosures": disclosures,
                 "exploration": [d["ticker"] for d in details.get("discovery", [])],
             })

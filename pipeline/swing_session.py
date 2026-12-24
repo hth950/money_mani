@@ -10,11 +10,12 @@ import math
 import pandas as pd
 
 from market_data.calendar import completed_sessions
-from pipeline import swing_inputs as inputs, swing_news
+from pipeline import swing_exposure, swing_inputs as inputs, swing_news
 from pipeline.swing_controls import paused
 from scoring.entry_risk_scorer import EntryRiskScorer
 from scoring.swing_policy import Action, Snapshot, decide
 from scoring.swing_ranking import rank
+from scoring.technical_scorer import TechnicalScorer
 from web.db.connection import get_db
 from web.services import swing_store as store
 
@@ -46,21 +47,50 @@ def _usable(value, cutoff):
     return value.get("status") in ("available", "partial") and _by_cutoff(value.get("observed_at"), cutoff)
 
 
+def _unit(value):
+    if (isinstance(value, (int, float)) and not isinstance(value, bool)
+            and math.isfinite(value) and 0 <= value <= 1):
+        return float(value)
+    return None
+
+
+def _risk_axes(member, frame, macro, fund):
+    """Keep absent axes out of the dispersion estimate, even when E cannot run."""
+    scores = {"fundamental": fund, "macro": macro}
+    for source, axis in (("flow", "flow"), ("news", "intel")):
+        if member[source] is not None:
+            scores[axis] = (1 + member[source]) / 2
+    try:
+        technical = TechnicalScorer().score(member["ticker"], frame)
+        if not technical["details"].get("error"):
+            scores["technical"] = _unit(technical["score"])
+            rsi = technical["details"].get("rsi")
+            if isinstance(rsi, (int, float)) and not isinstance(rsi, bool) and 0 <= rsi <= 100:
+                scores["rsi"] = rsi
+    except Exception as exc:
+        log.warning("Technical axis unavailable for %s (%s)", member["ticker"], type(exc).__name__)
+    return {k: v for k, v in scores.items() if v is not None}
+
+
 def _news_for(member, news):
     if news.get("status") != "available":
         return None, []
     row = news.get("by_ticker", {}).get(member["ticker"])
     if not row:
         return 0, []
-    if row.get("instrument_id") != member["instrument_id"] or row.get("direction") not in (-1, 0, 1):
+    if (not isinstance(row, dict) or row.get("instrument_id") != member["instrument_id"]
+            or type(row.get("direction")) is not int or row["direction"] not in (-1, 0, 1)
+            or not isinstance(row.get("events"), list)):
         return None, []
     return row["direction"], row["events"]
 
 
-def _risk(scorer, market, member, frame, macro, positions):
+def _risk(scorer, market, member, frame, macro, portfolios, sector, fund):
+    scores = _risk_axes(member, frame, macro, fund)
     quality = {
         "price_available": True, "current_price": member["close"],
-        "fundamentals_available": member.get("fundamental", {}).get("status") == "available",
+        "technical_available": "technical" in scores,
+        "fundamentals_available": fund is not None and member["fundamental"]["status"] == "available",
         "flow_available": market != "KRX" or member["flow"] is not None,
         "intel_available": member["news"] is not None, "macro_available": macro is not None,
     }
@@ -70,18 +100,16 @@ def _risk(scorer, market, member, frame, macro, positions):
                         (frame.Low - prev).abs()], axis=1).max(axis=1)
         vol = {"atr_pct": float(tr.tail(14).mean() / member["close"]),
                "gap_pct": float(frame.Open.iloc[-1] / prev.iloc[-1] - 1)}
-        assessment = scorer.assess(
-            opportunity_score=None, positions=positions,
+        assessment = swing_exposure.assess_books(
+            scorer, portfolios, opportunity_score=None,
             market=market, ticker=member["ticker"], data_quality=quality,
-            sector=member.get("fundamental", {}).get("details", {}).get("sector"),
+            sector=sector, component_scores=scores,
             volatility=vol, macro_event={"macro_score": macro},
         )
-        if not math.isfinite(assessment["risk_score"]) or not 0 <= assessment["risk_score"] <= 100:
-            raise ValueError("invalid risk score")
         summary = {key: assessment[key] for key in (
-            "risk_level", "risk_score", "risk_breakdown", "risk_model_version", "hard_block_reason"
+            "risk_level", "risk_score", "risk_breakdown", "risk_model_version", "hard_block_reason", "portfolios"
         )}
-        return {**summary, "quality": quality, "volatility": vol, "status": "available"}
+        return {**summary, "quality": quality, "volatility": vol, "axes": scores, "status": "available"}
     except Exception as exc:
         log.warning("Risk unavailable for %s (%s)", member["ticker"], type(exc).__name__)
         return {"status": "error", "reason": type(exc).__name__, "quality": quality}
@@ -92,10 +120,17 @@ def _validate(member, frame, sessions, cutoff):
         return "listing_unresolved"
     if not all(_by_cutoff(member.get(key), cutoff) for key in ("observed_at", "benchmark_observed_at")):
         return "inputs_outside_cutoff"
-    if (len(frame) < 60 or not frame.index.is_unique or not frame.index.is_monotonic_increasing
+    if (not frame.index.is_unique or not frame.index.is_monotonic_increasing
             or member.get("as_of_session") != sessions[-1]
-            or frame.index[-21:].strftime("%Y-%m-%d").tolist() != sessions):
+            or frame.index[-60:].strftime("%Y-%m-%d").tolist() != sessions):
         return "incomplete_session_history"
+    # Preparation already checks corporate actions. Recheck the stored prices
+    # themselves before computing indicators, gaps or volatility from them.
+    recent = frame.tail(60)
+    if (not all(math.isfinite(x) and x > 0 for x in recent.to_numpy().flat)
+            or (recent.Low > recent[["Open", "Close"]].min(axis=1)).any()
+            or (recent.High < recent[["Open", "Close"]].max(axis=1)).any()):
+        return "invalid_price"
     for key in ("close", "ret20", "index_ret20", "liquidity"):
         value = member.get(key)
         if not isinstance(value, (int, float)) or not math.isfinite(value):
@@ -110,11 +145,13 @@ def _validate(member, frame, sessions, cutoff):
 
 def assess(data, news, market, cutoff, comparator, positions, scorer):
     members = data.get("members", [])
-    sessions = completed_sessions(market, cutoff, 21)
-    macro_input = data.get("macro", {})
+    sessions = completed_sessions(market, cutoff, 60)
+    frames, funds = {}, {}
+    macro_input = swing_exposure.mapping(data.get("macro"))
     latest_us = completed_sessions("US", cutoff, 1)[0]
-    macro = (macro_input.get("score") if _usable(macro_input, cutoff)
-             and macro_input.get("details", {}).get("session") == latest_us else None)
+    macro = (_unit(macro_input.get("score")) if _usable(macro_input, cutoff)
+             and macro_input.get("provider") == "cboe_daily"
+             and swing_exposure.mapping(macro_input.get("details")).get("session") == latest_us else None)
     for m in members:
         t = m["ticker"]
         m.update(flow=None, news=None, legacy_score=None, events=[], risk={"status": "not_applicable"})
@@ -130,16 +167,16 @@ def assess(data, news, market, cutoff, comparator, positions, scorer):
             continue
         m["close_history"] = frame.Close.tail(21).astype(float).tolist()
         m["news"], m["events"] = _news_for(m, news)
-        source = m.get("flow_input", {})
-        details = source.get("details", {})
+        source = swing_exposure.mapping(m.get("flow_input"))
+        details = swing_exposure.mapping(source.get("details"))
         flow = details.get("krx_flow_5d")
         if (market == "KRX" and source.get("provider") == "kis"
                 and _usable(source, cutoff) and source["status"] == "available"
                 and details.get("unit") == "KRW" and details.get("sessions") == sessions[-5:]
-                and isinstance(flow, (int, float)) and -1 <= flow <= 1):
+                and isinstance(flow, (int, float)) and not isinstance(flow, bool) and -1 <= flow <= 1):
             m["flow"] = flow
-        fundamental = m.get("fundamental", {})
-        fund = fundamental.get("score") if _usable(fundamental, cutoff) else None
+        fundamental = swing_exposure.verified_fundamental(m, sessions[-1], cutoff)
+        funds[t] = fund = _unit(fundamental.get("score"))
         try:
             if comparator is None:
                 raise RuntimeError("missing_comparator")
@@ -156,7 +193,13 @@ def assess(data, news, market, cutoff, comparator, positions, scorer):
         except Exception as exc:
             log.warning("E unavailable %s (%s)", t, type(exc).__name__)
             m["comparison"] = {"status": "missing", "reason": type(exc).__name__}
-        m["risk"] = _risk(scorer, market, m, frame, macro, positions)
+        frames[t] = frame
+    portfolios = swing_exposure.books(positions, members, data, market, sessions[-1], cutoff)
+    for m in members:
+        if m["eligible"]:
+            sector = swing_exposure.verified_sector(m, sessions[-1], cutoff)
+            t = m["ticker"]
+            m["risk"] = _risk(scorer, market, m, frames[t], macro, portfolios, sector, funds[t])
     ranks = rank(market, members)
     selected = {r.ticker for r in ranks if r.arm == "B" and r.selected}
     held = {p["ticker"] for p in positions if p["market"] == market}
@@ -256,17 +299,15 @@ def freeze(market, session, *, clock=inputs.utc_now):
         db.execute("BEGIN")
         data = inputs.read_preparation(db, market, session, version, cutoff)
         news = read_news(db, market, session, cutoff, spec)
-        positions = [dict(p) for p in db.execute("""
-            SELECT market,ticker FROM positions WHERE status='open'
-            UNION SELECT market,ticker FROM paper_positions WHERE status='open'""")]
+        positions = swing_exposure.held_rows(db, market, cutoff)
     try:
-        scorer = EntryRiskScorer()
+        scorer = EntryRiskScorer(spec["risk"]) if "risk" in spec else EntryRiskScorer()
     except Exception:
         log.exception("Risk service unavailable")
         scorer = None
     missing = not data or data.get("status") == "missing"
     members, ranks = assess(data, news, market, cutoff, comparator, positions, scorer)
-    details = {k: v for k, v in data.items() if k not in ("members", "prices")}
+    details = {k: v for k, v in data.items() if k not in ("members", "prices", "holding_sectors")}
     details.update(policy=spec, news={k: v for k, v in news.items() if k != "by_ticker"},
                    counts=dict(Counter(m["action"] for m in members)),
                    discovery=[{"ticker": key, "events": result["events"]}

@@ -116,7 +116,7 @@ def latest_run(db, market, as_of=None):
     ).fetchone()
 
 
-def observations(db, run_id):
+def observations(db, run_id, *, owner=False):
     rows = db.execute(
         """SELECT d.id,d.action,d.reason,d.direction,d.risk_json,
                   m.ticker,m.name AS ticker_name,m.instrument_id,m.board,m.benchmark,
@@ -132,6 +132,13 @@ def observations(db, run_id):
     for row in rows:
         item = dict(row)
         item["risk"] = json.loads(item.pop("risk_json"))
+        if not owner:
+            # Portfolio sizes, sector limits and duplicate holdings are specific
+            # to the owner's ledgers. Keep public observations on the same rank.
+            item["risk"].pop("portfolios", None)
+            item["risk"].get("risk_breakdown", {}).pop("portfolio", None)
+            if item["action"] == "WATCH":
+                item["reason"] = "장전 관찰을 보류합니다."
         features = json.loads(item.pop("features_json"))
         item["events"] = features.get("events", [])
         item["close_history"] = features.get("close_history", [])

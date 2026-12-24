@@ -45,7 +45,7 @@ def _merge(base: dict[str, Any], override: Mapping[str, Any]) -> dict[str, Any]:
     return result
 
 
-def _load_config() -> dict[str, Any]:
+def load_entry_risk_config() -> dict[str, Any]:
     try:
         with (Path(__file__).parent.parent / "config" / "risk.yaml").open() as handle:
             full = yaml.safe_load(handle) or {}
@@ -117,7 +117,7 @@ class EntryRiskScorer:
     def __init__(self, config: dict[str, Any] | None = None):
         source: Mapping[str, Any]
         if config is None:
-            self.config = _load_config()
+            self.config = load_entry_risk_config()
         else:
             source = config.get("entry_risk", config) if isinstance(config, Mapping) else {}
             self.config = _merge(DEFAULT_CONFIG, source)
@@ -165,8 +165,8 @@ class EntryRiskScorer:
             portfolio_inputs.get("duplicate_ticker")
             or portfolio_inputs.get("legacy_soft_reason")
             or (
-                portfolio_inputs.get("expected_sector_weight") is not None
-                and portfolio_inputs["expected_sector_weight"]
+                portfolio_inputs.get("known_sector_weight") is not None
+                and portfolio_inputs["known_sector_weight"]
                 > portfolio_inputs["max_sector_weight"]
             )
             or macro.get("event_imminent") is True
@@ -204,16 +204,22 @@ class EntryRiskScorer:
         candidate = (ticker or "").strip().casefold()
         candidate_market = (market or "").strip().casefold()
         known_sector = bool(clean_sector and clean_sector not in {"unknown", "미상"})
-        same_sector = 0
-        duplicate = False
+        same_sector = unknown_sector = 0
+        duplicate = counted_candidate = False
         for row in rows:
             row_market = str(row.get("market") or "").strip().casefold()
-            if candidate and str(row.get("ticker") or "").strip().casefold() == candidate and (not candidate_market or not row_market or row_market == candidate_market):
-                duplicate = True
-            if known_sector and str(row.get("sector") or "").strip().casefold() == clean_sector:
+            same_ticker = (bool(candidate) and str(row.get("ticker") or "").strip().casefold() == candidate
+                           and (not candidate_market or not row_market or row_market == candidate_market))
+            duplicate |= same_ticker
+            held_sector = str(row.get("sector") or "").strip().casefold()
+            if held_sector in {"", "unknown", "미상", "n/a", "none"}:
+                unknown_sector += 1
+            elif known_sector and held_sector == clean_sector:
                 same_sector += 1
+                counted_candidate |= same_ticker
         assumed = max(0.0, min(1.0, float(self.config.get("assumed_position_weight", .20))))
-        sector_weight = (same_sector + 1) * assumed if known_sector else None
+        slots = same_sector + int(not counted_candidate)
+        sector_weight = min(1.0, slots * assumed) if known_sector else None
         maximum = max(.01, min(1.0, float(self.config.get("max_sector_weight", .30))))
         score = 0.0 if sector_weight is not None else 20.0
         reasons: list[str] = []
@@ -227,6 +233,9 @@ class EntryRiskScorer:
             reasons.append(f"예상 섹터 비중 {sector_weight:.0%}가 기준 {maximum:.0%}를 넘습니다")
         else:
             reasons.append(f"예상 섹터 비중 {sector_weight:.0%} (기준 {maximum:.0%})")
+        if unknown_sector:
+            score = max(score, 20.0)
+            reasons.append(f"보유 종목 중 {unknown_sector}개의 업종을 확인하지 못해 확인된 항목만 추정했습니다")
         if duplicate:
             score = max(score, 85.0)
             reasons.append("동일 종목을 이미 보유 중입니다")
@@ -237,7 +246,9 @@ class EntryRiskScorer:
             "positions_count": len(rows),
             "same_sector_positions": same_sector,
             "assumed_position_weight": assumed,
-            "expected_sector_weight": sector_weight,
+            "expected_sector_weight": None if unknown_sector else sector_weight,
+            "known_sector_weight": sector_weight,
+            "unknown_sector_positions": unknown_sector,
             "max_sector_weight": maximum,
             "duplicate_ticker": duplicate,
             "sector": sector or "Unknown",
@@ -320,7 +331,9 @@ class EntryRiskScorer:
         return _component(sum(risks) / len(risks), weight, reasons, {"axis_scores": values, "strategy_agreement": agreement})
 
     def _data_quality(self, quality: Mapping[str, Any], weight: float) -> dict[str, Any]:
-        unavailable = [key for key in ("price_available", "fundamentals_available", "flow_available", "intel_available", "macro_available") if quality.get(key) is False]
+        unavailable = [key for key in ("price_available", "technical_available", "fundamentals_available",
+                                       "flow_available", "intel_available", "macro_available")
+                       if quality.get(key) is False]
         delayed = bool(quality.get("price_delayed", False) or quality.get("data_delayed", False))
         age = _number(quality.get("data_age_minutes", quality.get("price_age_minutes")))
         score = min(80.0, len(unavailable) * 25.0)

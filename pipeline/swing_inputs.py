@@ -17,9 +17,10 @@ from market_data import swing_universe, swing_valuation
 from market_data.calendar import completed_sessions, session_times
 from market_data.swing_master import get
 from market_data.selection_shadow_sources import ShadowSources
-from pipeline import swing_news
+from pipeline import swing_exposure, swing_news
 from pipeline.swing_controls import paused
 from scoring.data_collectors import FundamentalCollector, MacroCollector
+from scoring.entry_risk_scorer import load_entry_risk_config
 from scoring.swing_comparator import LegacyComparator, legacy_catalog
 from scoring.swing_ranking import ADDITIONAL_WEIGHT, CONSENSUS_THRESHOLD, PICKS
 from utils.config_loader import load_config
@@ -56,6 +57,7 @@ def policy(market):
         "rules": RULES, "picks": PICKS, "adjustment": ADDITIONAL_WEIGHT,
         "consensus_threshold": CONSENSUS_THRESHOLD, "market": market,
         "comparator": catalog[-1] if catalog else None,
+        "portfolio_risk": swing_exposure.VERSION, "risk": load_entry_risk_config(),
         "provider": cfg.get("provider", "openrouter"),
         "model": openrouter_model(cfg, "lite"),
         "news": swing_news.VERSION, "valuation": swing_valuation.VERSION,
@@ -216,6 +218,13 @@ def _enrich(data, rows, sources, save, deadline, clock):
         if (i + 1) % 10 == 0:
             save()
     save()
+    if clock() < deadline:
+        try:
+            swing_exposure.supplement(data, clock, deadline)
+            if data.get("holding_sectors"):
+                save()
+        except Exception:
+            log.exception("Holding sector supplement unavailable for %s", market)
     # The independent annual comparison is diagnostic only. Collect it last to
     # preserve the full cross section of time-sensitive observations.
     for i, member in enumerate(rows):
