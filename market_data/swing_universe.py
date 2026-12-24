@@ -25,6 +25,7 @@ from market_data.swing_prices import (
     BENCH,
     FIELDS,
     KRX_CLOSE_BASIS,
+    KrxHistoryRequests,
     ZONES,
     fetch_history,
 )
@@ -101,7 +102,7 @@ def _attach_krx_turnover(frame, item, sessions, reports):
     frame.attrs["amount_source"] = "dated_krx_market_reports"
 
 
-def _frame_for(market, item, sessions, cutoff, live, *, krx_reports=None):
+def _frame_for(market, item, sessions, cutoff, live, *, krx_reports=None, krx_batch=None):
     start, end = sessions[0], sessions[-1]
     listed_on = item.get("listed_on")
     if listed_on and len(listed_on) == 8 and listed_on.isdigit() and not listed_on.startswith("0000"):
@@ -129,12 +130,15 @@ def _frame_for(market, item, sessions, cutoff, live, *, krx_reports=None):
         obsolete = (live and market == "KRX" and not item["ticker"].startswith("^")
                     and frame.attrs.get("source") in ("kis_daily_raw", "yahoo_chart")
                     and frame.attrs.get("krx_close_basis") != KRX_CLOSE_BASIS)
+        if live and market == "KRX" and krx_reports is not None and len(frame) >= 60:
+            retry |= "Amount" not in frame or not frame.Amount.tail(20).gt(0).all()
         if not obsolete and (not retry or not live or cutoff - datetime.fromisoformat(row[3]) < timedelta(minutes=10)):
             frame.attrs["evidence_id"] = row[0]
             return frame
     if not live:
         return pd.DataFrame()
-    frame = fetch_history(market, item["ticker"], start, end, board=item["board"])
+    options = {"krx_batch": krx_batch} if krx_batch is not None else {}
+    frame = fetch_history(market, item["ticker"], start, end, board=item["board"], **options)
     if frame.empty:
         return frame
     # Archive only the requested, completed session range. Keep duplicate rows
@@ -231,6 +235,8 @@ def _stock_stats(item, frame, sessions, market):
         "close_source": frame.attrs.get("last_close_source"),
         "close_corrected": frame.attrs.get("reported_close") is not None,
         "close_error": frame.attrs.get("last_close_error"),
+        "krx_history_checks": frame.attrs.get("krx_history_checks", {}),
+        "krx_history_unavailable": frame.attrs.get("krx_history_unavailable"),
     }
     if not item.get("instrument_id"):
         out["reason"] = "listing_unresolved"
@@ -265,6 +271,10 @@ def _stock_stats(item, frame, sessions, market):
     )
     if out["close"] < (1000 if market == "KRX" else 5):
         out["reason"] = "below_price_floor"
+    elif market == "KRX" and method == "close_times_shares_proxy":
+        # Keep the estimate for diagnosis. It cannot qualify or disqualify
+        # a stock on the KRW floor or decide the 30th position.
+        out["reason"] = "reported_turnover_missing"
     elif out["liquidity"] < (5_000_000_000 if market == "KRX" else 20_000_000):
         out["reason"] = "below_turnover_floor"
     return out
@@ -394,6 +404,18 @@ def _top_members(rows):
             for r in qualified]
 
 
+def _krx_turnover(candidates):
+    """Unknown amounts below an estimated rank can also change membership."""
+    pool = [r for r in candidates if r.get("reason") in (
+        None, "below_turnover_floor", "reported_turnover_missing", "turnover_units_unverified")]
+    checked = sum(1 for r in pool if r.get("liquidity_method") == "reported_traded_amount"
+                  and r.get("reason") in (None, "below_turnover_floor")
+                  and type(r.get("liquidity")) in (int, float)
+                  and np.isfinite(r["liquidity"]) and r["liquidity"] > 0)
+    return {"method": "reported_krw_v1", "confirmed": checked == len(pool) and checked >= 30,
+            "checked": checked, "unconfirmed": len(pool) - checked}
+
+
 def _weekly(db, market, week, cutoff, *, revision=None):
     row = db.execute(
         """SELECT cutoff_session,observed_at,status,reasons,members,screen_evidence FROM swing_weekly_universe
@@ -419,7 +441,7 @@ def _weekly(db, market, week, cutoff, *, revision=None):
             "session": row[0],
             "observed_at": observed,
             "amounts": audit.get("amounts", {}),
-            "turnover": audit.get("turnover", {}),
+            "turnover": (_krx_turnover(audit["candidates"]) if market == "KRX" else audit.get("turnover", {})),
             "status": row[2],
             "reasons": json.loads(row[3]),
             "members": selected, "screen": _screen_summary(market, row[0], audit, selected),
@@ -503,6 +525,7 @@ def prepare(market: str, session_date: str, watchlist: list[str], *, now: dateti
             identity[t] = resolve_instrument(db, market, t, evidence_cutoff()) or _unresolved(t)
     rank_meta = {r["ticker"]: (board, r) for board, v in ranks.items() for r in v["rows"]}
     securities = {m["ticker"]: m.get("security_proof") for m in (weekly or {}).get("members", [])}
+    krx_batch = KrxHistoryRequests(target_open - timedelta(minutes=15)) if live and market == "KRX" else None
     for t, item in identity.items():
         metadata = rank_meta.get(t)
         problem = None
@@ -525,6 +548,7 @@ def prepare(market: str, session_date: str, watchlist: list[str], *, now: dateti
                 evidence_cutoff(),
                 live and utc_now() < target_open,
                 krx_reports=krx_reports,
+                krx_batch=krx_batch,
             )
         supplement = (weekly or {}).get("amounts", {}).get(t)
         if supplement and weekly["session"] == sessions[-1]:
@@ -543,6 +567,21 @@ def prepare(market: str, session_date: str, watchlist: list[str], *, now: dateti
             reasons.append("preliminary_candidates_missing_evidence")
         if len(selected) < 30:
             reasons.append("fewer_than_30_eligible")
+        if market == "KRX":
+            turnover = _krx_turnover([stats[t] for t in candidates])
+            check = _screen_summary(market, sessions[-1],
+                                    {"rankings": ranks, "candidates": [stats[t] for t in candidates]}, selected)
+            if not turnover["confirmed"]:
+                # Do not lock a proxy-based basket for the week. Keep the
+                # dated screens and the quote evidence for a later attempt.
+                reasons.append("weekly_turnover_unconfirmed")
+                selected = []
+            if check["resolved"] < .9 * check["expected"]:
+                reasons.append("weekly_price_coverage_low")
+                selected = []
+            elif not check["complete"] and len(selected) == 30:
+                reasons.append("weekly_universe_unavailable")
+                selected = []
         complete = len(ranks) == len(BOARDS[market]) and len(selected) == 30
         weekly = {
             "session": sessions[-1],
@@ -552,6 +591,13 @@ def prepare(market: str, session_date: str, watchlist: list[str], *, now: dateti
             "reasons": sorted(set(reasons)),
             "ranking_sources": ranking_sources,
         }
+        if market == "KRX":
+            weekly["turnover"] = turnover
+            if not complete:
+                weekly["screen"] = {**check, "complete": False}
+                weekly["provisional"] = [
+                    {k: stats[t].get(k) for k in ("ticker", "instrument_id", "reason", "liquidity",
+                                                  "liquidity_method", "quote_evidence_id")} for t in candidates]
         if complete and utc_now() < target_open:
             audit = {
                 "rankings": ranks,
@@ -575,6 +621,8 @@ def prepare(market: str, session_date: str, watchlist: list[str], *, now: dateti
             }
             if market == "US":
                 audit["turnover"] = us_value.boundary(audit["candidates"], selected)
+            else:
+                audit["turnover"] = turnover
             with get_db() as db:
                 db.execute(
                     "INSERT OR IGNORE INTO swing_weekly_universe VALUES(?,?,?,?,?,?,?,?)",
@@ -642,6 +690,7 @@ def prepare(market: str, session_date: str, watchlist: list[str], *, now: dateti
         "invalid_price",
         "inconsistent_ohlc",
         "turnover_units_unverified",
+        "reported_turnover_missing",
         "unverified_price_discontinuity",
     }
     if any(r["reason"] in missing_codes or str(r["reason"]).startswith("benchmark_") for r in members):
@@ -666,6 +715,9 @@ def prepare(market: str, session_date: str, watchlist: list[str], *, now: dateti
         "weekly_observed_at": (weekly or {}).get("observed_at"),
         "weekly_screen": (weekly or {}).get("screen"),
         "weekly_turnover": (weekly or {}).get("turnover", {}),
+        "krx_quote_batch": ({"requests": krx_batch.requests, "retries": krx_batch.retries,
+                             "interrupted": krx_batch.interrupted, "rejected": krx_batch.rejected,
+                             "provisional": (weekly or {}).get("provisional", [])} if krx_batch else None),
         "members": members,
         "bars": retained,
     }

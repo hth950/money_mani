@@ -143,7 +143,10 @@
           <p>미국 거래대금 {{ confirmation.confirmed }}종목을 장전 재확인했습니다.
           {% if confirmation.added or confirmation.removed %}편입 {{ confirmation.added|join(' · ') or '없음' }} / 제외 {{ confirmation.removed|join(' · ') or '없음' }}{% else %}편입 종목은 그대로입니다.{% endif %}</p>
         {% endif %}
-        {% if value.get('checked') %}
+        {% if value.get('method') == 'reported_krw_v1' %}
+          <p>국내 20거래일 원화 거래대금 확인 {{ value.checked }}종목 · 미확인 {{ value.unconfirmed }}종목</p>
+          {% if value.unconfirmed %}<p class="s-note">추정액이 편입 순위를 바꿀 수 있어 주간 선정을 보류했습니다.</p>{% endif %}
+        {% elif value.get('checked') %}
           <p>{{ value.checked }}종목을 확인했습니다. 거래대금과 거래량으로 계산한 평균가가 당일 가격 범위를 벗어난 {{ value.outside }}개 일봉의 영향을 검사했습니다.</p>
         {% endif %}
         {% if not value.confirmed %}<p class="s-note">거래대금이나 편입 경계를 확인하지 못해 이번 회차는 성과 비교에서 제외합니다.</p>{% endif %}
@@ -161,6 +164,11 @@
       <dl class="s-list">
         {% for provider, count in q.providers.items() %}<div><dt>{{ provider }}</dt><dd>{{ count }}종목</dd></div>{% endfor %}
         <div><dt>종가 × 거래량으로 거래대금 추정</dt><dd>{{ q.coverage.get('proxy', 0) }}종목</dd></div>
+        {% if m.market == 'KRX' and (q.coverage.get('cash_checks') or q.coverage.get('stale_quotes')) %}
+          <div><dt>장기 지표용 과거 현금배당 확인</dt><dd>{{ q.coverage.get('cash_checks', 0) }}건</dd></div>
+          <div><dt>전일 가격이 반복된 시세 대조</dt><dd>{{ q.coverage.get('stale_quotes', 0) }}건</dd></div>
+          <p class="s-caption">KIS와 네이버 정규장 기록을 대조했습니다. 배당금은 수익률에 가산하지 않으며 최근 권리 변동 검사는 유지합니다.</p>
+        {% endif %}
         {% for key, label in [('filing','공시 조회'),('fundamental','재무 완전 수집'),('as_filed','공시 재무 확보'),('comparable','연간 재무 비교 가능'),('annual_match','연간 분자·분모 금액 일치'),('flow','원화 수급'),('comparison','기존 전략 계산'),('risk','위험 평가')] %}
           {% if key != 'flow' or m.market == 'KRX' %}<div><dt>{{ label }}</dt><dd>{{ q.coverage.get(key,0) }} / {{ q.eligible }}{% if q.eligible %} · {{ ratio(q.coverage.get(key,0) / q.eligible) }}{% endif %}</dd></div>{% endif %}
         {% endfor %}

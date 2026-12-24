@@ -159,6 +159,9 @@ def assess(data, news, market, cutoff, comparator, positions, scorer):
         m.update(flow=None, news=None, legacy_score=None, events=[], risk={"status": "not_applicable"})
         if not m["eligible"]:
             continue
+        if market == "KRX" and m.get("liquidity_method") == "close_times_shares_proxy":
+            m.update(eligible=False, reason="reported_turnover_missing")
+            continue
         try:
             frame = inputs.decode_bars(data["prices"][t])
             problem = _validate(m, frame, sessions, cutoff)
@@ -236,9 +239,15 @@ def price_evidence(data, members, watchlist, cutoff):
     screen = swing_exposure.mapping(data.get("weekly_screen"))
     weekly = {m["ticker"] for m in members if m.get("in_weekly_universe")}
     amounts = swing_exposure.mapping(data.get("weekly_turnover"))
-    confirmed = amounts.get("confirmed") is True if amounts else not (
-        data.get("market") == "US" and any(
-            m.get("liquidity_method") == "close_times_shares_proxy" and m["ticker"] in weekly for m in members))
+    if data.get("market") == "KRX":
+        confirmed = (amounts.get("confirmed") is True and amounts.get("method") == "reported_krw_v1"
+                     and amounts.get("unconfirmed") == 0 and all(
+                         m.get("liquidity_method") == "reported_traded_amount"
+                         for m in members if m.get("eligible")))
+    else:
+        confirmed = amounts.get("confirmed") is True if amounts else not (
+            data.get("market") == "US" and any(
+                m.get("liquidity_method") == "close_times_shares_proxy" and m["ticker"] in weekly for m in members))
     universe = weekly | set(watchlist)
     present = {m["ticker"] for m in members}
     ready = (screen.get("complete") is True and confirmed and len(weekly) == 30

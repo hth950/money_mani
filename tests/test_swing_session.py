@@ -193,3 +193,19 @@ def test_all_news_batches_must_match_the_frozen_model_and_prompt(book, change, e
         assert result["by_ticker"] == {}
     else:
         assert result["status"] == "available"
+
+
+@pytest.mark.parametrize("interrupted,rejected,minutes,expected", [
+    (True, False, 16, True), (False, False, 16, False), (True, True, 16, False), (True, False, 15, False),
+])
+def test_only_an_interrupted_unconfirmed_krx_batch_can_request_a_delayed_recheck(
+        book, monkeypatch, interrupted, rejected, minutes, expected):
+    cutoff = inputs.clocks("KRX", DAY)[0]
+    monkeypatch.setattr(inputs, "policy", lambda m: ("early", {"watchlist": [], "model": "lite"}, E()))
+    monkeypatch.setattr(inputs.swing_universe, "refresh_master", lambda m: {"status": "available"})
+    payload = {"status": "partial", "reason": "weekly_turnover_unconfirmed", "members": [],
+               "krx_quote_batch": {"interrupted": interrupted, "rejected": rejected,
+                                   "provisional": [{"ticker": "0126Z0"}]}}
+    monkeypatch.setattr(inputs.swing_universe, "prepare", lambda *a, **kw: payload)
+    result = inputs.prepare("KRX", DAY, clock=lambda: cutoff-timedelta(minutes=minutes))
+    assert bool(result.get("recheck_prices")) == expected

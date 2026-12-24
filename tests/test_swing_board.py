@@ -173,7 +173,9 @@ def test_krx_board_explains_use_of_regular_close(board_db, monkeypatch):
     original = inputs.save_preparation
 
     def save(market, day, version, data, *args, **kwargs):
-        data["members"][0].update(close_source="naver_krx_regular", close_corrected=True)
+        data["members"][0].update(close_source="naver_krx_regular", close_corrected=True,
+                                  krx_history_checks={"2026-01-02": {"kind": "cash"},
+                                                      "2026-03-27": {"kind": "prior_close"}})
         return original(market, day, version, data, *args, **kwargs)
 
     monkeypatch.setattr(inputs, "save_preparation", save)
@@ -182,6 +184,8 @@ def test_krx_board_explains_use_of_regular_close(board_db, monkeypatch):
     assert "정규장 종가 확인</dt><dd>1 / 1" in html
     assert "정규장 종가 사용 · 네이버와 Yahoo 일치" in html
     assert html.count("장후 가격과 종가 구분") == 1
+    assert "장기 지표용 과거 현금배당 확인</dt><dd>1건" in html
+    assert "전일 가격이 반복된 시세 대조</dt><dd>1건" in html
 
 
 def test_owner_sees_per_instrument_sensitivity_table(board_db, monkeypatch):
@@ -295,3 +299,19 @@ def test_invalid_news_trace_never_hides_frozen_prices_or_owner_holdings(article_
     assert us["quality"]["article_review"] == {"status": "unverified"}
     assert len(us["observations"]) == 3
     assert len(response["holdings"]) == 1 and response["entry_allowed"] is False
+
+
+def test_krx_board_never_labels_provisional_amounts_as_a_verified_us_screen(board_db, monkeypatch):
+    original = inputs.save_preparation
+
+    def save(market, day, version, data, *args, **kwargs):
+        data["weekly_turnover"] = dict(method="reported_krw_v1", confirmed=False, checked=29, unconfirmed=4)
+        data["reason"] = "weekly_turnover_unconfirmed"
+        return original(market, day, version, data, *args, **kwargs)
+
+    monkeypatch.setattr(inputs, "save_preparation", save)
+    seed_market("KRX", {"0126Z0": .12}, monkeypatch)
+    html = TestClient(app_for_test("owner")).get("/signals").text
+    assert "국내 20거래일 원화 거래대금 확인 29종목 · 미확인 4종목" in html
+    assert "추정액이 편입 순위를 바꿀 수 있어 주간 선정을 보류했습니다." in html
+    assert "평균가가 당일 가격 범위를" not in html

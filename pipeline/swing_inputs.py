@@ -77,7 +77,7 @@ def policy(market):
                   if k in {"enabled", "vix_anchors", "vix_thresholds", "scores"}},
     }
     if market == "KRX":
-        spec["turnover"] = "dated_krx_or_verified_kis_v1"
+        spec["turnover"] = "dated_krx_or_verified_kis_reported_krw_v2"
         spec["regular_close"] = KRX_CLOSE_BASIS
     version = RULES + "-" + hashlib.sha256(store.dumps(spec).encode()).hexdigest()[:16]
     return version, spec, comparator
@@ -340,5 +340,9 @@ def prepare(market, session, *, clock=utc_now, confirm=False):
             log.exception("Supplemental inputs incomplete for %s", market)
         finally:
             sources.close()
+    batch = data.get("krx_quote_batch") or {}
+    if (market == "KRX" and batch.get("provisional") and batch.get("interrupted")
+            and not batch.get("rejected") and clock() + timedelta(minutes=15) < cutoff):
+        delta["recheck_prices"] = True
     return {"status": data["status"], "reason": data.get("reason"), "version": version,
             "eligible": len(rows), "members": len(data["members"]), **delta}

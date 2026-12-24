@@ -14,6 +14,7 @@ import numpy as np
 import pandas as pd
 import requests
 
+from market_data import swing_krx_history as kr_history
 from market_data.kis_data_client import KisDataClient
 from market_data.swing_master import get, stamp, symbol, utc_now
 from utils.config_loader import get_env
@@ -27,7 +28,7 @@ _kis_lock = threading.Lock()
 _next_kis = 0.0
 _kis_failed_until = 0.0
 KIS_COOLDOWN_SECONDS = 60
-KRX_CLOSE_BASIS = "krx_regular_close_v1"
+KRX_CLOSE_BASIS = "krx_regular_close_v2:" + kr_history.VERSION
 
 
 def transport_failure(exc):
@@ -94,7 +95,43 @@ def _frame(rows, market, source):
     return frame
 
 
-def _kis_history(market, ticker, start, end, board):
+class KrxHistoryRequests:
+    """Pace a pre-open batch and retry an interrupted page within its time budget."""
+
+    def __init__(self, deadline):
+        self.deadline = deadline
+        self.next_at = 0.
+        self.retries = []
+        self.requests = 0
+        self.interrupted = False
+        self.rejected = False
+
+    def __call__(self, path, tr_id, params):
+        while True:
+            delay = max(0., self.next_at - time.monotonic())
+            if utc_now() + timedelta(seconds=delay) >= self.deadline:
+                raise ValueError("KRX quote deadline")
+            if delay:
+                time.sleep(delay)
+            self.next_at = time.monotonic() + 1.05
+            self.requests += 1
+            try:
+                return kis_quote(path, tr_id, params)
+            except requests.RequestException as exc:
+                reason = transport_failure(exc)
+                if reason not in ("provider_connection_failed", "provider_5xx"):
+                    self.rejected = True
+                    raise
+                if (len(self.retries) >= 2
+                        or utc_now() + timedelta(seconds=KIS_COOLDOWN_SECONDS + 16) >= self.deadline):
+                    self.interrupted = True
+                    raise
+            # Reissue only this dated page, never a whole ticker or screen.
+            self.retries.append({"ticker": params["FID_INPUT_ISCD"], "reason": reason})
+            time.sleep(KIS_COOLDOWN_SECONDS + 1)
+
+
+def _kis_history(market, ticker, start, end, board, krx_batch=None):
     # Order/account endpoints are never used. Request original as-traded bars.
     if ticker.startswith("^") or (market == "US" and board not in ("NASDAQ", "NYSE")):
         return pd.DataFrame()
@@ -102,7 +139,7 @@ def _kis_history(market, ticker, start, end, board):
     lower = start.replace("-", "")
     for _ in range(32):
         if market == "KRX":
-            payload = kis_quote(
+            payload = (krx_batch or kis_quote)(
                 "/uapi/domestic-stock/v1/quotations/inquire-daily-itemchartprice",
                 "FHKST03010100",
                 {
@@ -166,6 +203,25 @@ def _kis_history(market, ticker, start, end, board):
     return _frame(rows, market, "kis_daily_raw")
 
 
+def _regular_quote(frame, meta, board, quote_at, close):
+    """A KRX chart may lose its final close overnight while retaining the dated regular print."""
+    if not pd.isna(frame.Close.iloc[-1]) or abs(quote_at - close) > timedelta(minutes=1):
+        return
+    if not kr_history.krw_chart(meta, board):
+        return
+    try:
+        value, low, high = (_numeric(meta.get(k)) for k in (
+            "regularMarketPrice", "regularMarketDayLow", "regularMarketDayHigh"))
+    except (TypeError, ValueError, OverflowError):
+        return
+    last = frame.iloc[-1]
+    if (not np.isfinite([low, value, high]).all() or not 0 < low <= value <= high
+            or low != last.Low or high != last.High or not low <= last.Open <= high):
+        return
+    frame.loc[frame.index[-1], "Close"] = value
+    frame.attrs["regular_quote"] = {"price": value, "at": quote_at.isoformat(), "daily_close": None}
+
+
 def _yahoo(market, ticker, start, end, board):
     if market == "KRX" and not ticker.startswith("^"):
         if board not in ("KOSPI", "KOSDAQ"):
@@ -184,7 +240,7 @@ def _yahoo(market, ticker, start, end, board):
             "period1": int(first.timestamp()),
             "period2": int(now.timestamp()) + 1,
             "interval": "1d",
-            "events": "splits",
+            "events": "div,splits" if market == "KRX" and not ticker.startswith("^") else "splits",
             "includePrePost": "false",
         },
         headers={"User-Agent": "Mozilla/5.0"},
@@ -212,6 +268,8 @@ def _yahoo(market, ticker, start, end, board):
     frame[FIELDS[:4]] = frame[FIELDS[:4]].mul(factors, axis=0)
     frame["Volume"] = frame["Volume"] / factors
     frame["Stock Splits"] = splits
+    if market == "KRX" and not ticker.startswith("^"):
+        frame.attrs["krx_cash_events"] = kr_history.payouts(payload, board, now)
     frame = frame.loc[start:end].copy()
     # The day label and candle timestamp can both refer to the open, even
     # after the bell. A lagged quote must not become an immutable close.
@@ -231,6 +289,8 @@ def _yahoo(market, ticker, start, end, board):
         ):
             frame = frame.iloc[:-1].copy()
             frame.attrs["withheld_unfinalized_session"] = day.isoformat()
+        elif market == "KRX" and not ticker.startswith("^"):
+            _regular_quote(frame, payload["meta"], board, quote_at, session[1])
         if not pd.isna(quote_at):
             frame.attrs["last_regular_quote_at"] = quote_at.isoformat()
     frame.attrs.update(
@@ -312,7 +372,10 @@ def _krx_regular_close(frame, ticker, yahoo=None):
     if yahoo is not None and key in yahoo.index:
         secondary = _numeric(yahoo.at[key, "Close"])
     frame.attrs["krx_close_basis"] = KRX_CLOSE_BASIS
-    if secondary is not None and np.isfinite(secondary) and secondary > 0 and abs(original - secondary) <= .01:
+    # A metadata-only print also needs confirmation from Naver, even if KIS agrees.
+    if (yahoo is not None and not yahoo.attrs.get("regular_quote")
+            and secondary is not None and np.isfinite(secondary) and secondary > 0
+            and abs(original - secondary) <= .01):
         frame.attrs.update(last_close_source="kis_yahoo_agreement", last_close_session=day)
         return frame
 
@@ -339,8 +402,10 @@ def _krx_regular_close(frame, ticker, yahoo=None):
             return reject("regular_close_disagreement")
         frame.attrs["reported_close"] = original
         frame.attrs["later_close"] = later
-    elif not np.isfinite(original) and yahoo is not None:
+    elif not np.isfinite(original) and (yahoo is not None or frame.attrs.get("source") in ("kis_daily_raw", "yahoo_chart")):
         return reject("regular_close_unverified")
+    if yahoo is not None and yahoo.attrs.get("regular_quote") and key == yahoo.index[-1]:
+        frame.attrs["regular_quote"] = yahoo.attrs["regular_quote"]
     frame.loc[key, "Close"] = regular
     frame.attrs.update(last_close_source="naver_krx_regular", last_close_session=day,
                        observed_at=stamp(utc_now()))
@@ -452,7 +517,7 @@ def _safe(call, *args):
 
 
 def fetch_history(
-    market: str, ticker: str, start: str, end: str, *, board: str | None = None
+    market: str, ticker: str, start: str, end: str, *, board: str | None = None, krx_batch=None
 ) -> pd.DataFrame:
     """Inclusive exchange-local session dates, as-traded OHLCV. Unknown actions stay unknown."""
     if market not in ZONES or date.fromisoformat(end) < date.fromisoformat(start):
@@ -467,7 +532,8 @@ def fetch_history(
     if market == "KRX" and ticker.startswith("^"):
         frame = _safe(_naver_index, market, ticker, start, end)
         return frame if not frame.empty else _safe(_yahoo, market, ticker, start, end, board)
-    kis = _safe(_kis_history, market, ticker, start, end, board)
+    args = (krx_batch,) if market == "KRX" and krx_batch is not None else ()
+    kis = _safe(_kis_history, market, ticker, start, end, board, *args)
     yahoo = _safe(_yahoo, market, ticker, start, end, board)
     if kis.empty:
         if not yahoo.empty:
@@ -503,6 +569,12 @@ def fetch_history(
         if kis.attrs.get("last_close_error"):
             kis.loc[kis.index[-1], "Provider Mismatch"] = True
         kis["Stock Splits"] = yahoo["Stock Splits"].reindex(kis.index)
+        if market == "KRX":
+            try:
+                kr_history.verify(kis, yahoo, ticker, regular=_naver_regular, daily=_naver_raw)
+            except _PROVIDER_ERRORS as exc:
+                # A missing third source cannot clear a mismatch or a rights flag.
+                kis.attrs["krx_history_unavailable"] = type(exc).__name__
         kis.attrs.update(
             primary_observed_at=primary_at,
             crosscheck_observed_at=yahoo.attrs["observed_at"],

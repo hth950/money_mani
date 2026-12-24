@@ -23,6 +23,8 @@ def action_evidence(frame):
         return frame[column].tolist() if column in frame else [None] * len(frame)
 
     events = {}
+    checks = frame.attrs.get("krx_history_checks") or {}
+    recent = set(frame.tail(21).index.strftime("%Y-%m-%d"))
     for day, split, action, mismatch in zip(
         frame.index.strftime("%Y-%m-%d"), values("Stock Splits"), values("Corporate Action"),
         values("Provider Mismatch"), strict=True,
@@ -42,7 +44,13 @@ def action_evidence(frame):
             else:
                 events[day] = {"kind": "unverified_action"}
         elif pd.notna(action) and bool(action):
-            # KIS ex codes aren't share multipliers. Do not guess one.
+            # A corroborated historical cash distribution leaves share units
+            # unchanged. Keep the raw ex flag for the price and outcome gates.
+            proof = checks.get(day) or {}
+            if (day not in recent and proof.get("kind") == "cash"
+                    and proof.get("ex_code") in ("02", "05") and pd.notna(split) and split == 0
+                    and 0 < proof.get("cash_krw", 0) < proof.get("reference", 0)):
+                continue
             events[day] = {"kind": "unverified_action"}
     return events
 

@@ -433,3 +433,28 @@ def test_evening_resumes_at_next_half_hour_after_previous_retry_limit(ledger, mo
         assert (result is not None) == (minute == 72)
     with connection.get_db() as db:
         assert tuple(db.execute("SELECT state,attempts FROM swing_jobs").fetchone()) == ("done", 4)
+
+
+@pytest.mark.parametrize("resume", [True, False])
+def test_pre_open_interrupted_krx_batch_gets_at_most_one_delayed_recheck(ledger, monkeypatch, resume):
+    calls = []
+
+    def execute(market, day, group, clock):
+        calls.append((market, day, group, clock()))
+        return {"status": "partial", "recheck_prices": resume}
+
+    monkeypatch.setattr(swing_clock, "_execute", execute)
+    start = stamp("2026-12-27T23:00:00Z")
+    for minutes in (0, 1, 9, 10, 11, 20, 35, 40, 44):
+        swing_clock.tick("KRX", "prepare", clock=lambda: start+timedelta(minutes=minutes))
+    assert [row[-1] for row in calls] == ([start, start+timedelta(minutes=10)] if resume else [start])
+    with connection.get_db() as db:
+        row = db.execute("SELECT state,attempts FROM swing_jobs WHERE market='KRX' AND phase='prepare'").fetchone()
+        assert tuple(row) == ("done", len(calls))
+
+
+def test_interrupted_krx_batch_never_restarts_near_freeze(ledger, monkeypatch):
+    monkeypatch.setattr(swing_clock, "_execute", lambda *_: {"status": "partial", "recheck_prices": True})
+    start = stamp("2026-12-27T23:00:00Z")
+    assert swing_clock.tick("KRX", "prepare", clock=lambda: start)
+    assert swing_clock.tick("KRX", "prepare", clock=lambda: start+timedelta(minutes=40)) is None

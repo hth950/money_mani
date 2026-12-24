@@ -180,6 +180,8 @@ def _quality(db, run, details, jobs, *, owner=False):
                    json_extract(m.features_json,'$.close_source') close_source,
                    json_extract(m.features_json,'$.close_corrected') close_corrected,
                    json_extract(m.features_json,'$.close_error') close_error,
+                   CASE WHEN json_type(m.features_json,'$.krx_history_checks')='object'
+                        THEN json_extract(m.features_json,'$.krx_history_checks') END krx_history_checks,
                    json_extract(m.features_json,'$.security_proof.status') security_status,
                    json_extract(m.features_json,'$.security_proof.url') security_url,
                    json_extract(m.features_json,'$.comparison.status') comparison_status,
@@ -199,6 +201,12 @@ def _quality(db, run, details, jobs, *, owner=False):
             FROM swing_members m JOIN swing_decisions d ON m.id=d.member_id
             WHERE m.run_id=? ORDER BY m.eligible DESC,m.liquidity DESC,m.ticker""", (run["id"],)):
             member = dict(row)
+            checks = json.loads(member.pop("krx_history_checks") or "{}")
+            if row["eligible"] and isinstance(checks, dict):
+                for evidence in checks.values():
+                    kind = evidence.get("kind") if isinstance(evidence, dict) else None
+                    coverage["cash_checks"] += kind == "cash"
+                    coverage["stale_quotes"] += kind in ("flat", "prior_close")
             link = public_url(member["security_url"])
             member["security_url"] = (link if member["security_status"] == "verified" and link
                                       and link.startswith("https://www.sec.gov/Archives/edgar/data/") else None)

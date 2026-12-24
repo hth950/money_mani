@@ -77,7 +77,8 @@ def _claim(market, day, phase, now):
             WHERE market=? AND session_date=? AND phase=?""", (market, day, phase)).fetchone()
         if row:
             evening = market == "KRX" and phase == "turnover:evening"
-            if row["state"] not in ("running", "error") and not (evening and row["state"] == "deferred"):
+            recheck = market == "KRX" and phase == "prepare" and row["state"] == "deferred"
+            if row["state"] not in ("running", "error") and not (recheck or (evening and row["state"] == "deferred")):
                 return False
             if not evening and row["attempts"] >= 3:
                 return False
@@ -92,6 +93,12 @@ def _claim(market, day, phase, now):
                 ttl = 30
                 if since >= datetime.fromisoformat(day + "T23:30:00+09:00") and _retryable_krx_failure(row):
                     since, ttl = datetime.fromisoformat(row["finished_at"]), 7
+            elif recheck:
+                # Only after exhausted connection retries. Keep the good pages
+                # and wait for incomplete quotes to be refreshable.
+                if row["attempts"] != 1 or now >= session_times(market, day)[0] - timedelta(minutes=20):
+                    return False
+                since, ttl = datetime.fromisoformat(row["finished_at"]), 10
             elif row["state"] == "error":
                 since = datetime.fromisoformat(row["finished_at"] or row["claimed_at"])
                 ttl = 1 if phase == "freeze" else 5
@@ -218,6 +225,11 @@ def tick(market, group, *, clock=utc_now):
         payload = json.dumps(result)
         state = "error"
     with get_db() as db:
+        if market == "KRX" and phase == "prepare" and result.get("recheck_prices"):
+            attempt = db.execute("""SELECT attempts FROM swing_jobs WHERE market=? AND session_date=?
+                                    AND phase=? AND claimed_at=?""", (market, day, phase, store.iso(now))).fetchone()
+            if attempt and attempt[0] == 1:
+                state = "deferred"
         db.execute("""UPDATE swing_jobs SET state=?,finished_at=?,result_json=?
             WHERE market=? AND session_date=? AND phase=? AND claimed_at=?""",
                    (state, store.iso(clock()), payload, market, day, phase, store.iso(now)))
