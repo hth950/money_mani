@@ -31,6 +31,8 @@ class BaseLLMClient(ABC):
     """Abstract base for LLM API clients."""
 
     MAX_RETRIES = 3
+    # The provider's usage object for this instance's latest chat(), or None when it sent none.
+    last_usage: dict | None = None
 
     def __init__(self):
         cfg = load_config()
@@ -121,6 +123,7 @@ class OpenRouterClient(BaseLLMClient):
                 "max_price": {"prompt": 0.08, "completion": 0.30, "request": 0},
             }
 
+        self.last_usage = None
         last_error = None
         for attempt in range(self.MAX_RETRIES):
             try:
@@ -135,6 +138,9 @@ class OpenRouterClient(BaseLLMClient):
                         data = resp.json()
                     except ValueError:
                         raise InvalidCompletionError("OpenRouter returned invalid JSON") from None
+                    # Unusable completions are billed too, so read usage before validating the answer.
+                    usage = data.get("usage") if isinstance(data, dict) else None
+                    self.last_usage = usage if isinstance(usage, dict) else None
                     return self._read_completion(data, payload)
                 last_error = f"HTTP {resp.status_code}"
                 if resp.status_code not in (429, 500, 502, 503, 504):

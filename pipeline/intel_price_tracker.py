@@ -2,18 +2,19 @@
 
 import json
 import logging
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
+from zoneinfo import ZoneInfo
+
+import pandas as pd
 
 from market_data.krx_fetcher import KRXFetcher
 from web.db.connection import get_db
+from web.services.decision_label_service import exchange_schedule
+from web.services.market_intel_service import scan_market
 
-KST = timezone(timedelta(hours=9))
+HORIZONS = (1, 3, 5)
+EXCHANGE_ZONES = {"KRX": ZoneInfo("Asia/Seoul"), "US": ZoneInfo("America/New_York")}
 logger = logging.getLogger("money_mani.pipeline.intel_price_tracker")
-
-
-def _is_us_ticker(ticker: str) -> bool:
-    """Return True if ticker is a US stock (not a 6-digit KRX code)."""
-    return not (ticker.isdigit() and len(ticker) == 6)
 
 
 class IntelPriceTracker:
@@ -22,275 +23,131 @@ class IntelPriceTracker:
     def __init__(self):
         self.krx = KRXFetcher(delay=0.5)
 
-    def run(self):
+    def run(self) -> dict:
         """Update price tracking for all eligible issues."""
-        logger.info("=== Intel Price Tracker Started ===")
-        today = datetime.now(KST).date()
+        return {"updated": self._track("i.detection_date IS NOT NULL")}
 
+    def backfill_missing(self) -> dict:
+        """Recover issues detected 5+ days ago that still have no accuracy score."""
+        return {"backfilled": self._track("i.detection_date <= date('now', '-5 days')")}
+
+    def _track(self, condition: str) -> int:
+        now = datetime.now(timezone.utc)
         with get_db() as conn:
             rows = conn.execute(
-                """SELECT id, affected_tickers_json, price_at_detection_json,
-                          price_after_1d_json, price_after_3d_json, price_after_5d_json,
-                          detection_date, accuracy_score
-                   FROM market_intel_issues
-                   WHERE detection_date IS NOT NULL
-                     AND accuracy_score IS NULL"""
+                f"""SELECT i.id, i.affected_tickers_json, i.price_at_detection_json,
+                           i.price_after_1d_json, i.price_after_3d_json, i.price_after_5d_json,
+                           i.detection_date, i.created_at, s.scan_type
+                    FROM market_intel_issues i JOIN market_intel_scans s ON s.id = i.scan_id
+                    WHERE i.accuracy_score IS NULL AND {condition}"""
             ).fetchall()
-
-        if not rows:
-            logger.info("No issues pending price tracking")
-            return {"updated": 0}
-
         updated = 0
         for row in rows:
             try:
-                issue_id = row["id"]
-                detection_date = datetime.strptime(
-                    row["detection_date"], "%Y-%m-%d"
-                ).date()
-                days_elapsed = self._business_days_between(detection_date, today)
-
-                tickers_json = row["affected_tickers_json"]
-                tickers = json.loads(tickers_json) if tickers_json else []
-                ticker_codes = [t["ticker"] for t in tickers if t.get("ticker")]
-
-                if not ticker_codes:
-                    logger.debug(f"Issue #{issue_id}: no affected_tickers, skipping price tracking")
-                    continue
-
-                updates = {}
-
-                if days_elapsed >= 1 and not row["price_after_1d_json"]:
-                    target = self._add_business_days(detection_date, 1)
-                    prices = self._fetch_prices_at_date(ticker_codes, target)
-                    if prices:
-                        updates["price_after_1d_json"] = json.dumps(
-                            prices, ensure_ascii=False
-                        )
-
-                if days_elapsed >= 3 and not row["price_after_3d_json"]:
-                    target = self._add_business_days(detection_date, 3)
-                    prices = self._fetch_prices_at_date(ticker_codes, target)
-                    if prices:
-                        updates["price_after_3d_json"] = json.dumps(
-                            prices, ensure_ascii=False
-                        )
-
-                if days_elapsed >= 5 and not row["price_after_5d_json"]:
-                    target = self._add_business_days(detection_date, 5)
-                    prices = self._fetch_prices_at_date(ticker_codes, target)
-                    if prices:
-                        updates["price_after_5d_json"] = json.dumps(
-                            prices, ensure_ascii=False
-                        )
-
-                # Compute accuracy when 5-day data is complete
-                if days_elapsed >= 5:
-                    det_prices = json.loads(
-                        row["price_at_detection_json"] or "{}"
-                    )
-                    after_5d_raw = updates.get(
-                        "price_after_5d_json",
-                        row["price_after_5d_json"] or "{}",
-                    )
-                    after_5d = json.loads(after_5d_raw)
-                    if det_prices and after_5d:
-                        accuracy = self._compute_accuracy(
-                            tickers, det_prices, after_5d
-                        )
-                        updates["accuracy_score"] = accuracy
-
+                updates = self._issue_updates(dict(row), now)
                 if updates:
-                    self._update_issue(issue_id, updates)
+                    self._update_issue(row["id"], updates)
                     updated += 1
-                    for day in (1, 3, 5):
-                        key = f"price_after_{day}d_json"
-                        if key in updates:
-                            prices_logged = json.loads(updates[key])
-                            logger.info(f"Issue #{issue_id}: updated price_after_{day}d for {len(prices_logged)} tickers")
-                    if "accuracy_score" in updates:
-                        logger.info(f"Issue #{issue_id} accuracy computed: {updates['accuracy_score']:.1%}")
-                        try:
-                            from alerts.discord_webhook import DiscordNotifier
-                            notifier = DiscordNotifier()
-                            notifier.send(content=f"📊 인텔 정확도 측정 완료: Issue #{issue_id} - 적중률 {updates['accuracy_score']:.1%}")
-                        except Exception as e:
-                            logger.warning(f"Discord notification failed: {e}")
-
+                    logger.info("Issue #%s updated: %s", row["id"], ", ".join(updates))
             except Exception as e:
                 logger.error(f"Price tracking error for issue {row['id']}: {e}")
+        logger.info(f"Price tracker done: {updated} of {len(rows)} pending issues updated")
+        return updated
 
-        logger.info(f"Price tracker done: {updated} issues updated")
-        return {"updated": updated}
+    def _issue_updates(self, row: dict, now: datetime) -> dict:
+        """Collect the prices of completed exchange sessions that are still missing."""
+        market = scan_market(row["scan_type"])
+        tickers = json.loads(row["affected_tickers_json"] or "[]")
+        codes = [t["ticker"] for t in tickers if t.get("ticker")]
+        if not codes:
+            return {}
 
-    def _business_days_between(self, start, end):
-        """Count business days between two dates."""
-        count = 0
-        current = start
-        while current < end:
-            current += timedelta(days=1)
-            if current.weekday() < 5:
-                count += 1
-        return count
+        updates = {}
+        detected_at = self._detected_at(row, market)
+        baseline = json.loads(row["price_at_detection_json"] or "{}")
+        if not baseline:
+            # US scans store no price, so use the last close known at detection.
+            baseline = self._fetch_closes(market, codes, self._last_session(market, detected_at))
+            if baseline:
+                updates["price_at_detection_json"] = json.dumps(baseline, ensure_ascii=False)
 
-    def _add_business_days(self, start, days):
-        """Add N business days to a date."""
-        current = start
-        added = 0
-        while added < days:
-            current += timedelta(days=1)
-            if current.weekday() < 5:
-                added += 1
-        return current
+        after = {}
+        for days in HORIZONS:
+            field = f"price_after_{days}d_json"
+            after[days] = json.loads(row[field] or "{}")
+            session = self._session_after(market, detected_at, days, now)
+            if after[days] or session is None:
+                continue
+            after[days] = self._fetch_closes(market, codes, session)
+            if after[days]:
+                updates[field] = json.dumps(after[days], ensure_ascii=False)
 
-    def _fetch_prices_at_date(self, tickers, target_date):
-        """Fetch closing prices for tickers at a specific date.
+        accuracy = self._compute_accuracy(tickers, baseline, after[5])
+        if accuracy is not None:
+            updates["accuracy_score"] = accuracy
+        return updates
 
-        KRX tickers (6-digit numeric) use KRXFetcher; all others use USFetcher via yfinance.
-        """
+    @staticmethod
+    def _detected_at(row: dict, market: str) -> datetime:
+        """Use the recorded UTC instant; detection_date alone is a Korean calendar date."""
+        if row["created_at"]:
+            value = datetime.fromisoformat(row["created_at"])
+            return value.replace(tzinfo=value.tzinfo or timezone.utc)
+        return datetime.combine(date.fromisoformat(row["detection_date"]), datetime.min.time(),
+                                tzinfo=EXCHANGE_ZONES[market])
+
+    @staticmethod
+    def _last_session(market: str, detected_at: datetime) -> date:
+        """Return the last session that had closed when the issue was detected."""
+        schedule = exchange_schedule(market)
+        return schedule.index[int(schedule["close"].searchsorted(detected_at, side="right")) - 1].date()
+
+    @staticmethod
+    def _session_after(market: str, detected_at: datetime, days: int, now: datetime) -> date | None:
+        """Return the Nth session after the exchange-local detection day, once it has closed."""
+        schedule = exchange_schedule(market)
+        local_day = pd.Timestamp(detected_at.astimezone(EXCHANGE_ZONES[market]).date())
+        position = int(schedule.index.searchsorted(local_day, side="right")) + days - 1
+        if position >= len(schedule) or schedule["close"].iloc[position] > now:
+            return None
+        return schedule.index[position].date()
+
+    def _fetch_closes(self, market: str, tickers: list[str], session: date) -> dict:
+        """Fetch closes of exactly this session; a missing bar is not replaced by an older one."""
         prices = {}
-        krx_start = (target_date - timedelta(days=3)).strftime("%Y%m%d")
-        krx_end = target_date.strftime("%Y%m%d")
-        us_start = (target_date - timedelta(days=3)).strftime("%Y-%m-%d")
-        us_end = (target_date + timedelta(days=1)).strftime("%Y-%m-%d")
-
         for ticker in tickers:
             try:
-                if _is_us_ticker(ticker):
+                start = (session - timedelta(days=3)).isoformat()
+                end = (session + timedelta(days=1)).isoformat()
+                if market == "US":
                     from market_data.us_fetcher import USFetcher
-                    us_fetcher = USFetcher()
-                    df = us_fetcher.get_ohlcv(ticker, us_start, us_end)
-                    if df.empty:
-                        logger.warning(f"Price fetch (US) for {ticker} at {us_end}: empty data")
-                        continue
-                    prices[ticker] = float(df["Close"].iloc[-1])
+                    df = USFetcher().get_ohlcv(ticker, start, end)
                 else:
-                    df = self.krx.get_ohlcv(ticker, krx_start, krx_end)
-                    if df.empty:
-                        logger.warning(f"Price fetch (KRX) for {ticker} at {krx_end}: empty data (possible delisting/suspension)")
-                        continue
-                    prices[ticker] = int(df["Close"].iloc[-1])
+                    df = self.krx.get_ohlcv(ticker, start, end)
+                closes = df["Close"][[day.date() == session for day in pd.to_datetime(df.index)]] if len(df) else df
+                if len(closes) == 0 or pd.isna(closes.iloc[-1]):
+                    logger.warning(f"No {market} close for {ticker} on {session}")
+                    continue
+                prices[ticker] = float(closes.iloc[-1]) if market == "US" else int(closes.iloc[-1])
             except Exception as e:
-                logger.warning(f"Price fetch for {ticker} at {target_date}: {e}")
+                logger.warning(f"Price fetch for {ticker} at {session}: {e}")
         return prices
 
-    def _compute_accuracy(self, tickers, detection_prices, after_prices):
-        """Compute direction prediction accuracy (0.0 ~ 1.0)."""
-        correct = 0
-        total = 0
+    @staticmethod
+    def _compute_accuracy(tickers, detection_prices, after_prices) -> float | None:
+        """Return the share of correct directions, or None when nothing can be compared."""
+        results = []
         for t in tickers:
-            code = t.get("ticker", "")
-            predicted = t.get("direction", "")
-            if code in detection_prices and code in after_prices:
-                actual_change = after_prices[code] - detection_prices[code]
-                match = (predicted == "up" and actual_change > 0) or \
-                        (predicted == "down" and actual_change < 0)
-                if match:
-                    correct += 1
-                logger.info(f"  {code}: predicted={predicted}, actual_change={actual_change:+,}, {'✓' if match else '✗'}")
-                total += 1
-        return correct / total if total > 0 else 0.0
+            code, predicted = t.get("ticker", ""), t.get("direction", "")
+            if predicted in ("up", "down") and code in detection_prices and code in after_prices:
+                change = after_prices[code] - detection_prices[code]
+                results.append(change > 0 if predicted == "up" else change < 0)
+        return sum(results) / len(results) if results else None
 
     def _update_issue(self, issue_id, updates):
         """Update issue fields in DB."""
-        set_clauses = []
-        values = []
-        for k, v in updates.items():
-            set_clauses.append(f"{k} = ?")
-            values.append(v)
-        values.append(issue_id)
-
         with get_db() as conn:
             conn.execute(
-                f"UPDATE market_intel_issues SET {', '.join(set_clauses)} "
-                f"WHERE id = ?",
-                values,
+                f"UPDATE market_intel_issues SET {', '.join(f'{field} = ?' for field in updates)} WHERE id = ?",
+                [*updates.values(), issue_id],
             )
-
-    def backfill_missing(self):
-        """Backfill accuracy_score for issues where it is NULL and detection_date is 5+ days ago.
-
-        Useful for recovering historical issues that were skipped due to missing prices,
-        US ticker gaps, or tracker downtime.
-        """
-        logger.info("=== Intel Price Tracker Backfill Started ===")
-        today = datetime.now(KST).date()
-
-        with get_db() as conn:
-            rows = conn.execute(
-                """SELECT id, affected_tickers_json, price_at_detection_json,
-                          price_after_1d_json, price_after_3d_json, price_after_5d_json,
-                          detection_date, accuracy_score
-                   FROM market_intel_issues
-                   WHERE accuracy_score IS NULL
-                     AND detection_date IS NOT NULL
-                     AND detection_date <= date('now', '-5 days')"""
-            ).fetchall()
-
-        if not rows:
-            logger.info("Backfill: no eligible issues found")
-            return {"backfilled": 0}
-
-        logger.info(f"Backfill: {len(rows)} issues eligible")
-        backfilled = 0
-        for row in rows:
-            try:
-                issue_id = row["id"]
-                detection_date = datetime.strptime(
-                    row["detection_date"], "%Y-%m-%d"
-                ).date()
-
-                tickers_json = row["affected_tickers_json"]
-                tickers = json.loads(tickers_json) if tickers_json else []
-                ticker_codes = [t["ticker"] for t in tickers if t.get("ticker")]
-
-                if not ticker_codes:
-                    logger.debug(f"Backfill issue #{issue_id}: no affected_tickers, skipping")
-                    continue
-
-                updates = {}
-
-                if not row["price_after_1d_json"]:
-                    target = self._add_business_days(detection_date, 1)
-                    prices = self._fetch_prices_at_date(ticker_codes, target)
-                    if prices:
-                        updates["price_after_1d_json"] = json.dumps(prices, ensure_ascii=False)
-
-                if not row["price_after_3d_json"]:
-                    target = self._add_business_days(detection_date, 3)
-                    prices = self._fetch_prices_at_date(ticker_codes, target)
-                    if prices:
-                        updates["price_after_3d_json"] = json.dumps(prices, ensure_ascii=False)
-
-                if not row["price_after_5d_json"]:
-                    target = self._add_business_days(detection_date, 5)
-                    prices = self._fetch_prices_at_date(ticker_codes, target)
-                    if prices:
-                        updates["price_after_5d_json"] = json.dumps(prices, ensure_ascii=False)
-
-                # Compute accuracy when 5-day data is available
-                det_prices = json.loads(row["price_at_detection_json"] or "{}")
-                after_5d_raw = updates.get(
-                    "price_after_5d_json",
-                    row["price_after_5d_json"] or "{}",
-                )
-                after_5d = json.loads(after_5d_raw)
-                if det_prices and after_5d:
-                    accuracy = self._compute_accuracy(tickers, det_prices, after_5d)
-                    updates["accuracy_score"] = accuracy
-
-                if updates:
-                    self._update_issue(issue_id, updates)
-                    backfilled += 1
-                    if "accuracy_score" in updates:
-                        logger.info(f"Backfill issue #{issue_id} accuracy: {updates['accuracy_score']:.1%}")
-                    else:
-                        logger.info(f"Backfill issue #{issue_id}: price data updated, accuracy pending")
-                else:
-                    logger.debug(f"Backfill issue #{issue_id}: no price data could be fetched")
-
-            except Exception as e:
-                logger.error(f"Backfill error for issue {row['id']}: {e}")
-
-        logger.info(f"Backfill done: {backfilled} issues updated")
-        return {"backfilled": backfilled}

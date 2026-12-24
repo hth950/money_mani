@@ -2,10 +2,18 @@
 
 import json
 import logging
+import re
 
 from web.db.connection import get_db
 
 logger = logging.getLogger("money_mani.web.services.market_intel")
+
+_SYMBOLS = {"KRX": re.compile(r"[0-9]{6}"), "US": re.compile(r"[A-Z][A-Z0-9.\-]{0,9}")}
+
+
+def scan_market(scan_type: str | None) -> str:
+    """Every US scan type is named us_*; the scan table has no market column."""
+    return "US" if (scan_type or "").startswith("us_") else "KRX"
 
 
 class MarketIntelService:
@@ -154,6 +162,7 @@ class MarketIntelService:
                 if code:
                     by_ticker.setdefault(code, []).append({
                         "title": issue.get("title", ""),
+                        "market": issue.get("market"),
                         "category": issue.get("category", ""),
                         "sentiment": issue.get("sentiment", ""),
                         "confidence": issue.get("confidence", 0),
@@ -184,17 +193,12 @@ class MarketIntelService:
                 if not isinstance(value, str):
                     continue
                 code = value.strip()
-                # A numeric fragment from a headline is not a US ticker.
-                # Keep fully qualified Korean codes, including their leading zeroes.
-                if not code or (code.isdigit() and len(code) != 6) or code in seen:
+                # A numeric fragment from a headline is not a US ticker, and a
+                # symbol never belongs to an exchange that the scan did not cover.
+                market = next((name for name, symbol in _SYMBOLS.items() if symbol.fullmatch(code)), None)
+                if market is None or issue.get("market", market) != market or code in seen:
                     continue
                 seen.add(code)
-
-                # Determine market by ticker format
-                if code.isdigit() and len(code) == 6:
-                    market = "KRX"
-                else:
-                    market = "US"
 
                 result[market].append({
                     "ticker": code,
@@ -207,13 +211,14 @@ class MarketIntelService:
         return result
 
     def run_scan_now(self, scan_type: str = "pre_market") -> dict:
-        """Trigger a manual scan."""
-        from pipeline.market_intel import MarketIntelScanner
-        scanner = MarketIntelScanner()
-        return scanner.scan(scan_type)
+        """Add validated news to the next session's observation for the scan's market."""
+        from pipeline.swing_news import collect
+        return collect(scan_market(scan_type))
 
     def _parse_issue(self, issue: dict) -> dict:
-        """Parse JSON fields in an issue dict."""
+        """Parse JSON fields in an issue dict and name its market when the scan is known."""
+        if "scan_type" in issue:
+            issue["market"] = scan_market(issue["scan_type"])
         for field in ("affected_tickers_json", "price_at_detection_json",
                       "price_after_1d_json", "price_after_3d_json",
                       "price_after_5d_json"):

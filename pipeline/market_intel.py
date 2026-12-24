@@ -1,4 +1,8 @@
-"""Market intelligence scanner: LLM + web search for market issue detection."""
+"""Legacy market intelligence scanner and its frozen experiment packets.
+
+The swing observation reads ``pipeline.swing_news`` instead. This scanner neither
+checks article times nor sends alerts.
+"""
 
 import hashlib
 import json
@@ -16,7 +20,7 @@ from llm.selection_experiment import attach_production_scan, capture_packet, utc
 from llm.selection_experiment_replay import parse_issues
 from market_data.fdr_fetcher import FDRFetcher
 from market_data.krx_fetcher import KRXFetcher
-from pipeline.web_search import WebSearcher
+from pipeline.web_search import KR_REGION, US_REGION, WebSearcher
 from web.db.connection import get_db
 
 KST = timezone(timedelta(hours=9))
@@ -153,7 +157,9 @@ class MarketIntelScanner:
         logger.info(f"=== Market Intel Scan: {scan_type} ({label}) [market={market}] ===")
 
         # Step 1: Web search
-        search_results = self.searcher.multi_search(config["queries"], max_per_query=5)
+        search_results = self.searcher.multi_search(
+            config["queries"], max_per_query=5, region=US_REGION if market == "US" else KR_REGION,
+        )
         if not search_results:
             logger.warning("No search results returned")
             return self._save_scan(scan_time, scan_type, status="failed",
@@ -212,13 +218,6 @@ class MarketIntelScanner:
         result = self._save_scan_with_issues(
             scan_time, scan_type, raw_response, issues, now.strftime("%Y-%m-%d"), packet_id=packet_id,
         )
-
-        # Step 8: Discord alert
-        try:
-            self._send_discord_alert(issues, scan_time, scan_type, label)
-            self._mark_discord_sent(result["scan_id"])
-        except Exception as e:
-            logger.error(f"Discord alert failed: {e}")
 
         logger.info(f"Scan complete: {result['issues_count']} issues, "
                      f"{result['tickers_count']} tickers")
@@ -436,25 +435,9 @@ class MarketIntelScanner:
             logger.warning("Frozen packet could not be linked to production scan %s", scan_id, exc_info=True)
 
     def _send_discord_alert(self, issues, scan_time, scan_type, label):
-        """Send market intel alert to Discord."""
-        from alerts.discord_webhook import DiscordNotifier
-        from alerts.formatter import AlertFormatter
-
-        embed = AlertFormatter.format_market_intel_alert(
-            issues, scan_time, scan_type, label
-        )
-        notifier = DiscordNotifier()
-        notifier.send(embed=embed)
+        """Retired: unverified issues are never sent. Regression tests still guard this hook."""
 
     def _compute_content_hash(self, title: str, category: str, detection_date: str) -> str:
         """Compute hash for dedup: same title+category+date = duplicate."""
         normalized = f"{title.strip().lower()}|{category or ''}|{detection_date}"
         return hashlib.sha256(normalized.encode()).hexdigest()[:16]
-
-    def _mark_discord_sent(self, scan_id):
-        """Mark scan as discord-sent."""
-        with get_db() as conn:
-            conn.execute(
-                "UPDATE market_intel_scans SET discord_sent = 1 WHERE id = ?",
-                (scan_id,),
-            )
