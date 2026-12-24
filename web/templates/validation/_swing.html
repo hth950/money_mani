@@ -15,14 +15,23 @@
   {% endfor %}</div>
 </div>
 <section class="s-panel">
- <div class="s-row"><h2>{{ '한국' if m=='KRX' else '미국' }} · 최초 관측 기간</h2>{{ state(swing.gates.B.status) }}</div>
+ <div class="s-row"><h2>{{ '한국' if m=='KRX' else '미국' }} · 최초 관측 기간</h2>{{ state(swing.gates.B.status, swing.previous_version, window.recorded) }}</div>
+ {% if swing.previous_version %}
+ <p class="s-note">이전 버전의 관측 기록입니다. 아래 일정과 결과는 이 버전에만 해당합니다.
+   {% if swing.configured_version in swing.versions %}
+     <a href="?venue={{ m }}&period={{ period }}&version={{ swing.configured_version|urlencode }}">현재 버전 보기 ↗</a>
+   {% else %}
+     현재 설정 {{ swing.configured_version }}의 첫 관측을 기다리고 있습니다.
+   {% endif %}
+ </p>
+ {% endif %}
  <div class="s-progress"><b>{{ window.recorded }} / {{ window.planned_sessions }} 거래일</b>
   <progress value="{{ window.recorded }}" max="{{ window.planned_sessions }}" aria-label="모집 기간 진행률"></progress>
  </div>
  <div class="s-session">
   <div><small>최초 모집 구간</small>{{ window.start or '첫 관측 전' }}{% if window.end %} ~ {{ window.end }}{% endif %}</div>
   <div><small>자료가 유효한 회차</small>{{ window.complete }}일</div>
-  <div><small>최종 만기 예정</small>{{ window.matures_at[:10] if window.matures_at else '—' }}</div>
+  <div><small>최종 만기 예정 · 한국 시각</small>{{ window.maturity_kst or '—' }}</div>
  </div>
  <p class="s-caption">장전 판단 이후 첫 시가에 진입해 {{ period }}거래일째 종가로 평가합니다. 왕복 비용은 {{ swing.round_trip_cost_pct }}%입니다. 현금 보유일 수익은 0이며, 결측일은 성과에서 제외하고 평가 가능 비율에 반영합니다.</p>
  {% if window.mature and swing.label_failures and not swing.gate_as_of %}
@@ -94,7 +103,7 @@
  <p class="s-caption">각 거래소 거래대금 상위 60개와 주간 30종목을 확정하지 못한 날은 성과 비교에서 결측입니다. 가격 검증률은 주간 심사와 당일 종목의 확인 비율 중 낮은 값의 일평균입니다. 확인된 제외 사유도 심사에 포함합니다.</p>
  {% set labels={'price_coverage_90pct':'가격 검증률 90% 이상','coverage_90pct':'성과 평가 가능 비율 90% 이상','no_conflicting_entry':'충돌 종목 오진입 0건','basket_pair_coverage_90pct':'비교군 동시 평가 90% 이상','valid_picked_days_30':'평가를 마친 선별일 30일 이상','positive_net':'평균 순수익률 양수','positive_index_spread':'지수 대비 초과수익 양수','basket_ci_lower_positive':'동일 비중 대비 95% 신뢰구간 하단 양수','leave_one_out_positive':'개별 종목 제외 후 개선 방향 유지','price_pair_coverage_90pct':'가격 선별 동시 평가 90% 이상','price_ci_lower_positive':'가격 선별 대비 95% 신뢰구간 하단 양수','axis_coverage_90pct':'보조 정보 확보율 90% 이상'} %}
  {% for arm,gate in swing.gates.items() if arm not in ('A','E') %}
-   <div class="s-row s-gate"><b>{{ arm }} · {{ arm_name(arm) }}</b>{{ state(gate.status) }}</div>
+   <div class="s-row s-gate"><b>{{ arm }} · {{ arm_name(arm) }}</b>{{ state(gate.status, swing.previous_version, window.recorded) }}</div>
    {% for key,passed in gate.checks.items() %}<p class="s-caption">{{ '통과' if passed else '미달' }} · {{ labels.get(key,key) }}</p>{% endfor %}
    {% if swing.gate_evidence %}{% set evidence=swing.gate_evidence.arms[arm] %}
      <p class="s-caption">최초 판정 근거 · {{ evidence.valid_days }}일 평가 · 순수익률 {{ pct(evidence.avg_net_pct) }} · 동일 비중 대비 {{ pct(evidence.vs_basket.mean_pct,True,'%p') }}</p>
@@ -103,7 +112,7 @@
  {% if swing.label_failures %}<details class="s-more"><summary>성과 자료 누락 사유</summary>{% for code,num in swing.label_failures.items() %}<p>{{ reason(code) }} · {{ num }}건</p>{% endfor %}</details>{% endif %}
 </section>
 <section class="s-panel">
-  <h2>보유 종목 청산 효과</h2>
+  <h2>보유 종목 청산 효과 <small>시장별 장부 전체 · 선별 버전과 별도</small></h2>
   <p class="s-caption">같은 보유분의 첫 경보 후 다음 시가에 청산했을 때 계속 보유한 경우보다 피한 손실을 측정합니다. 양수면 조기 청산이 유리한 경우입니다.</p>
   {% for row in swing.exit_reviews %}<p>{{ '전략' if row.ledger=='strategy' else '모의' }} 장부 · {{ row.horizon }}거래일 · {{ row.samples }}건 · 평균 {{ pct(row.mean_pct) }} · 유리한 비율 {{ pct(row.win_rate_pct,False) }}</p>
   {% else %}<small>평가 기간이 끝난 청산 경보가 없습니다.</small>{% endfor %}

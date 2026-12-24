@@ -82,7 +82,9 @@
         <td>{{ '{:,.2f}'.format(h.entry_price) }}</td>
         <td>{{ '{:,.2f}'.format(h.price) if h.price is number else '—' }}</td>
         <td>{{ pct(h.pnl_pct) }}</td><td>{{ state(h.action) }}</td>
-        <td>{{ h.reason }}</td><td>{{ h.price_time or '—' }}</td>
+        <td>{{ h.reason }}</td><td>{{ h.price_time or '—' }}
+          {% if h.regular_at %}<small>정규 시세 {{ h.regular_at }} · {{ 'KIS 종가 일치' if h.kis_confirmed else 'KIS 종가 미확인' }}</small>{% endif %}
+        </td>
       </tr>
     {% endfor %}</tbody>
   </table>
@@ -199,6 +201,26 @@
         <span>{{ row.explanation }}{% if row.reason %}<small>{{ reason(row.reason) }}</small>{% endif %}</span></div>{% endfor %}
     </details>
     {% endif %}
+    {% if m.closing_jobs %}
+    {% set c=m.closing_jobs %}
+    <div class="s-more">
+      <b>{{ c.session }} 장후 점검</b>
+      {% if c.turnover %}
+        <p>거래대금 순위 · {{ reason(c.turnover.state) }} · {{ c.turnover.time }}
+          {% if c.turnover.attempts > 1 %} · {{ c.turnover.attempts }}회 시도{% endif %}
+          {% for venue, count in c.turnover.counts.items() %} · {{ venue }} {{ count }}개{% endfor %}
+          {% if c.turnover.retry %}<small>조기 폐장 자료를 {{ c.turnover.retry }}부터 다시 확인합니다.</small>{% endif %}
+        </p>
+      {% endif %}
+      {% if c.settle %}
+        <p>만기 성과 갱신 · {{ reason(c.settle.state) }} · {{ c.settle.time }}
+          {% if c.settle.inserted is number and c.settle.unavailable is number %}
+            <small>이번 갱신의 한미 합계 · 새로 계산한 결과 {{ c.settle.inserted }}건 · 자료 미확인 {{ c.settle.unavailable }}건</small>
+          {% endif %}
+        </p>
+      {% endif %}
+    </div>
+    {% endif %}
     {% if m.jobs %}
     <details class="s-more"><summary>{{ m.session }} 작업 기록</summary>
       {% for phase,job in m.jobs.items() %}<p>{{ reason(phase.split(':')[0]) }} · {{ job.time }}{% if job.attempts > 1 %} · {{ job.attempts }}회 시도{% endif %} · {{ reason(job.result.get('status',job.state)) }}{% if job.result.reason %} · {{ reason(job.result.reason) }}{% endif %}
@@ -219,7 +241,10 @@
 {% for m in board.markets %}
   {% set v=m.validation %}{% set p=v.price %}
   <section class="s-panel">
-    <div class="s-row"><h3>{{ m.label }} <small>가격 강도 · 10거래일</small></h3>{{ state(v.gate) }}</div>
+    <div class="s-row"><h3>{{ m.label }} <small>가격 강도 · 10거래일</small></h3>{{ state(v.gate, m.previous_version, v.window.recorded) }}</div>
+    {% if m.previous_version %}
+      <p class="s-note">아래 수치는 {{ m.latest_session }}에 사용한 이전 버전의 기록입니다. 현재 설정의 관측 일수는 별도로 집계합니다.</p>
+    {% endif %}
     <div class="s-progress"><b>{{ v.window.recorded }} / 60 거래일</b>
       <progress value="{{ v.window.recorded }}" max="60" aria-label="{{ m.label }} 관측 회차"></progress></div>
     <dl class="s-list">

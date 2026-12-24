@@ -8,7 +8,7 @@ import logging
 import sqlite3
 from urllib.parse import urlsplit
 
-from market_data.calendar import KST, schedule, session_times
+from market_data.calendar import KST, schedule, session_times, us_half_day_publication
 from scoring.swing_policy import ENTRY_LOCK_REASON
 from pipeline.swing_controls import STAGES, paused
 from web.db.connection import get_db
@@ -17,11 +17,12 @@ from web.services import swing_performance, swing_store as store
 MARKETS = ("KRX", "US")
 
 
-def kst(value):
+def kst(value, *, year=False):
     if not value:
         return None
     dt = datetime.fromisoformat(value) if isinstance(value, str) else value
-    return dt.astimezone(KST).strftime("%m.%d %H:%M") if dt.tzinfo else None
+    pattern = "%Y.%m.%d %H:%M" if year else "%m.%d %H:%M"
+    return dt.astimezone(KST).strftime(pattern) if dt.tzinfo else None
 
 
 def public_url(value):
@@ -48,6 +49,7 @@ def _clock(market, now):
              "prepare" if opening - timedelta(hours=1) <= now else "waiting")
     return {
         "session": when, "phase": phase, "opening": kst(opening), "closing": kst(closing),
+        "completed_session": data.index[i-1].date().isoformat() if i else None,
         "preparation": kst(opening - timedelta(minutes=60)),
         "news_at": kst(opening - timedelta(minutes=30)), "cutoff": kst(cutoff),
         "next_at": store.iso(cutoff if now < cutoff else closing),
@@ -73,6 +75,7 @@ def _latest_holdings(db, market, now, venue):
         warning = last and last["action"] == "EXIT_REVIEW" and last["session_date"] == venue["session"]
         if expired:
             quote = {}
+        regular = quote.get("regular_print") or {}
         result.append({
             **position, "price": quote.get("price"), "price_time": kst(quote.get("price_at")),
             "pnl_pct": details.get("pnl_pct") if quote else None, "as_of": kst(last["observed_at"]) if last else None,
@@ -80,6 +83,7 @@ def _latest_holdings(db, market, now, venue):
             "reason": (last["reason"] + " · 장중 시세 대기" if expired and warning else
                        "장중 시세 확인 대기" if expired else last["reason"] if last else "첫 시세 점검 대기"),
             "source": quote.get("source"), "stale": expired,
+            "regular_at": kst(regular.get("at")), "kis_confirmed": regular.get("kis_confirmed"),
         })
     return result
 
@@ -264,6 +268,47 @@ def _jobs(db, market, session):
                                   (market, session))}
 
 
+def _closing_jobs(db, market, day, now):
+    """Keep the previous close visible when the board has moved to the next opening."""
+    if not day:
+        return None
+    summary = {}
+    rows = db.execute("""SELECT phase,claimed_at,finished_at,attempts,state,result_json FROM swing_jobs
+        WHERE market=? AND session_date=? AND phase IN ('turnover','turnover:evening','settle')
+        AND julianday(claimed_at)<=julianday(?) ORDER BY claimed_at""", (market, day, store.iso(now)))
+    for row in rows:
+        phase = row["phase"].partition(":")[0]
+        finished = row["finished_at"]
+        visible = bool(finished and datetime.fromisoformat(finished) <= now)
+        result = json.loads(row["result_json"] or "{}") if visible else {}
+        status = row["state"] if visible else "running"
+        item = {"state": status, "attempts": row["attempts"],
+                "time": kst(finished if visible else row["claimed_at"])}
+        if phase == "turnover":
+            counts = result.get("counts") or {}
+            boards = ("KOSPI", "KOSDAQ") if market == "KRX" else ("NYSE", "NASDAQ")
+            item["counts"] = {b: counts[b] for b in boards if isinstance(counts.get(b), int)}
+            if market == "US" and status == "deferred":
+                publication = us_half_day_publication(day)
+                if publication and now < publication + timedelta(minutes=30):
+                    item["retry"] = kst(publication + timedelta(minutes=30))
+        elif status == "done":
+            events = result.get("entries") or {}
+            item["inserted"] = events.get("inserted")
+            item["unavailable"] = events.get("unavailable")
+        summary[phase] = item
+    return {"session": day, **summary} if summary else None
+
+
+def _configured_version(market):
+    try:
+        from pipeline.swing_inputs import configured_version
+        return configured_version(market)
+    except Exception:
+        logging.getLogger(__name__).warning("Current observation policy unavailable for %s", market)
+        return None
+
+
 def _report(db, market, version, now):
     result = swing_performance.report(db, market, version, as_of=now)
     window = result["window"]
@@ -271,8 +316,8 @@ def _report(db, market, version, now):
         FROM swing_runs WHERE market=? AND version=? AND session_date BETWEEN ? AND ?
         AND julianday(decided_at)<=julianday(?)""",
         (market, version, window["start"], window["end"], store.iso(now))).fetchone()
-    window.update(recorded=counts[0], complete=counts[1], maturity_kst=kst(window.get("matures_at")),
-                  repair_kst=kst(window.get("repair_deadline")))
+    window.update(recorded=counts[0], complete=counts[1], maturity_kst=kst(window.get("matures_at"), year=True),
+                  repair_kst=kst(window.get("repair_deadline"), year=True))
     return result
 
 
@@ -280,6 +325,7 @@ def validation(market, version=None, *, now=None):
     if market not in MARKETS:
         raise ValueError("unknown market")
     now = now or datetime.now(timezone.utc)
+    current = _configured_version(market)
     with get_db() as db:
         db.execute("BEGIN")
         versions = [r[0] for r in db.execute("""SELECT version FROM swing_runs WHERE market=?
@@ -290,6 +336,8 @@ def validation(market, version=None, *, now=None):
         active = version or (versions[0] if versions else "")
         result = _report(db, market, active, now)
         result["versions"] = versions
+        result["configured_version"] = current
+        result["previous_version"] = bool(current and active and current != active)
         result["exit_reviews"] = [dict(r) for r in db.execute("""
             SELECT h.ledger,l.horizon,count(*) samples,avg(l.avoided_loss_pct) mean_pct,
                    avg(l.avoided_loss_pct>0)*100 win_rate_pct
@@ -303,6 +351,7 @@ def validation(market, version=None, *, now=None):
 def board(*, now=None, owner=False):
     now = now or datetime.now(timezone.utc)
     venues, holdings = [], []
+    configured = {m: _configured_version(m) for m in MARKETS}
     with get_db() as db:
         db.execute("BEGIN")
         for market in MARKETS:
@@ -363,6 +412,9 @@ def board(*, now=None, owner=False):
                 holdings.extend(_latest_holdings(db, market, now, clock))
             venues.append({
                 "market": market, "label": "한국" if market == "KRX" else "미국",
+                "closing_jobs": _closing_jobs(db, market, clock["completed_session"], now),
+                "configured_version": configured[market],
+                "previous_version": bool(configured[market] and version and configured[market] != version),
                 **clock, "active": is_current, "latest_session": run["session_date"] if run else None,
                 "version": version, "observations": rows,
                 "count": sum(r["action"] == "OBSERVE" for r in rows),

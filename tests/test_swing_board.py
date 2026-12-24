@@ -76,6 +76,72 @@ def test_board_renders_empty_and_does_not_query_kis_or_news(board_db, monkeypatc
     assert guest.get("/api/swing").json()["holdings"] == []
 
 
+def test_closed_session_status_is_distinct_from_next_open_and_never_discloses_job_details(board_db, monkeypatch):
+    from web.services import swing_store
+
+    now = datetime.fromisoformat("2026-12-24T18:46Z")
+    us = lambda when: swing_board.board(now=when, owner=False)["markets"][1]
+    result = {"counts": {"NYSE": 60, "private": 1}, "ranking_sources": {"private": "internal-only"}}
+    with connection.get_db() as db:
+        db.execute("""INSERT INTO swing_jobs(market,session_date,phase,claimed_at,finished_at,state,result_json)
+            VALUES('US',?,'turnover',?,?,'deferred',?)""",
+            (DAY, DAY+"T18:30:02+00:00", DAY+"T18:30:05+00:00", swing_store.dumps(result)))
+        db.execute("""INSERT INTO swing_jobs(market,session_date,phase,claimed_at,finished_at,state,result_json)
+            VALUES('US',?,'settle',?,?,'done',?)""",
+            (DAY, DAY+"T18:45:01+00:00", DAY+"T18:45:02+00:00", swing_store.dumps(
+                {"entries":{"inserted": 0, "unavailable": 0}, "exits":{"sensitive": "internal-only"}})))
+    monkeypatch.setattr(inputs, "configured_version", lambda market: "active")
+    assert us(datetime.fromisoformat(DAY+"T18:29Z"))["closing_jobs"] is None
+    running = us(datetime.fromisoformat(DAY+"T18:30:03Z"))["closing_jobs"]
+    assert running["turnover"]["state"] == "running" and not running["turnover"]["counts"]
+    assert "settle" not in running
+    market = us(now)
+    assert market["session"] == "2026-12-28" and market["completed_session"] == DAY
+    status = market["closing_jobs"]
+    assert status["turnover"]["counts"] == {"NYSE": 60} and status["turnover"]["retry"] == "12.25 06:30"
+    assert status["settle"]["inserted"] == 0 and "internal-only" not in str(market)
+    assert not market["jobs"] and not market["observations"]
+    board = swing_board.board(now=now)
+    monkeypatch.setattr(swing_board, "board", lambda **kw: board)
+    html = TestClient(app_for_test("viewer")).get("/signals").text
+    assert "2026-12-24 장후 점검" in html and "거래대금 순위 · 공개 대기" in html
+    assert "12.25 06:30" in html and "한미 합계" in html and "NYSE 60개" in html and "internal-only" not in html
+
+
+def test_configuration_readout_has_no_comparator_or_provider_calls(board_db, monkeypatch):
+    for market in ("US", "KRX"):
+        before = inputs.policy(market)[0]
+        with monkeypatch.context() as m:
+            m.setattr(inputs, "LegacyComparator", lambda *a, **kw: pytest.fail("read path built a scorer"))
+            m.setattr(inputs.swing_news, "collect", lambda *a: pytest.fail("called model"))
+            assert inputs.configured_version(market) == before
+
+
+def test_previous_version_is_identified_without_rewriting_its_report(board_db, monkeypatch):
+    seed_market("US", {"NVDA": .18}, monkeypatch)
+    when = datetime.fromisoformat(DAY + "T18:46Z")
+    from web.services import decision_label_service
+    monkeypatch.setattr(decision_label_service, "observation_cutoff", lambda value: min(when, value))
+    monkeypatch.setattr(inputs, "configured_version", lambda market: "next-version")
+    original = swing_board.validation("US", now=when)
+    assert original["previous_version"] and original["version"] == "test-US"
+    assert original["window"]["recorded"] == 1 and original["gates"]["B"]["status"] == "collecting"
+    assert original["window"]["maturity_kst"] == "2027.04.22 05:00"
+    customer = TestClient(app_for_test("owner"))
+    with monkeypatch.context() as m:
+        m.setattr(swing_board, "validation", lambda *a: original)
+        result = customer.get("/validation?venue=US")
+        assert "이전 버전의 관측 기록" in result.text and "2027.04.22 05:00" in result.text
+        assert "next-version" in result.text
+    monkeypatch.setattr(inputs, "configured_version", lambda market: "test-US")
+    same = swing_board.validation("US", now=when)
+    assert not same["previous_version"] and same["window"] == original["window"]
+    monkeypatch.setattr(inputs, "configured_version", lambda market: 1 / 0)
+    missing = swing_board.validation("US", now=when)
+    assert missing["configured_version"] is None and not missing["previous_version"]
+    assert missing["window"] == original["window"]
+
+
 def test_new_board_links_only_active_evidence_and_never_sends_twice(board_db, monkeypatch):
     seed_market("KRX", {"0126Z0": .12}, monkeypatch)
     first = seed_market("US", {"NVDA": .18, "LMT": .17, "TSLA": .12, "AMD": -.02}, monkeypatch)

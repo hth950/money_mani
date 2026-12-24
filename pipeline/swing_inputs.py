@@ -51,7 +51,6 @@ def prompt_digest(market):
 
 def policy(market):
     """Bind the decision rules, issuer prompt and model to a prospective cohort."""
-    cfg = load_config()["llm"]
     catalog = None
     try:
         catalog = legacy_catalog(market)
@@ -59,6 +58,17 @@ def policy(market):
     except Exception:
         log.exception("Comparator E unavailable")
         comparator = None
+    version, spec = _policy_spec(market, catalog)
+    return version, spec, comparator
+
+
+def configured_version(market):
+    """Read local rule identities without loading a portfolio, scoring or calling any supplier."""
+    return _policy_spec(market, legacy_catalog(market))[0]
+
+
+def _policy_spec(market, catalog):
+    cfg = load_config()["llm"]
     spec = {
         "rules": RULES, "picks": PICKS, "adjustment": ADDITIONAL_WEIGHT,
         "consensus_threshold": CONSENSUS_THRESHOLD, "market": market,
@@ -81,7 +91,7 @@ def policy(market):
         spec["regular_close"] = KRX_CLOSE_BASIS
         spec["krx_multiples"] = swing_valuation.KRX_MULTIPLES
     version = RULES + "-" + hashlib.sha256(store.dumps(spec).encode()).hexdigest()[:16]
-    return version, spec, comparator
+    return version, spec
 
 
 def clocks(market, session):

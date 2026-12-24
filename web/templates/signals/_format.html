@@ -4,12 +4,15 @@
 {% macro ratio(value) -%}
   {%- if value is number -%}{{ '%.0f'|format(value * 100) }}%{%- else -%}—{%- endif -%}
 {%- endmacro %}
-{% macro state(action) -%}
+{% macro state(action, previous=false, recorded=none) -%}
+  {% if action=='collecting' and previous %}{% set action='previous' %}
+  {% elif action=='collecting' and recorded==0 %}{% set action='not_started' %}{% endif %}
   <span class="s-tag s-{{ action|lower }}">{{ {
     'OBSERVE':'관찰', 'WATCH':'지켜보기', 'HOLD_OFF':'진입 보류', 'EXIT_REVIEW':'청산 검토',
     'UNAVAILABLE':'확인 불가', 'EXCLUDED':'대상 제외', 'available':'정상', 'partial':'일부 누락',
     'missing':'자료 부족', 'error':'수집 실패', 'waiting':'수집 대기', 'prepare':'가격 준비',
-    'news':'뉴스 수집', 'frozen':'장전', 'live':'정규장', 'collecting':'검증 중',
+    'news':'뉴스 수집', 'frozen':'장전', 'live':'정규장', 'collecting':'검증 중', 'previous':'이전 버전',
+    'not_started':'첫 관측 전',
     'reference':'비교 기준','awaiting_review':'판정 대기','pass':'기준 충족','fail':'기준 미달'
   }.get(action, '대기') }}</span>
 {%- endmacro %}
