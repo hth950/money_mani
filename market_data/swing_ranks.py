@@ -12,12 +12,12 @@ import requests
 from market_data import swing_krx_turnover
 from market_data.calendar import session_times, us_half_day_publication
 from market_data.swing_master import BOARDS, get, ranking_directory, stamp, symbol, utc_now
-from market_data.swing_prices import _PROVIDER_ERRORS, _yahoo, kis_quote, transport_failure
+from market_data.swing_prices import (
+    HALF_DAY_CLOSE_GAP, HALF_DAY_VOLUME_GAP, _PROVIDER_ERRORS, _yahoo, kis_quote, transport_failure,
+)
 from market_data.swing_rank_requests import BoardRequests, paced
 
 HALF_DAY_SAMPLE_SIZE = 3
-HALF_DAY_VOLUME_GAP = .05
-HALF_DAY_CLOSE_GAP = .005
 
 
 def _positive(value):

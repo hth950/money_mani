@@ -294,7 +294,8 @@ def test_new_krx_basis_refreshes_cached_closes_without_rewriting_history(tmp_pat
 def test_regular_close_method_changes_only_the_krx_observation_version(monkeypatch):
     from pipeline import swing_inputs
     versions = {m: swing_inputs.policy(m)[0] for m in ("KRX","US")}
-    assert "regular_close" not in swing_inputs.policy("US")[1]
+    assert swing_inputs.policy("US")[1]["regular_close"] != swing_inputs.KRX_CLOSE_BASIS
+    assert swing_inputs.policy("KRX")[1]["regular_close"] == swing_inputs.KRX_CLOSE_BASIS
     monkeypatch.setattr(swing_inputs, "KRX_CLOSE_BASIS", "prospective_change")
     assert swing_inputs.policy("KRX")[0] != versions["KRX"]
     assert swing_inputs.policy("US")[0] == versions["US"]

@@ -29,6 +29,9 @@ _next_kis = 0.0
 _kis_failed_until = 0.0
 KIS_COOLDOWN_SECONDS = 60
 KRX_CLOSE_BASIS = "krx_regular_close_v2:" + kr_history.VERSION
+US_CLOSE_BASIS = "us_half_day_open_close_volume_v1"
+HALF_DAY_VOLUME_GAP = .05
+HALF_DAY_CLOSE_GAP = .005
 
 
 def transport_failure(exc):
@@ -571,7 +574,7 @@ def fetch_history(
     args = (krx_batch,) if market == "KRX" and krx_batch is not None else ()
     kis = _safe(_kis_history, market, ticker, start, end, board, *args)
     yahoo = _safe(_yahoo, market, ticker, start, end, board)
-    result = _combine(market, ticker, start, end, board, kis, yahoo)
+    result = _combine(market, ticker, start, end, board, kis, yahoo, mark_day=day if holding_mark else None)
     if market == "US" and not is_index and end >= day:
         return _us_same_day(result, yahoo, day, holding_mark)
     return result
@@ -590,7 +593,9 @@ def _us_same_day(frame, yahoo, day, holding_mark):
     verified = (not yahoo.empty and proof.get("session") == day
                 and frame.index[-1] == yahoo.index[-1] and not frame.index.has_duplicates)
     confirmed = bool(verified and primary and np.isclose(frame.Close.iloc[-1], proof["price"],
-                                                        rtol=0, atol=.005 + 1e-9))
+                                                        rtol=0, atol=HALF_DAY_CLOSE_GAP + 1e-9))
+    if confirmed and not holding_mark and frame["Provider Mismatch"].iloc[-1]:
+        confirmed = False
     if not verified or not (holding_mark or confirmed):
         history = frame.iloc[:-1].copy()
         history.attrs["withheld_unfinalized_session"] = day
@@ -611,7 +616,38 @@ def _us_same_day(frame, yahoo, day, holding_mark):
     return marked
 
 
-def _combine(market, ticker, start, end, board, kis, yahoo):
+@lru_cache(maxsize=8192)
+def _us_half_day(day):
+    from market_data.calendar import us_half_day_publication
+    return us_half_day_publication(day) is not None
+
+
+def us_half_day_mismatches(days, raw, reference, *, mark_day=None):
+    """Check date-aligned KIS and Yahoo OHLCV even after the NY date changes."""
+    mismatches = np.zeros(len(days), dtype=bool)
+    positions = [i for i, day in enumerate(days) if day != mark_day and _us_half_day(day)]
+    if not positions:
+        return mismatches
+    left = raw[positions, :5]
+    right = reference[positions, :5]
+    prices = right[:, [0, 3]]
+    # Some chart prices serialize a float32 cent, e.g. 1086.04 as 1086.0400390625.
+    # Restore only that representation. Genuine sub-cent prints keep their precision.
+    cents = prices.round(2)
+    prices = np.where(cents.astype(np.float32).astype(float) == prices, cents, prices)
+    valid = np.ones(len(positions), dtype=bool)
+    for bars in (left, right):
+        valid &= (np.isfinite(bars) & (bars > 0)).all(axis=1)
+        valid &= bars[:, 2] <= np.minimum(bars[:, 0], bars[:, 3])
+        valid &= bars[:, 1] >= np.maximum(bars[:, 0], bars[:, 3])
+        valid &= np.isclose(bars[:, 4], bars[:, 4].round(), rtol=0, atol=1e-6)
+    valid &= (abs(left[:, [0, 3]] - prices) <= HALF_DAY_CLOSE_GAP + 1e-9).all(axis=1)
+    valid &= abs(left[:, 4] - right[:, 4]) <= HALF_DAY_VOLUME_GAP * right[:, 4]
+    mismatches[positions] = ~valid
+    return mismatches
+
+
+def _combine(market, ticker, start, end, board, kis, yahoo, *, mark_day=None):
     if kis.empty:
         if not yahoo.empty:
             if market == "KRX":
@@ -642,6 +678,11 @@ def _combine(market, ticker, start, end, board, kis, yahoo):
         diff = ((kis.loc[together, FIELDS[:4]] / yahoo.loc[together, FIELDS[:4]] - 1).abs() > 0.01).any(
             axis=1
         )
+        if market == "US" and not ticker.startswith("^"):
+            diff |= us_half_day_mismatches(
+                together.strftime("%Y-%m-%d"), kis.loc[together, FIELDS].to_numpy(dtype=float),
+                yahoo.loc[together, FIELDS].to_numpy(dtype=float), mark_day=mark_day,
+            )
         kis["Provider Mismatch"] = diff.reindex(kis.index)
         if kis.attrs.get("last_close_error"):
             kis.loc[kis.index[-1], "Provider Mismatch"] = True

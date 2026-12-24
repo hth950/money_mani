@@ -14,7 +14,7 @@ import pandas as pd
 
 from market_data.calendar import completed_sessions, session_times
 from market_data.swing_master import resolve_instrument, stamp
-from market_data.swing_prices import _kis_history, FIELDS
+from market_data.swing_prices import _kis_history, FIELDS, us_half_day_mismatches
 from web.db.connection import get_db
 
 PROXY = "close_times_shares_proxy"
@@ -83,7 +83,7 @@ def confirm_frame(frame, raw, sessions):
             or np.any(amount / volume < close * .4) or np.any(amount / volume > close * 2.5)):
         raise ValueError("invalid_confirmation_units")
     gap = float(np.max(abs(values[:, :4] / old[:, :4] - 1)))
-    if gap > .01:
+    if gap > .01 or us_half_day_mismatches(days, values, old).any():
         raise ValueError("confirmation_price_disagreement")
     return {"source": SOURCE, "currency": "USD", "sessions": days, "values": values.tolist(),
             "max_ohlc_difference": gap}

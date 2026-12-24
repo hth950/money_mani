@@ -168,6 +168,13 @@ def test_half_day_sampling_changes_only_the_us_policy_version(book, monkeypatch)
     assert before["KRX"] == inputs.configured_version("KRX")
 
 
+def test_historical_half_day_checks_version_us_quotes_independently(book, monkeypatch):
+    us, kr = (inputs.configured_version(m) for m in ("US", "KRX"))
+    assert inputs.policy("US")[1]["regular_close"] == inputs.US_CLOSE_BASIS
+    monkeypatch.setattr(inputs, "US_CLOSE_BASIS", "revised")
+    assert inputs.configured_version("US") != us and inputs.configured_version("KRX") == kr
+
+
 def test_optional_comparator_init_failure_does_not_change_price_policy(book, monkeypatch):
     version, spec, comparator = inputs.policy("US")
     assert comparator and spec["comparator"] == comparator.policy_digest

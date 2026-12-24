@@ -15,7 +15,7 @@ END = datetime.fromisoformat(DAY + "T18:30Z")
 OPEN, CLOSE = session_times("US", DAY)
 
 
-def feed(monkeypatch, *, board="NASDAQ", broker=99.74, delay=1, first_label=False):
+def feed(monkeypatch, *, board="NASDAQ", broker=99.74, broker_volume=10000., delay=1, first_label=False):
     days = completed_sessions("US", END, 140)
     index = pd.DatetimeIndex(days, tz="America/New_York", name="Date")
     ohlcv = {"open": [99.] * len(days), "high": [102.] * len(days), "low": [98.] * len(days),
@@ -41,7 +41,7 @@ def feed(monkeypatch, *, board="NASDAQ", broker=99.74, delay=1, first_label=Fals
     raw["Amount"] = 990000.
     raw.attrs.update(source="kis_daily_raw", observed_at=END.isoformat())
     if broker is not None:
-        raw.loc[index[-1], ["Close", "Volume"]] = [broker, 7585.]
+        raw.loc[index[-1], ["Close", "Volume"]] = [broker, broker_volume]
     monkeypatch.setattr(prices, "_kis_history", lambda *args: raw.copy() if broker is not None else pd.DataFrame())
 
     def fetch(mark=False):
@@ -56,7 +56,8 @@ def feed(monkeypatch, *, board="NASDAQ", broker=99.74, delay=1, first_label=Fals
 ])
 def test_an_unconfirmed_close_can_mark_a_holding_but_cannot_finalize_a_return(
         monkeypatch, board, broker, delay, open_label):
-    days, _, fetch = feed(monkeypatch, board=board, broker=broker, delay=delay, first_label=open_label)
+    days, _, fetch = feed(monkeypatch, board=board, broker=broker, broker_volume=7585.,
+                          delay=delay, first_label=open_label)
     mark, labels_frame = fetch(True), fetch()
     assert mark.index[-1].date().isoformat() == DAY and mark.Close.iloc[-1] == 100
     assert mark.Volume.iloc[-1] == 10000 and not mark.attrs["us_regular_print"]["kis_confirmed"]
@@ -138,4 +139,40 @@ def test_same_day_gate_is_us_local_and_leaves_later_dated_corrections_available(
     assert len(fetch()) == len(days) - 1
     payload["indicators"]["quote"][0]["close"][-1] = 99.87
     monkeypatch.setattr(prices, "utc_now", lambda: datetime.fromisoformat("2026-12-25T11:10Z"))
+    assert labels.History(fetch()).prices(labels.Plan(tuple(days[-5:]), "", ""))[0] == (99., 99.87)
+
+
+@pytest.mark.parametrize("value,passes", [(9499, False), (9500, True), (10500, True), (10501, False)])
+def test_half_day_volume_is_checked_for_settlement_but_not_for_regular_marks(monkeypatch, value, passes):
+    days, _, fetch = feed(monkeypatch, broker=100., broker_volume=value)
+    mark = fetch(True)
+    assert mark.attrs["us_regular_print"]["kis_confirmed"] and mark.Volume.iloc[-1] == 10000
+    assert len(fetch()) == len(days) - (not passes)
+    monkeypatch.setattr(prices, "utc_now", lambda: datetime.fromisoformat("2026-12-25T05:10Z"))
+    history = labels.History(fetch())
+    assert (history.rows[DAY][2] is None) is passes
+    assert history.rows[days[-2]][2] is None
+
+
+@pytest.mark.parametrize("column,value", [("open", 99.006), ("close", 100.01), ("volume", 12350.),
+                                           ("volume", 10000.1), ("volume", float("nan"))])
+def test_previous_half_day_blocks_only_intersecting_plans_even_on_a_later_mark(monkeypatch, column, value):
+    days, payload, fetch = feed(monkeypatch, broker=100.)
+    i = days.index("2026-11-27")
+    bars = payload["indicators"]["quote"][0][column]
+    bars[i] = bars[i + 1] = value
+    for mark in (False, True):
+        history = labels.History(fetch(mark))
+        assert history.prices(labels.Plan(tuple(days[i:i+5]), "", "")) == (None, "halt_stale_or_provider_mismatch")
+        assert history.prices(labels.Plan(tuple(days[i+1:i+6]), "", ""))[0] == (99., 100.)
+        assert history.rows[DAY][2] is None
+
+
+def test_replaying_provisional_quotes_after_midnight_does_not_confirm_them(monkeypatch):
+    days, payload, fetch = feed(monkeypatch, broker=99.87, broker_volume=7585.)
+    monkeypatch.setattr(prices, "utc_now", lambda: datetime.fromisoformat("2026-12-25T05:10Z"))
+    assert labels.History(fetch()).rows[DAY][2] == "halt_stale_or_provider_mismatch"
+    payload["indicators"]["quote"][0]["close"][-1] = 99.87
+    assert labels.History(fetch()).rows[DAY][2] == "halt_stale_or_provider_mismatch"
+    payload["indicators"]["quote"][0]["volume"][-1] = 7585.
     assert labels.History(fetch()).prices(labels.Plan(tuple(days[-5:]), "", ""))[0] == (99., 99.87)

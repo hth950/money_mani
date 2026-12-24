@@ -58,6 +58,27 @@ def test_amount_confirmation_cannot_cross_tickers_or_evidence_versions():
     assert frame["Amount"].eq(50e6).all() and frame.attrs["observed_at"] == store.iso(NOW)
 
 
+@pytest.mark.parametrize("col,wrong", [("Open", 98.006), ("Close", 99.99), ("Volume", 474999.)])
+def test_turnover_recovery_checks_prior_half_day_even_when_within_one_percent(col, wrong):
+    frame, raw = bars().drop(columns="Amount"), bars()
+    raw.loc["2026-11-27", col] = wrong
+    with pytest.raises(ValueError, match="confirmation_price_disagreement"):
+        us.confirm_frame(frame, raw, SESSIONS)
+    raw.loc["2026-11-27", col] = frame.loc["2026-11-27", col]
+    raw.loc["2026-11-30", col] = wrong
+    assert us.confirm_frame(frame, raw, SESSIONS)["source"] == us.SOURCE
+
+
+def test_half_day_price_comparison_keeps_real_sub_cent_precision():
+    frame, raw = bars().drop(columns="Amount"), bars()
+    frame.loc["2026-11-27", "Open"] = 99.05000305175781  # binary32 for 99.05
+    raw.loc["2026-11-27", "Open"] = 99.045
+    assert us.confirm_frame(frame, raw, SESSIONS)["source"] == us.SOURCE
+    frame.loc["2026-11-27", "Open"] = 99.0501
+    with pytest.raises(ValueError, match="confirmation_price_disagreement"):
+        us.confirm_frame(frame, raw, SESSIONS)
+
+
 def test_sensitivity_allows_only_strictly_separated_membership():
     frame = bars()
     frame.loc[frame.index[-10:], "Amount"] = 55e6
