@@ -2,14 +2,11 @@
 from __future__ import annotations
 
 from datetime import timedelta
-import json
-import sqlite3
 
-from market_data.calendar import KST, completed_sessions, session_times
-from market_data.swing_master import stamp, symbol, utc_now
+from market_data.calendar import completed_sessions, session_times
+from market_data.swing_master import ranking_directory, stamp, symbol, utc_now
 from market_data.swing_prices import _kis_history, kis_quote
 from market_data.swing_rank_requests import BoardRequests, paced
-from web.db import connection
 
 MARKETS = {"KOSPI": "0001", "KOSDAQ": "1001"}
 LIMIT = 30
@@ -103,36 +100,6 @@ def _check_bar(row, day, board):
         raise ValueError("KRX ranking totals mismatch")
 
 
-def _directory(board, opening, now):
-    """Use the already observed KIS listing file, including alphanumeric codes."""
-    day_end = opening.astimezone(KST).replace(hour=23, minute=59, second=59, microsecond=999999)
-    try:
-        db = sqlite3.connect(connection.DB_PATH.resolve().as_uri() + "?mode=ro", uri=True, timeout=4)
-        try:
-            db.execute("PRAGMA query_only=ON")
-            db.execute("BEGIN")
-            ts = db.execute("""SELECT MAX(observed_at) FROM swing_listing_refresh WHERE market='KRX'
-                               AND observed_at BETWEEN ? AND ?""",
-                            (stamp(opening - timedelta(hours=2)), stamp(min(now, day_end)))).fetchone()[0]
-            if not ts:
-                raise ValueError("KRX master unavailable")
-            rows = db.execute("""SELECT ticker,details FROM swing_listing_history WHERE market='KRX'
-                                 AND valid_from<=? AND (valid_to IS NULL OR valid_to>?)""", (ts, ts))
-            master = {}
-            for ticker, raw in rows:
-                item = json.loads(raw)
-                if item.get("board") != board:
-                    continue
-                if ticker in master or item.get("ticker") != ticker or item.get("source") != "kis_master":
-                    raise ValueError("ambiguous KRX listing")
-                master[ticker] = item
-            return master, ts
-        finally:
-            db.close()
-    except sqlite3.Error as exc:
-        raise ValueError("KRX master unavailable") from exc
-
-
 def verified_ranking(board, day):
     """Validate every retained row against the master and dated unadjusted KRX bar."""
     started = utc_now()
@@ -140,7 +107,7 @@ def verified_ranking(board, day):
     if (not times or started < times[1] + timedelta(minutes=30)
             or completed_sessions("KRX", started, 1) != [day]):
         raise ValueError("unfinished KRX ranking")
-    master, observed = _directory(board, times[0], started)
+    master, observed = ranking_directory("KRX", board, times[0], started)
     query = BoardRequests()
     leaders, anchor, bounds = _leaders(board, query=query)
     for row in leaders:

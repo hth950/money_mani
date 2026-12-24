@@ -287,6 +287,9 @@ def _turnover_sources(boards, result):
             checked = source.get("daily_checks")
             if type(checked) is int and 0 < checked <= 60:
                 item["daily_checks"] = checked
+            independent = source.get("independent_checks")
+            if type(independent) is int and 0 < independent <= item.get("daily_checks", 0):
+                item["independent_checks"] = independent
             recovered = source.get("recovered_request")
             if (isinstance(recovered, dict) and recovered.get("stage") in ("daily", "rank")
                     and recovered.get("reason") in ("provider_5xx", "provider_connection_failed")):

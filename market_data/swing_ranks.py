@@ -10,10 +10,14 @@ from functools import lru_cache
 import requests
 
 from market_data import swing_krx_turnover
-from market_data.calendar import us_half_day_publication
-from market_data.swing_master import BOARDS, get, stamp, symbol, utc_now
-from market_data.swing_prices import _PROVIDER_ERRORS, kis_quote, transport_failure
+from market_data.calendar import session_times, us_half_day_publication
+from market_data.swing_master import BOARDS, get, ranking_directory, stamp, symbol, utc_now
+from market_data.swing_prices import _PROVIDER_ERRORS, _yahoo, kis_quote, transport_failure
 from market_data.swing_rank_requests import BoardRequests, paced
+
+HALF_DAY_SAMPLE_SIZE = 3
+HALF_DAY_VOLUME_GAP = .05
+HALF_DAY_CLOSE_GAP = .005
 
 
 def _positive(value):
@@ -232,6 +236,44 @@ def _kis_us_check(exch, date8, row):
     return proof
 
 
+def _half_day_sample(first, board, day, started):
+    """Select before reading any reference values. Never replace a failed comparison."""
+    opening, _ = session_times("US", day)
+    master, at = ranking_directory("US", board, opening, started)
+    selected = {}
+    for record in first:
+        ticker = record["ticker"]
+        entry = master.get(ticker, {})
+        if entry.get("kind") == "common" and entry.get("halted") is False and entry.get("instrument_id"):
+            selected[ticker] = entry["instrument_id"]
+            if len(selected) == HALF_DAY_SAMPLE_SIZE:
+                return selected, at
+    raise ValueError("insufficient US common shares")
+
+
+def _half_day_reference(row, board, day, instrument_id):
+    """Detect a provisional tape shared by both KIS endpoints on an early close."""
+    try:
+        frame = _yahoo("US", row["ticker"], day, day, board)
+        proof = frame.attrs.get("us_regular_print", {})
+        if (len(frame) != 1 or frame.index[0].date().isoformat() != day
+                or proof.get("session") != day or frame.iloc[0]["Stock Splits"] != 0):
+            raise ValueError
+        volume = _positive(frame.iloc[0]["Volume"])
+        if not volume.is_integer():
+            raise ValueError
+        price = _positive(proof["price"])
+        reference = {"source": "yahoo_chart", "instrument_id": instrument_id,
+                     "at": proof["at"], "observed_at": frame.attrs["observed_at"],
+                     "price": price, "volume": int(volume)}
+    except _PROVIDER_ERRORS as exc:
+        raise ValueError("US regular print unavailable") from exc
+    if ("daily_last" not in row or abs(row["daily_last"] - price) > HALF_DAY_CLOSE_GAP + 1e-9
+            or abs(row["daily_volume"] - volume) > HALF_DAY_VOLUME_GAP * volume):
+        raise ValueError("KIS half-day reference mismatch")
+    return reference
+
+
 def _kis_us(board, day):
     # Even a date-labelled KIS candle may still change after an early close.
     started = utc_now()
@@ -242,12 +284,15 @@ def _kis_us(board, day):
     date8 = day.replace("-", "")
     query = BoardRequests()
     first = query(_kis_us_page, exch, date8)
+    sample, master_at = _half_day_sample(first, board, day, started) if publication else ({}, None)
     rows = []
     for record in first:
         row = {k: record[k] for k in ("ticker", "amount", "volume")}
         row["halted"] = False
         if publication or not record["dated"]:
             row.update(query(_kis_us_check, exch, date8, record, stage="daily"))
+        if row["ticker"] in sample:
+            row["regular_reference"] = _half_day_reference(row, board, day, sample[row["ticker"]])
         rows.append(row)
 
     # Comparing early rows with their daily bars is insufficient if they move
@@ -257,7 +302,8 @@ def _kis_us(board, day):
         raise ValueError("KIS ranking changed during verification")
     screen = _top(rows, board, "kis_dated_trade_pbmn_usd", day)
     screen.update(requested_at=stamp(started), verified=len(rows), currency="USD",
-                  daily_checks=checked, recovered_request=query.recovered)
+                  daily_checks=checked, independent_checks=len(sample), master_observed_at=master_at,
+                  recovered_request=query.recovered)
     return screen
 
 
@@ -273,6 +319,8 @@ RANK_REJECTIONS = (
     "unverified KIS ranking session",
     "KIS ranking changed during verification",
     "provisional KIS half-day totals",
+    "US master unavailable", "ambiguous US listing", "insufficient US common shares",
+    "US regular print unavailable", "KIS half-day reference mismatch",
     "unexpected KIS rank or exchange",
     "incomplete or duplicate turnover ranking",
     "KIS quotes unavailable",
@@ -345,7 +393,8 @@ def fetch_ranks(market, day, boards=None):
         try:
             rankings[board] = _kis_us(board, day)
             details.update({field: rankings[board][field] for field in (
-                "requested_at", "verified", "currency", "daily_checks", "recovered_request",
+                "requested_at", "verified", "currency", "daily_checks", "independent_checks",
+                "master_observed_at", "recovered_request",
             )})
         except _PROVIDER_ERRORS as kis_error:
             details["rejected"]["kis_trade_pbmn"] = _rejection(kis_error)

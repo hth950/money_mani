@@ -124,7 +124,7 @@ def test_only_one_read_recovers_per_board_and_final_anchor_remains_mandatory(mon
     waits, requests_made, bars = [], [], []
     monkeypatch.setattr(reads.time, "sleep", waits.append)
     monkeypatch.setattr(kr, "utc_now", lambda: NOW)
-    monkeypatch.setattr(kr, "_directory", lambda *a: (master, NOW.isoformat()))
+    monkeypatch.setattr(kr, "ranking_directory", lambda *a: (master, NOW.isoformat()))
 
     def page(board, lo, hi):
         requests_made.append((lo, hi))
@@ -175,7 +175,7 @@ def test_moving_leader_or_wrong_venue_is_never_saved(monkeypatch):
     master = {r["mksc_shrn_iscd"]: {"issuer_id": "ISIN"+str(i), "board": "KOSDAQ", "kind": "common"}
               for i,r in enumerate(rows)}
     monkeypatch.setattr(kr, "utc_now", lambda: NOW)
-    monkeypatch.setattr(kr, "_directory", lambda *a:(master, NOW.isoformat()))
+    monkeypatch.setattr(kr, "ranking_directory", lambda *a:(master, NOW.isoformat()))
     monkeypatch.setattr(kr, "_fetch", normal)
     checked = []
     monkeypatch.setattr(kr, "_check_bar", lambda r, *_: checked.append(r["ticker"]))
@@ -202,10 +202,10 @@ def test_listing_snapshot_is_tied_to_session_and_check_time(tmp_path, monkeypatc
     from market_data import swing_master
 
     path = tmp_path / "master.sqlite"
-    monkeypatch.setattr(kr.connection, "DB_PATH", path)
+    monkeypatch.setattr(swing_master.connection, "DB_PATH", path)
     opening = kr.session_times("KRX", DAY)[0]
     with pytest.raises(ValueError, match="unavailable"):
-        kr._directory("KOSPI", opening, NOW)
+        kr.ranking_directory("KRX", "KOSPI", opening, NOW)
     assert not path.exists()
     stale = kr.stamp(opening - timedelta(hours=3))
     usable = kr.stamp(opening)
@@ -217,7 +217,7 @@ def test_listing_snapshot_is_tied_to_session_and_check_time(tmp_path, monkeypatc
             db.execute("INSERT INTO swing_listing_refresh VALUES('KRX',?,'{}','[]')", (at,))
         db.commit()
         with pytest.raises(ValueError, match="unavailable"):
-            kr._directory("KOSPI", opening, NOW)
+            kr.ranking_directory("KRX", "KOSPI", opening, NOW)
         db.execute("INSERT INTO swing_listing_refresh VALUES('KRX',?,'{}','[]')", (usable,))
         for board, ticker, start, end in [("KOSPI", "0158J0", stale, later),
                                           ("KOSPI", "000001", stale, usable),
@@ -227,10 +227,10 @@ def test_listing_snapshot_is_tied_to_session_and_check_time(tmp_path, monkeypatc
             db.execute("INSERT INTO swing_listing_history VALUES('KRX',?,?,?,?,?)",
                        (ticker, start, end, "id:" + ticker, json.dumps(item)))
         db.commit()
-        stocks, at = kr._directory("KOSPI", opening, NOW)
+        stocks, at = kr.ranking_directory("KRX", "KOSPI", opening, NOW)
         assert at == usable and list(stocks) == ["0158J0"]
         # A holiday weekend and next-session refresh must not change a prior session's proof.
-        assert kr._directory("KOSPI", opening, NOW + timedelta(days=4)) == (stocks, at)
+        assert kr.ranking_directory("KRX", "KOSPI", opening, NOW + timedelta(days=4)) == (stocks, at)
     finally:
         db.close()
 

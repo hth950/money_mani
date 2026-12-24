@@ -128,6 +128,8 @@ def test_half_day_turnover_keeps_real_exchange_close_and_publication_time_separa
 @pytest.mark.parametrize("wrong", ["date", "order", "volume", "amount", None])
 def test_late_half_day_kis_rank_requires_the_dated_values_even_if_day_is_set(monkeypatch, wrong):
     from market_data import swing_rank_requests as reads
+    monkeypatch.setattr(ranks, "_half_day_sample", lambda *args: ({"A0": "US:0"}, "test"))
+    monkeypatch.setattr(ranks, "_half_day_reference", lambda *args: {"source": "test"})
     monkeypatch.setattr(reads.time, "sleep", lambda _: None)
     monkeypatch.setattr(ranks, "utc_now", lambda: datetime.fromisoformat("2026-12-24T21:30Z"))
     rows = [dict(rank=i+1, symb=f"A{i}", excd="NYS", xymd="20261224", tamt=1000-i, tvol=50)

@@ -60,6 +60,9 @@
   'unrecognized KIS ticker':'KIS 종목 코드 확인 불가','KIS quotes unavailable':'KIS 시세 조회 불가',
   'KIS ranking changed during verification':'대조 중 순위 또는 거래량·거래대금 변경',
   'provisional KIS half-day totals':'조기 폐장 잠정치로 확인 보류',
+  'US master unavailable':'미국 종목 원장 미확인','ambiguous US listing':'미국 종목 식별 오류',
+  'insufficient US common shares':'대조할 보통주 부족','US regular print unavailable':'미국 정규장 대조 자료 미확인',
+  'KIS half-day reference mismatch':'KIS 일봉과 정규장 표본의 종가 또는 거래량 불일치',
   'unexpected KIS rank or exchange':'거래소·순위·수량 확인 실패',
   'incomplete or duplicate turnover ranking':'순위 종목 누락 또는 중복',
   'KIS quotation error':'KIS 시세 응답 오류','invalid turnover':'유효하지 않은 거래대금 또는 거래량',
@@ -98,6 +101,7 @@
   <p>{{ venue }} · {{ reason(source.source) if source.get('source') else '채택 보류' }}
     {% if source.get('verified') %}<small>{{ source.verified }}종목 확인 · {{ source.currency }}</small>{% endif %}
     {% if source.get('daily_checks') %}<small>일봉 {{ source.daily_checks }}개 대조</small>{% endif %}
+    {% if source.get('independent_checks') %}<small>보통주 {{ source.independent_checks }}개 정규장 표본 대조</small>{% endif %}
     {% if source.get('recovered_request') %}
       <small>{{ '일봉' if source.recovered_request.stage == 'daily' else '순위' }} 재조회 성공 · {{ reason(source.recovered_request.reason) }}</small>
     {% endif %}

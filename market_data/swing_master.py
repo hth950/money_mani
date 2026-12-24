@@ -6,6 +6,7 @@ import csv
 import io
 import json
 import re
+import sqlite3
 import threading
 import time
 import xml.etree.ElementTree as ET
@@ -19,6 +20,7 @@ from zoneinfo import ZoneInfo
 import requests
 
 from utils.config_loader import get_env
+from web.db import connection
 from web.db.connection import get_db
 
 UTC = timezone.utc
@@ -376,6 +378,41 @@ def refresh_master(market: str) -> dict:
             "reason": "listing_fetch_" + type(exc).__name__,
             "observed_at": stamp(utc_now()),
         }
+
+
+def ranking_directory(market, board, opening, now):
+    """Use only a directory observed for the ranked session, even after a weekend."""
+    from market_data.calendar import EASTERN, KST
+
+    zone, source = {"KRX": (KST, "kis_master"), "US": (EASTERN, "nasdaqtrader")}[market]
+    day_end = opening.astimezone(zone).replace(hour=23, minute=59, second=59, microsecond=999999)
+    try:
+        db = sqlite3.connect(connection.DB_PATH.resolve().as_uri() + "?mode=ro", uri=True, timeout=4)
+        try:
+            db.execute("PRAGMA query_only=ON")
+            db.execute("BEGIN")
+            ts = db.execute("""SELECT MAX(observed_at) FROM swing_listing_refresh WHERE market=?
+                               AND observed_at BETWEEN ? AND ?""",
+                            (market, stamp(opening - timedelta(hours=2)), stamp(min(now, day_end)))).fetchone()[0]
+            if not ts:
+                raise ValueError(f"{market} master unavailable")
+            rows = db.execute("""SELECT ticker,details FROM swing_listing_history WHERE market=?
+                                 AND valid_from<=? AND (valid_to IS NULL OR valid_to>?)""", (market, ts, ts))
+            master = {}
+            for ticker, raw in rows:
+                item = json.loads(raw)
+                if not isinstance(item, dict):
+                    raise ValueError(f"ambiguous {market} listing")
+                if item.get("board") != board:
+                    continue
+                if ticker in master or item.get("ticker") != ticker or item.get("source") != source:
+                    raise ValueError(f"ambiguous {market} listing")
+                master[ticker] = item
+            return master, ts
+        finally:
+            db.close()
+    except sqlite3.Error as exc:
+        raise ValueError(f"{market} master unavailable") from exc
 
 
 def resolve_instrument(db, market: str, ticker: str, as_of: datetime) -> dict | None:

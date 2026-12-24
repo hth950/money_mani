@@ -158,6 +158,16 @@ def test_prior_versions_and_absent_preparation_are_not_reused(book, monkeypatch)
     assert result["status"] == "unavailable" and result["reason"] == "preparation_missing"
 
 
+def test_half_day_sampling_changes_only_the_us_policy_version(book, monkeypatch):
+    before = {m: inputs.configured_version(m) for m in ("KRX", "US")}
+    turnover = inputs.policy("US")[1]["turnover"]
+    assert turnover["half_day_common_sample"] == 3 and turnover["half_day_volume_gap"] == .05
+    assert turnover["half_day_close_usd"] == .005
+    monkeypatch.setattr(inputs.swing_ranks, "HALF_DAY_VOLUME_GAP", .02)
+    assert before["US"] != inputs.configured_version("US")
+    assert before["KRX"] == inputs.configured_version("KRX")
+
+
 def test_optional_comparator_init_failure_does_not_change_price_policy(book, monkeypatch):
     version, spec, comparator = inputs.policy("US")
     assert comparator and spec["comparator"] == comparator.policy_digest

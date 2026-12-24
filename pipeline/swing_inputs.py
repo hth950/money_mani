@@ -13,7 +13,7 @@ import zlib
 import pandas as pd
 
 from llm.client import openrouter_model
-from market_data import swing_indicators, swing_security, swing_universe, swing_us_turnover, swing_valuation
+from market_data import swing_indicators, swing_ranks, swing_security, swing_universe, swing_us_turnover, swing_valuation
 from market_data.calendar import completed_sessions, session_times
 from market_data.swing_master import get
 from market_data.swing_prices import KRX_CLOSE_BASIS
@@ -90,6 +90,13 @@ def _policy_spec(market, catalog):
         spec["turnover"] = "dated_krx_or_verified_kis_reported_krw_v2"
         spec["regular_close"] = KRX_CLOSE_BASIS
         spec["krx_multiples"] = swing_valuation.KRX_MULTIPLES
+    if market == "US":
+        spec["turnover"] = {
+            "source": "dated_usd_stable_or_regular_naver_v1",
+            "half_day_common_sample": swing_ranks.HALF_DAY_SAMPLE_SIZE,
+            "half_day_volume_gap": swing_ranks.HALF_DAY_VOLUME_GAP,
+            "half_day_close_usd": swing_ranks.HALF_DAY_CLOSE_GAP,
+        }
     version = RULES + "-" + hashlib.sha256(store.dumps(spec).encode()).hexdigest()[:16]
     return version, spec
 

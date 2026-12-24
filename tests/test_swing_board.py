@@ -114,7 +114,7 @@ def test_turnover_history_summarizes_only_known_fields_for_owner_after_completio
     now = datetime.fromisoformat(DAY + "T21:31Z")
     result = {"counts": {"NASDAQ": 60}, "ranking_sources": {
         "NYSE": {"rejected": {"kis_trade_pbmn": "provider_5xx", "naver_priceTop_usd": "private-raw"}},
-        "NASDAQ": {"source": "kis_dated_trade_pbmn_usd", "daily_checks": 60,
+        "NASDAQ": {"source": "kis_dated_trade_pbmn_usd", "daily_checks": 60, "independent_checks": 3,
                    "recovered_request": {"stage": "daily", "reason": "provider_connection_failed"},
                    "rejected": {"private-field": "private-raw"}},
         "private-exchange": "private-raw"}}
@@ -135,6 +135,7 @@ def test_turnover_history_summarizes_only_known_fields_for_owner_after_completio
     html = TestClient(app_for_test("owner")).get("/signals").text
     assert "거래소별 확인 이력" in html and "공급자 서버 오류" in html
     assert "일봉 60개 대조" in html and "일봉 재조회 성공" in html
+    assert "보통주 3개 정규장 표본 대조" in html
     assert "private-" not in html and "provider_5xx" not in html and "kis_dated_trade_pbmn_usd" not in html
 
 
