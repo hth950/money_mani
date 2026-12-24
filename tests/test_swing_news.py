@@ -580,3 +580,212 @@ def test_dated_ad_or_archived_board_never_reaches_model(title, url):
     result = collect([article(title, url)], model)
     assert result["new_articles"] == 0 and not model.prompts
     assert reasons() == ["non_editorial"]
+
+
+# --- Malformed answers ----------------------------------------------------
+
+# The newest story is A1 in the prompt.
+STORIES = [article("Apple raises its outlook", "https://www.reuters.com/apple-outlook", hours=-1), *ARTICLES[1:]] + [
+    article(f"Apple supplier note {i}", f"https://publisher{i}.com/story", hours=-3 - i) for i in range(8)
+]
+GOOD = {"ticker": "AAPL", "company": "Apple", "direction": "up", "summary": "사실"}
+
+
+def answer_for(count, **bad):
+    """Answer A1..An without events, except for the given references."""
+    return json.dumps([{"article_id": f"A{i}", "events": bad.get(f"A{i}", [])} for i in range(1, count + 1)])
+
+
+@pytest.mark.parametrize("bad", [
+    {"direction": []}, {"direction": {}}, {"direction": None}, {"direction": 1}, {"direction": True},
+    {"direction": "\ud800"}, {"ticker": []}, {"ticker": "\ud800"}, {"company": {}}, {"company": "Apple\udfff"},
+    {"summary": []}, {"summary": "잘린 이모지 \ud83d"},
+])
+def test_one_malformed_event_invalidates_only_its_article(bad):
+    model = Model(answer=answer_for(11, A1=[GOOD], A4=[{**GOOD, **bad}]))
+    result = collect(STORIES, model)
+    observed = result["window"]
+    assert observed["status"] == "available" and observed["llm_parse_rate"] == pytest.approx(10 / 11)
+    assert observed["article_count"] == 10 and len(observed["by_ticker"]["AAPL"]["events"]) == 1
+    with connection.get_db() as db:
+        rows = dict(db.execute("SELECT prompt_ref, status FROM swing_news_analysis_articles").fetchall())
+    assert [ref for ref, status in rows.items() if status == "invalid"] == ["A4"]
+    later = NOW + swing_news.CLAIM_TTL + timedelta(minutes=1)
+    assert collect([], model, now=later)["model_calls"] == 0 and len(model.prompts) == 1
+
+
+def test_malformed_events_still_count_against_the_evidence_threshold():
+    broken = [{**GOOD, "direction": []}]
+    result = collect(STORIES, Model(answer=answer_for(11, A1=[GOOD], A4=broken, A5=broken)))
+    assert (result["status"], result["reason"]) == ("missing", "model_parse_rate_below_threshold")
+    assert result["window"]["by_ticker"] == {}
+
+
+def test_paid_answer_with_a_raw_surrogate_is_stored_and_not_requested_again():
+    # The provider's own JSON layer has already decoded the escape into the text.
+    raw = answer_for(11, A1=[GOOD], A4=[{**GOOD, "summary": "MARK"}]).replace("MARK", "\ud83d")
+    model = Model(answer=raw)
+    result = collect(STORIES, model)
+    assert result["status"] == "available" and result["window"]["article_count"] == 10
+    later = NOW + swing_news.CLAIM_TTL + timedelta(minutes=1)
+    assert collect([], model, now=later)["model_calls"] == 0
+
+
+@pytest.mark.parametrize("raw", [
+    "null", "7", '"text"', "{}", '{"article_id": "A1", "events": []}', "", "\ud800", "[" * 100_000,
+    "[" + "9" * 5000 + "]", "[null, [], 3, {}, {\"article_id\": []}, {\"article_id\": {}}]", [], {}, 5,
+])
+def test_unusable_top_level_answers_are_final_and_invalid(raw):
+    model = Model(answer=raw)
+    result = collect(ARTICLES, model)
+    assert (result["status"], result["reason"]) == ("missing", "model_parse_rate_below_threshold")
+    assert result["window"]["llm_parse_rate"] == 0.0
+    later = NOW + swing_news.CLAIM_TTL + timedelta(minutes=1)
+    assert collect([], model, now=later)["model_calls"] == 0
+
+
+def test_absurd_usage_readings_do_not_lose_the_answer():
+    model = Model(EVENTS)
+    model.last_usage = {"prompt_tokens": 10 ** 400, "completion_tokens": float("nan"), "cost": float("inf")}
+    observed = collect(ARTICLES, model)["window"]
+    assert observed["status"] == "available" and observed["usage_reported_calls"] == 0
+
+
+# --- Permalink dates ------------------------------------------------------
+
+def examine(url, published, market="US", title="Apple raises its outlook", seen=None):
+    published = datetime.fromisoformat(published)
+    seen = seen or published + timedelta(minutes=30)
+    return swing_news._examine(market, {"title": title, "url": url, "date": published.isoformat(), "source": "Wire"},
+                               seen, swing_news.next_window(market, seen))["reason"]
+
+
+THURSDAY = "2026-12-24T12:13:00+00:00"
+
+
+@pytest.mark.parametrize("market,url,published", [
+    ("US", "https://www.cnbc.com/2011/08/16/apple.html", THURSDAY),
+    ("US", "https://example.com/news/2011-08-16/apple", THURSDAY),
+    ("US", "https://example.com/2026/12/22/apple", THURSDAY),
+    ("US", "https://example.com/2027/12/24/apple", THURSDAY),
+    ("US", "https://example.com/2011/08/16/2012-01-05/apple", THURSDAY),
+    ("KRX", "https://biz.chosun.com/stock/2011/08/16/ABC123/", "2026-12-24T10:00:00+09:00"),
+    ("KRX", "https://example.co.kr/2025-12-24/view", "2026-12-24T10:00:00+09:00"),
+])
+def test_contradictory_permalink_dates_are_quarantined(market, url, published):
+    assert examine(url, published, market) == "permalink_date_mismatch"
+
+
+@pytest.mark.parametrize("market,url,published", [
+    ("US", "https://www.cnbc.com/2026/12/24/apple.html", THURSDAY),
+    # 22:00 on the 23rd in New York is already the 24th in UTC, and 00:30 on the 25th in Seoul is still the 24th.
+    ("US", "https://example.com/2026/12/23/apple", "2026-12-24T03:00:00+00:00"),
+    ("KRX", "https://biz.chosun.com/stock/2026/12/25/ABC123/", "2026-12-25T00:30:00+09:00"),
+    # Across a new year, and on a Saturday within a weekend window.
+    ("US", "https://example.com/2026/12/31/apple", "2027-01-01T02:00:00+00:00"),
+    ("US", "https://example.com/2026/12/19/apple", "2026-12-19T15:00:00+00:00"),
+    # Slugs, queries, identifiers, fiscal periods and impossible dates are not publication days.
+    ("US", "https://example.com/apple-2011-08-16-outlook/", THURSDAY),
+    ("US", "https://example.com/news/apple-in-2011/", THURSDAY),
+    ("US", "https://example.com/reports/2011-08-16", THURSDAY),
+    ("US", "https://example.com/news/apple?date=/2011/08/16/", THURSDAY),
+    ("US", "https://example.com/news/apple#/2011/08/16/", THURSDAY),
+    ("US", "https://example.com/2011/08/apple/", THURSDAY),
+    ("US", "https://example.com/2011/q3/results/", THURSDAY),
+    ("US", "https://example.com/fiscal-year/2025/09/27/apple", THURSDAY),
+    ("US", "https://example.com/period-ending/2025-09-27/apple", THURSDAY),
+    ("US", "https://example.com/id/2011/13/45/apple", THURSDAY),
+    ("US", "https://example.com/id/1234/05/06/apple", THURSDAY),
+    ("US", "https://example.com/id/12011/08/16/apple", THURSDAY),
+    ("US", "https://example.com/2026/12/24/2011-08-16/apple", THURSDAY),
+    ("KRX", "https://www.hankyung.com/article/2011081612345", "2026-12-24T10:00:00+09:00"),
+    ("KRX", "https://www.yna.co.kr/view/AKR20111224110500005", "2026-12-24T10:00:00+09:00"),
+    ("KRX", "https://example.co.kr/20110816/view", "2026-12-24T10:00:00+09:00"),
+])
+def test_consistent_or_ambiguous_permalinks_are_kept(market, url, published):
+    assert examine(url, published, market) is None
+
+
+def test_years_in_titles_are_ignored_and_earlier_reasons_keep_priority():
+    assert examine("https://example.com/apple", THURSDAY, title="Apple shares since 2011-08-16") is None
+    old = "https://example.com/2011/08/16/apple"
+    seen = datetime(2026, 12, 24, 13, 0, tzinfo=UTC)
+    assert examine(old, "2026-12-20T12:00:00+00:00", seen=seen) == "stale"
+    assert examine(old, "2026-12-24T13:30:00+00:00", seen=seen) == "future"
+    assert examine(old, THURSDAY, title="Sponsored: buy a phone") == "non_editorial"
+    undated = {"title": "Apple raises its outlook", "url": old, "date": ""}
+    assert swing_news._examine("US", undated, seen, swing_news.next_window("US", seen))["reason"] == "undated"
+
+
+def test_mismatched_article_is_recorded_but_never_reaches_the_model():
+    model = Model(EVENTS)
+    old = article("Apple buys back shares", "https://www.cnbc.com/2011/08/16/apple.html")
+    observed = collect([*ARTICLES, old], model)["window"]
+    assert observed["discarded_results"] == {"permalink_date_mismatch": 1}
+    assert observed["article_count"] == 3 and observed["result_count"] == 4
+    assert len(model.prompts) == 1 and "buys back" not in model.prompts[0]
+    with connection.get_db() as db:
+        row = db.execute("SELECT url, published_at, usable FROM swing_news_sightings WHERE reason IS NOT NULL").fetchone()
+    assert tuple(row) == (old["url"], "2026-12-21T11:00:00.000000+00:00", 0)
+
+
+def test_new_evidence_version_neither_reuses_nor_repeats_earlier_answers(monkeypatch):
+    with monkeypatch.context() as earlier:
+        earlier.setattr(swing_news, "VERSION", "swing_news_v1")
+        assert collect(ARTICLES)["status"] == "available"
+    assert swing_news.VERSION == "swing_news_v2"
+    observed = read()
+    assert (observed["status"], observed["reason"], observed["by_ticker"]) == ("missing", "analysis_pending", {})
+    model = Model(EVENTS)
+    more = [article(f"Fresh headline {i}", f"https://fresh{i}.com/story") for i in range(3)]
+    result = collect(more, model, now=NOW + timedelta(minutes=20))
+    assert result["model_calls"] == 1 and "Apple" not in model.prompts[0]
+    assert result["status"] == "available" and result["window"]["article_count"] == 3
+
+
+# --- Malformed source rows ------------------------------------------------
+
+BROKEN = article("Apple opens a new store", "https://broken.com/story", snippet="Short text", source="Broken")
+
+
+@pytest.mark.parametrize("field", ["title", "url", "snippet", "date", "source"])
+@pytest.mark.parametrize("feed", [False, True])
+def test_a_lone_surrogate_in_any_source_field_quarantines_only_its_row(field, feed):
+    broken = {**BROKEN, field: BROKEN[field] + "\ud83d"}
+    model = Model(EVENTS)
+    if feed:
+        items = [broken, *feed_items("broken.com", 2)]
+        observed = run_feeds({"broken.com": items, "wsj.com": feed_items("wsj.com", 9)}, model)["window"]
+    else:
+        observed = collect([ARTICLES[0], broken, *STORIES[1:]], model)["window"]
+    assert observed["status"] == "available" and observed["article_count"] == 11
+    assert observed["discarded_results"] == {"malformed_text": 1}
+    assert len(model.prompts) == 1 and "new store" not in model.prompts[0]
+    column = {"date": "source_date", "source": "publisher"}.get(field, field)
+    with connection.get_db() as db:
+        rows = swing_news._rows(db, "SELECT * FROM swing_news_sightings WHERE usable = 0")
+    assert len(rows) == 1 and rows[0]["article_id"] is None and rows[0]["seen_at"]
+    if field != "snippet":
+        assert rows[0][column] == BROKEN[field] + "\\ud83d"
+    assert rows[0]["url"].startswith("https://broken.com/story")
+
+
+def test_rows_that_are_not_objects_do_not_stop_the_batch():
+    odd = [None, 7, "text", ["list"], {}, {"title": [], "url": {}, "date": 5, "snippet": None, "source": 1}]
+    result = collect([*STORIES, STORIES[0], *odd])
+    assert result["new_articles"] == 11 and result["model_calls"] == 1
+    assert result["window"]["discarded_results"] == {"duplicate": 1, "malformed_item": 4, "invalid_title": 2}
+
+
+def test_emoji_and_korean_text_are_stored_unchanged():
+    story = article("삼성전자 실적 발표 📈", "https://a.com/emoji", snippet="정상 문장 🙂", source="연합뉴스")
+    collect([story])
+    with connection.get_db() as db:
+        row = db.execute("SELECT title, snippet, publisher, url FROM swing_news_articles").fetchone()
+    assert tuple(row) == (story["title"], story["snippet"], story["source"], story["url"])
+
+
+def test_a_batch_of_only_malformed_rows_is_missing_without_a_model_call():
+    model = Model()
+    result = collect([None, {**BROKEN, "title": "\udfff" * 9}], model)
+    assert result["status"] == "missing" and model.prompts == [] and reasons() == ["malformed_item", "malformed_text"]

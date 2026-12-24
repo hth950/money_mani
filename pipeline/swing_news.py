@@ -11,7 +11,6 @@ import argparse
 import hashlib
 import json
 import logging
-import math
 import re
 import sqlite3
 import unicodedata
@@ -31,7 +30,8 @@ from web.services.decision_label_service import EXCHANGES, exchange_schedule
 
 logger = logging.getLogger("money_mani.pipeline.swing_news")
 
-VERSION = "swing_news_v1"
+# Names the evidence rules. v2 rejects articles whose permalink contradicts their date.
+VERSION = "swing_news_v2"
 FREEZE_LEAD = timedelta(minutes=15)
 # Applies to publication dates and, separately, to model answers.
 MIN_PARSE_RATE = 0.9
@@ -226,6 +226,16 @@ def _hash(value) -> str:
     return hashlib.sha256(_json(value).encode("utf-8")).hexdigest()
 
 
+def _is_text(value) -> bool:
+    """JSON escapes can produce lone surrogates, which SQLite cannot store."""
+    return isinstance(value, str) and not re.search("[\ud800-\udfff]", value)
+
+
+def _storable(text: str) -> str:
+    """Write each lone surrogate as its JSON escape and leave all other text unchanged."""
+    return text.encode("utf-8", "backslashreplace").decode("utf-8")
+
+
 def _rows(db, sql, params=()) -> list[dict]:
     """Read dictionaries whatever row factory the caller's connection uses."""
     cursor = db.execute(sql, params)
@@ -329,8 +339,37 @@ _NON_EDITORIAL = re.compile(
 _NON_ARTICLE_PATH = re.compile(r"/(?:archives?|polls?|surveys?|sponsored|advertorial|board|galleries|forum)(?:[/?]|$)", re.I)
 
 
+# Only whole, zero-padded path segments: slugs, numeric article IDs and queries are ambiguous.
+_PATH_DATE = re.compile(r"(?<=/)((?:19|20)[0-9]{2})([/-])([0-9]{2})\2([0-9]{2})(?=/)")
+# A date filed under one of these names a reporting period, not a publication day.
+_PERIOD_SEGMENT = re.compile(r"/(?:[^/]*[-_])?(?:fiscal|fy|quarter|quarterly|period|q[1-4])(?:[-_][^/]*)?/$", re.I)
+
+
+def _contradicts_permalink(url: str, published: datetime) -> bool:
+    """Tell whether every publication day in the link's path disagrees with the source's date.
+
+    One calendar day of difference is normal between UTC and a publisher's local time.
+    """
+    path = urlsplit(url.strip()).path
+    days = []
+    for match in _PATH_DATE.finditer(path):
+        try:
+            day = date(int(match[1]), int(match[3]), int(match[4]))
+        except ValueError:
+            continue
+        if not _PERIOD_SEGMENT.search(path[:match.start()]):
+            days.append(day)
+    return bool(days) and all(abs(day - published.date()) > timedelta(days=1) for day in days)
+
+
 def _examine(market: str, item: dict, seen_at: datetime, win: Window) -> dict:
     """Describe one search result and give the reason when it cannot be used."""
+    malformed = None
+    if not isinstance(item, dict):
+        item, malformed = {}, "malformed_item"
+    elif any(isinstance(value, str) and not _is_text(value) for value in item.values()):
+        item = {key: _storable(value) if isinstance(value, str) else value for key, value in item.items()}
+        malformed = "malformed_text"
     title = item.get("title") if isinstance(item.get("title"), str) else ""
     title = " ".join(title.split())
     snippet = item.get("snippet") if isinstance(item.get("snippet"), str) else ""
@@ -355,6 +394,10 @@ def _examine(market: str, item: dict, seen_at: datetime, win: Window) -> dict:
         "content_hash": _hash([title, snippet.strip()]),
         "reason": None,
     }
+    if malformed:
+        # Its identity is unreliable, so it gets no article_id.
+        article["reason"] = malformed
+        return article
     if len(title_key) < 5 or title.lower().startswith(("http://", "https://")):
         article["reason"] = "invalid_title"
     elif link is None:
@@ -370,6 +413,8 @@ def _examine(market: str, item: dict, seen_at: datetime, win: Window) -> dict:
     elif (_NON_EDITORIAL.match(title) or _NON_ARTICLE_PATH.search(link[0])
           or link[1] == "gall.dcinside.com"):
         article["reason"] = "non_editorial"
+    elif _contradicts_permalink(item["url"], published):
+        article["reason"] = "permalink_date_mismatch"
     if link:
         # Snippets vary with the query, so they do not make an article new.
         article["article_id"] = _hash([market, link[0], title_key])[:20]
@@ -457,9 +502,9 @@ def _parse_events(value) -> list[dict] | None:
         return None
     events = []
     for event in value:
-        if not isinstance(event, dict) or event.get("direction") not in _DIRECTIONS or any(
-            not isinstance(event.get(key), str) or not event[key].strip() for key in ("ticker", "company")
-        ) or not isinstance(event.get("summary", ""), str):
+        if not isinstance(event, dict) or not all(
+            _is_text(event.get(key)) and event[key].strip() for key in ("ticker", "company", "direction")
+        ) or event["direction"] not in _DIRECTIONS or not _is_text(event.get("summary", "")):
             return None
         events.append({
             # The instrument master writes share classes as BRK-B.
@@ -480,7 +525,7 @@ def parse_answer(raw: str, refs: set[str]) -> tuple[dict[str, list[dict] | None]
         text = text.split("\n", 1)[1][:-3]
     try:
         items = json.loads(text)
-    except ValueError:
+    except (ValueError, RecursionError):
         return answers, 0
     if not isinstance(items, list):
         return answers, 0
@@ -501,7 +546,7 @@ def _usage(llm) -> tuple:
     usage = usage if isinstance(usage, dict) else {}
     return tuple(
         value if isinstance(value, (int, float)) and not isinstance(value, bool)
-        and math.isfinite(value) and value >= 0 else None
+        and 0 <= value < 2 ** 63 else None
         for value in (usage.get(key) for key in ("prompt_tokens", "completion_tokens", "cost"))
     )
 
@@ -657,15 +702,18 @@ def _balanced(articles: list[dict]) -> list[dict]:
 
 
 def _claim_articles(db, market: str, win: Window, model: str | None, now: datetime) -> list[dict]:
-    """Reserve unanswered articles, within the call budget. The rest stay pending."""
+    """Reserve unanswered articles, within the call budget. The rest stay pending.
+
+    An answer paid for under an earlier VERSION is neither requested again nor reused.
+    """
     articles = _rows(
         db, """SELECT * FROM swing_news_articles a WHERE market = ? AND session_date = ? AND NOT EXISTS (
                    SELECT 1 FROM swing_news_analysis_articles m JOIN swing_news_analyses n ON n.id = m.analysis_id
-                   WHERE m.article_id = a.article_id AND n.version = ? AND (
+                   WHERE m.article_id = a.article_id AND (
                        m.status IN ('parsed', 'invalid') OR n.status = 'answered'
                        OR (n.status = 'pending' AND n.requested_at > ?)))
                ORDER BY published_at DESC, article_id""",
-        (market, win.session_date, VERSION, _iso(now - CLAIM_TTL)),
+        (market, win.session_date, _iso(now - CLAIM_TTL)),
     )
     articles = _balanced(articles)[:BATCH_SIZE * min(CALLS_PER_RUN, _calls_left(db, market, now))]
     claims = []
@@ -757,6 +805,12 @@ def collect(market: str, *, searcher=None, llm=None, resolver=None, clock=utc_no
             except Exception as exc:
                 error = type(exc).__name__
                 logger.error("News analysis %s failed: %s", claim["id"], exc)
+            else:
+                if isinstance(raw, str):
+                    # A lone surrogate becomes its JSON escape, so the paid answer can be stored.
+                    raw = _storable(raw)
+                else:
+                    raw, status, error = None, "invalid", "NonTextAnswer"
             usage = _usage(llm)
         with get_db() as db:
             db.execute(
