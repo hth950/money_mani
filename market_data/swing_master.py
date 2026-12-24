@@ -160,7 +160,12 @@ def us_listings(board, table, sec, kis):
             )
     rows = []
     for row in directory:
-        if row["Test Issue"] != "N" or (board == "NYSE" and row["Exchange"] != "N"):
+        if row["Test Issue"] != "N" or (
+            board != "NASDAQ" and row["Exchange"] != {"NYSE": "N", "NYSE_ARCA": "P"}[board]
+        ):
+            continue
+        # ARCA ETFs can already be held. Keep them out of the common stock universe.
+        if board == "NYSE_ARCA" and row.get("ETF") != "Y":
             continue
         ticker = symbol("US", row.get("Symbol") or row["ACT Symbol"])
         if not ticker:
@@ -250,8 +255,12 @@ def _fetch_listings(market):
                     kis[symbol("US", c[4])] = {"ko": c[6], "en": c[7], "type": c[8], "dr": c[17]}
         except (requests.RequestException, ValueError, zipfile.BadZipFile):
             warnings.append(board.lower() + "_kis_metadata_unavailable")
-        records[board] = us_listings(board, get(NASDAQ_FILES + directory + ".txt").text, sec, kis)
-        for r in records[board]:
+        table = get(NASDAQ_FILES + directory + ".txt").text
+        records[board] = us_listings(board, table, sec, kis)
+        if board == "NYSE":
+            records["NYSE_ARCA"] = us_listings("NYSE_ARCA", table, sec, {})
+    for listings in records.values():
+        for r in listings:
             r["halted"] = r["ticker"] in halted
     return records, warnings
 
@@ -287,7 +296,8 @@ def _save_master(db, market, boards, warnings, observed):
         for r in db.execute("SELECT DISTINCT ticker FROM swing_listing_history WHERE market=?", (market,))
     }
     new = {}
-    for board in BOARDS[market]:
+    directories = (*BOARDS[market], "NYSE_ARCA") if market == "US" and "NYSE_ARCA" in boards else BOARDS[market]
+    for board in directories:
         for row in boards[board]:
             ticker = row["ticker"]
             if ticker in new:
@@ -386,3 +396,27 @@ def resolve_instrument(db, market: str, ticker: str, as_of: datetime) -> dict | 
     ):
         return None
     return record
+
+
+def continuous_listing(db, market, ticker, instrument_id, board, start, through):
+    """Require an unbroken issuer and board from observation to price retrieval.
+
+    The price vendors resolve a ticker today. A delisting, a gap, or a reused
+    symbol can invalidate even a query for an older range of continuous bars.
+    Non-identity updates in the directory are allowed at an exact boundary.
+    """
+    first, last = stamp(start), stamp(through)
+    if not instrument_id or not board or first > last:
+        return False
+    cursor = first
+    rows = db.execute("""SELECT valid_from,valid_to,instrument_id,details
+        FROM swing_listing_history WHERE market=? AND ticker=? AND valid_from<=?
+        AND (valid_to IS NULL OR valid_to>?) ORDER BY valid_from""",
+        (market, ticker, last, first))
+    for since, until, identity, raw in rows:
+        if since > cursor or identity != instrument_id or json.loads(raw).get("board") != board:
+            return False
+        if until is None or until > last:
+            return True
+        cursor = until
+    return False

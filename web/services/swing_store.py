@@ -57,6 +57,7 @@ DDL = (
     """CREATE TABLE IF NOT EXISTS swing_jobs (
         market TEXT NOT NULL, session_date TEXT NOT NULL, phase TEXT NOT NULL,
         claimed_at TEXT NOT NULL, state TEXT NOT NULL, finished_at TEXT, result_json TEXT,
+        attempts INTEGER NOT NULL DEFAULT 1,
         PRIMARY KEY(market,session_date,phase)
     )""",
     """CREATE TABLE IF NOT EXISTS swing_holding_events (
@@ -66,6 +67,19 @@ DDL = (
         action TEXT NOT NULL CHECK(action IN ('EXIT_REVIEW','WATCH','UNAVAILABLE')),
         reason TEXT NOT NULL, details_json TEXT NOT NULL,
         UNIQUE(ledger,position_id,observed_at)
+    )""",
+    """CREATE TABLE IF NOT EXISTS swing_exit_labels (
+        event_id INTEGER NOT NULL REFERENCES swing_holding_events(id),
+        horizon INTEGER NOT NULL CHECK(horizon IN (5,10,20)), label_version TEXT NOT NULL,
+        exit_date TEXT NOT NULL, review_date TEXT NOT NULL, exit_open REAL NOT NULL,
+        hold_close REAL NOT NULL, avoided_loss_pct REAL NOT NULL, observed_at TEXT NOT NULL,
+        PRIMARY KEY(event_id,horizon,label_version)
+    )""",
+    """CREATE TABLE IF NOT EXISTS swing_disclosures (
+        id INTEGER PRIMARY KEY, market TEXT NOT NULL, ticker TEXT NOT NULL, instrument_id TEXT NOT NULL,
+        provider TEXT NOT NULL, filing_id TEXT NOT NULL, first_seen_at TEXT NOT NULL,
+        original_at TEXT NOT NULL, precision TEXT NOT NULL, url TEXT NOT NULL, description TEXT NOT NULL,
+        UNIQUE(market,provider,filing_id,instrument_id)
     )""",
     """CREATE TABLE IF NOT EXISTS swing_notices (
         market TEXT NOT NULL, session_date TEXT NOT NULL, notice_key TEXT NOT NULL,
@@ -82,13 +96,23 @@ DDL = (
 def ensure_schema(db):
     for statement in DDL:
         db.execute(statement)
+    if not any(row[1] == "attempts" for row in db.execute("PRAGMA table_info(swing_jobs)")):
+        db.execute("ALTER TABLE swing_jobs ADD COLUMN attempts INTEGER NOT NULL DEFAULT 1")
+    for table in ("swing_runs", "swing_members", "swing_ranks", "swing_decisions",
+                  "swing_preparations", "swing_holding_events", "swing_exit_labels", "swing_disclosures"):
+        for operation in ("UPDATE", "DELETE"):
+            db.execute(f"""CREATE TRIGGER IF NOT EXISTS {table}_no_{operation.lower()}
+                BEFORE {operation} ON {table} BEGIN
+                    SELECT RAISE(ABORT, 'frozen observation is immutable');
+                END""")
 
 
-def latest_run(db, market):
+def latest_run(db, market, as_of=None):
     return db.execute(
         """SELECT * FROM swing_runs WHERE market=?
+           AND julianday(decided_at)<=julianday(?)
            ORDER BY session_date DESC, decided_at DESC, id DESC LIMIT 1""",
-        (market,),
+        (market, iso(as_of) if as_of is not None else "9999-12-31"),
     ).fetchone()
 
 
@@ -110,6 +134,7 @@ def observations(db, run_id):
         item["risk"] = json.loads(item.pop("risk_json"))
         features = json.loads(item.pop("features_json"))
         item["events"] = features.get("events", [])
+        item["close_history"] = features.get("close_history", [])
         item["price_source"] = features.get("price_source")
         item["as_of_session"] = features.get("as_of_session")
         item["recommendation_tier"] = item["action"]
@@ -135,7 +160,7 @@ def latest_actions(*, as_of=None):
         ensure_schema(db)
         actions = []
         for market in ("KRX", "US"):
-            run = latest_run(db, market)
+            run = latest_run(db, market, now)
             if is_current(run, now):
                 actions.extend(observations(db, run["id"]))
         return actions

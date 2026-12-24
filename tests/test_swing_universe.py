@@ -272,3 +272,16 @@ def test_reported_krx_amount_requires_matched_isin_for_all_20_sessions(monkeypat
     incomplete = frame.drop(columns="Amount")
     universe._attach_krx_turnover(incomplete, {**stock, "issuer_id": "ANOTHER"}, dates, cache)
     assert "Amount" not in incomplete
+
+
+def test_arca_etfs_resolve_for_existing_holdings_only(monkeypatch):
+    monkeypatch.setattr(master, "utc_now", lambda: datetime(2026, 12, 24, 13, 0, tzinfo=UTC))
+    source = ("ACT Symbol|Security Name|Exchange|CQS Symbol|ETF|Round Lot Size|Test Issue|NASDAQ Symbol\n"
+              "VOO|Vanguard S&P 500 ETF|P|VOO|Y|40|N|VOO\n"
+              "LMT|Lockheed Martin Corporation Common Stock|N|LMT|N|40|N|LMT\n"
+              "File Creation Time: 1223202616:10|||||||")
+    arca = master.us_listings("NYSE_ARCA", source, {}, {})
+    nyse = master.us_listings("NYSE", source, {}, {})
+    assert [x["ticker"] for x in nyse] == ["LMT"]
+    assert [(x["ticker"], x["kind"]) for x in arca] == [("VOO", "etf")]
+    assert "NYSE_ARCA" not in master.BOARDS["US"]
