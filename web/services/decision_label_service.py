@@ -8,6 +8,7 @@ from datetime import date, datetime, time, timedelta, timezone
 from functools import lru_cache
 import logging
 import math
+from threading import Lock
 from typing import Callable
 from zoneinfo import ZoneInfo
 
@@ -116,8 +117,18 @@ def decision_timestamp(event: dict) -> datetime:
     return max(created_at, _parse_recorded_time(detected_at)) if detected_at else created_at
 
 
-@lru_cache(maxsize=2)
+_schedule_lock = Lock()
+
+
 def exchange_schedule(market: str) -> pd.DataFrame:
+    # lru_cache allows simultaneous cold misses. The exchange calendar factory
+    # shares mutable holiday state, so lock *before* the cache lookup.
+    with _schedule_lock:
+        return _cached_schedule(market)
+
+
+@lru_cache(maxsize=2)
+def _cached_schedule(market: str) -> pd.DataFrame:
     import exchange_calendars
 
     schedule = exchange_calendars.get_calendar(

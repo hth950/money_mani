@@ -165,3 +165,40 @@ def test_offline_relabel_copies_backup_preserving_legacy_rows(event_db, tmp_path
         assert db.execute("SELECT COUNT(*) FROM decision_outcome_labels WHERE status='evaluated'").fetchone()[0] == 1
     assert event_db.read_bytes() == original
     assert "Output already exists" in subprocess.run(command, capture_output=True, text=True).stderr
+
+
+def test_exchange_calendar_builds_once_per_market_on_concurrent_cold_start(monkeypatch):
+    from collections import Counter
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier, Lock
+    from time import sleep
+
+    import exchange_calendars
+    from web.services import decision_label_service as service
+
+    markets = ["KRX", "US"] * 7
+    go = Barrier(len(markets))
+    build = exchange_calendars.get_calendar
+    calls, overlap = Counter(), Lock()
+
+    def checked(name, *args, **kwargs):
+        assert overlap.acquire(blocking=False)
+        try:
+            calls[name] += 1
+            sleep(.02)
+            return build(name, *args, **kwargs)
+        finally:
+            overlap.release()
+
+    def load(market):
+        go.wait(timeout=10)
+        return id(service.exchange_schedule(market))
+
+    monkeypatch.setattr(exchange_calendars, "get_calendar", checked)
+    service._cached_schedule.cache_clear()
+    with ThreadPoolExecutor(max_workers=len(markets)) as pool:
+        frames = list(pool.map(load, markets))
+    assert len(set(frames)) == 2 and len(set(frames[::2])) == len(set(frames[1::2])) == 1
+    assert calls == Counter(service.EXCHANGES[m] for m in ("KRX", "US"))
+    assert "2026-12-31" not in service.exchange_schedule("KRX").index
+    assert service.exchange_schedule("US").loc["2026-12-24", "close"] == pd.Timestamp("2026-12-24T18:00Z")
