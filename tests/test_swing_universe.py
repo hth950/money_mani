@@ -228,6 +228,7 @@ def test_weekly_selection_persists_prior_to_open_and_replays(monkeypatch, tmp_pa
             raw["Amount"] = raw.Volume * (101 if ticker == "A00" else 100)
             return raw
         monkeypatch.setattr(us, "_kis_history", daily)
+        monkeypatch.setattr(us, "_page", lambda t, s, b: daily("US", t, s[-21], s[-1], b))
         monkeypatch.setattr(inputs, "_enrich", lambda d, rows, *args: added.extend(r["ticker"] for r in rows))
         tick = lambda: scheduler.tick("US", "prepare", clock=lambda: clock[0])
         assert tick() is None

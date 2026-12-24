@@ -106,3 +106,44 @@ def test_week_already_used_cannot_be_reopened(original):
         assert not us.pending(db, DAY, NOW)
         with pytest.raises(ValueError, match="source_changed"):
             us.persist(db, DAY, original, NOW)
+
+
+def test_confirmed_pages_resume_only_with_same_time_and_identity(original, monkeypatch):
+    calls = []
+    def page(ticker, sessions, board):
+        calls.append(ticker)
+        if ticker == "RETRY" and len(calls) == 2:
+            raise RuntimeError("provider unavailable")
+        return bars()
+
+    monkeypatch.setattr(us, "_page", page)
+    old = bars().drop(columns="Amount")
+    def proof(t, identity="US:1", now=NOW, evidence=3):
+        return us._proof((DAY, original["original_at"], t),
+                         {"instrument_id": identity, "quote_evidence_id": evidence}, old,
+                         SESSIONS, "NASDAQ", lambda: now, NOW+timedelta(minutes=28))
+    first = proof("STABLE")
+    with pytest.raises(RuntimeError):
+        proof("RETRY")
+    with connection.get_db() as db:
+        assert db.execute("SELECT COUNT(*) FROM swing_us_amount_checks").fetchone()[0] == 1
+        assert db.execute("SELECT COUNT(*) FROM swing_weekly_confirmations").fetchone()[0] == 0
+    assert proof("STABLE", now=NOW+timedelta(minutes=6)) == first
+    assert proof("RETRY")["ticker"] == "RETRY"
+    assert calls == ["STABLE", "RETRY", "RETRY"]
+    with pytest.raises(ValueError):
+        proof("STABLE", identity="US:2")
+    with pytest.raises(ValueError):
+        proof("STABLE", evidence=4)
+    with pytest.raises(ValueError):
+        proof("STABLE", now=START)
+    with pytest.raises(ValueError):
+        proof("STABLE", now=NOW+timedelta(minutes=28))
+
+
+def test_bulk_confirmation_spreads_quote_requests(monkeypatch):
+    waits=[]
+    monkeypatch.setattr(us, "_kis_history", lambda *args: bars())
+    monkeypatch.setattr(us.time, "sleep", waits.append)
+    us._page("ABC", SESSIONS, "NYSE")
+    assert len(waits)==1 and 0 < waits[0] <= 1.05

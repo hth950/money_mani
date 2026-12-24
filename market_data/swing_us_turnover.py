@@ -7,8 +7,10 @@ from __future__ import annotations
 
 from datetime import date, timedelta
 import json
+import time
 
 import numpy as np
+import pandas as pd
 
 from market_data.calendar import completed_sessions, session_times
 from market_data.swing_master import resolve_instrument, stamp
@@ -25,6 +27,10 @@ def ensure_schema(db):
         original_at TEXT NOT NULL, observed_at TEXT NOT NULL, evidence TEXT NOT NULL,
         PRIMARY KEY (market, week_start),
         FOREIGN KEY (market, week_start) REFERENCES swing_weekly_universe(market, week_start))""")
+    db.execute("""CREATE TABLE IF NOT EXISTS swing_us_amount_checks (
+        session_date TEXT NOT NULL, original_at TEXT NOT NULL, ticker TEXT NOT NULL,
+        observed_at TEXT NOT NULL, proof TEXT NOT NULL,
+        PRIMARY KEY (session_date,original_at,ticker))""")
     for op in ("UPDATE", "DELETE"):
         db.execute(f"""CREATE TRIGGER IF NOT EXISTS swing_confirmation_no_{op.lower()}
             BEFORE {op} ON swing_weekly_confirmations BEGIN
@@ -127,6 +133,45 @@ def attach(frame, item, proof):
                        observed_at=max(frame.attrs["observed_at"], proof["observed_at"]))
 
 
+def _page(ticker, sessions, board):
+    # Do not consume the quote client's full burst rate during bulk recovery.
+    # A slow page already paid the spacing cost.
+    started = time.monotonic()
+    raw = _kis_history("US", ticker, sessions[-21], sessions[-1], board)
+    time.sleep(max(0, 1.05 - (time.monotonic() - started)))
+    return raw
+
+
+def _proof(key, c, frame, sessions, board, clock, deadline):
+    """Resume a bulk check without publishing any of its intermediate rankings."""
+    day, original, ticker = key
+    with get_db() as db:
+        saved = db.execute("""SELECT observed_at,proof FROM swing_us_amount_checks
+                  WHERE session_date=? AND original_at=? AND ticker=?""", key).fetchone()
+    if saved:
+        proof = json.loads(saved[1])
+        if (not original <= saved[0] <= stamp(clock()) < stamp(deadline)
+                or proof["observed_at"] != saved[0] or proof["board"] != board
+                or proof["instrument_id"] != c["instrument_id"] or proof["ticker"] != ticker
+                or proof["quote_evidence_id"] != c["quote_evidence_id"]
+                or proof["source"] != SOURCE or proof["currency"] != "USD"):
+            raise ValueError("confirmation_identity_mismatch")
+        raw = pd.DataFrame(proof["values"], columns=FIELDS + ["Amount"],
+                           index=pd.DatetimeIndex(proof["sessions"]))
+        confirm_frame(frame, raw, sessions)
+        return proof
+    proof = confirm_frame(frame, _page(ticker, sessions, board), sessions)
+    observed = clock()
+    if not original <= stamp(observed) < stamp(deadline):
+        raise ValueError("late_confirmation")
+    proof.update(instrument_id=c["instrument_id"], quote_evidence_id=c["quote_evidence_id"],
+                 ticker=ticker, board=board, observed_at=stamp(observed))
+    with get_db() as db:
+        db.execute("INSERT INTO swing_us_amount_checks VALUES(?,?,?,?,?)",
+                   (*key, proof["observed_at"], json.dumps(proof, allow_nan=False, separators=(",", ":"))))
+    return proof
+
+
 def build(day, prior, *, clock, deadline):
     """Build the entire revision in memory. A partial recovery cannot change the pool."""
     from market_data import swing_universe as universe
@@ -171,10 +216,7 @@ def build(day, prior, *, clock, deadline):
         if old["liquidity_method"] == "reported_traded_amount":
             c["turnover_range"] = sensitivity(frame)
             continue
-        raw = _kis_history("US", ticker, sessions[-21], last, venues[ticker])
-        proof = confirm_frame(frame, raw, sessions)
-        proof.update(instrument_id=c["instrument_id"], quote_evidence_id=c["quote_evidence_id"],
-                     observed_at=stamp(clock()))
+        proof = _proof((day, original, ticker), c, frame, sessions, venues[ticker], clock, deadline)
         attach(frame, item, proof)
         computed = universe._stock_stats(item, frame, sessions, "US")
         if computed.get("liquidity_method") != "reported_traded_amount":
