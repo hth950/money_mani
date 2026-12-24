@@ -117,3 +117,102 @@ def test_owner_sees_per_instrument_sensitivity_table(board_db, monkeypatch):
     assert screen.status_code == 200
     assert "GOLD (2026-02-03)" in screen.text and "58일" in screen.text
     assert "현금일에도 전체 적격" in screen.text and "제외 종목" in screen.text
+
+
+@pytest.fixture
+def article_db(board_db, monkeypatch):
+    from tests.test_swing_news import article, Model, Searcher, resolver
+    from pipeline import swing_news
+    from web.services import decision_label_service
+    cutoff = inputs.clocks("US", DAY)[0]
+    seen = cutoff - timedelta(minutes=15)
+    changes = {"QQQA": .21, "QQQB": .15, "QQQC": .10, "AAPL": .09, "MSFT": -.02}
+
+    def instrument(db, market, ticker, as_of):
+        entry = resolver(db, market, ticker, as_of)
+        return {**entry, "instrument_id": f"{market}-{ticker}"} if entry else None
+
+    stories = [
+        article("Apple and Target announce a deal", "https://news.example/apple", now=seen),
+        article("Microsoft update", "https://press.example/microsoft", now=seen, hours=-1),
+        article("Unrelated <b>markets</b> story", "https://press.example/market", now=seen,
+                snippet="Raw text must stay out of the response."),
+        article("Stale story", "https://press.example/old", now=seen, hours=-30),
+    ]
+    model = Model([("Apple", "AAPL", "Apple", "up"), ("Target", "TGT", "Target", "up"),
+                   ("Microsoft", "MSFT", "Microsoft", "down")])
+    response = swing_news.collect("US", searcher=Searcher(stories), llm=model, resolver=instrument,
+                                  clock=lambda: seen)
+    assert response["status"] == "available" and len(model.prompts) == 1
+    with connection.get_db() as db:
+        frozen = swing_news.window(db, "US", DAY, cutoff)
+    prepared = prices("US", DAY, changes, cutoff)
+    prepared["prices"] = {t: inputs.encode_bars(df) for t, df in prepared.pop("bars").items()}
+    inputs.save_preparation("US", DAY, "trace", prepared, seen, cutoff)
+    monkeypatch.setattr(inputs, "policy", lambda m: ("trace", {"model": frozen["model"]}, E()))
+    assert swing_session.freeze("US", DAY, clock=lambda: cutoff)["status"] == "complete"
+    monkeypatch.setattr(decision_label_service, "observation_cutoff", lambda value: value)
+    monkeypatch.setattr(swing_news, "collect", lambda *a, **kw: pytest.fail("unexpected news collection"))
+    original = swing_board.board
+    monkeypatch.setattr(swing_board, "board", lambda **kw: original(now=cutoff + timedelta(minutes=10), **kw))
+    return cutoff
+
+
+def test_owner_can_trace_analyzed_articles_outside_the_three_picks(article_db):
+    owner = TestClient(app_for_test("owner"))
+    us = owner.get("/api/swing").json()["markets"][1]
+    assert "AAPL" not in [m["ticker"] for m in us["observations"]]
+    review = us["quality"]["article_review"]
+    assert review["cutoff_kst"] == "2026.12.24 23:15:00"
+    assert review["last_fetch_kst"] == "2026.12.24 23:00:00"
+    assert len(review["linked"]) == 2 and len(review["other"]) == 1
+    msft, apple = review["linked"]
+    assert msft["links"][0]["ticker"] == "MSFT" and msft["links"][0]["price_rank"] is None
+    assert apple["published_kst"] == "2026.12.24 21:00:00"
+    assert apple["seen_kst"] == apple["completed_kst"] == review["last_fetch_kst"]
+    picked, discovery = apple["links"]
+    assert (picked["ticker"], picked["price_rank"], picked["news_rank"]) == ("AAPL", 4, 3)
+    assert discovery["ticker"] == "TGT" and discovery["discovery"] and discovery["news_rank"] is None
+    html = owner.get("/signals").text
+    assert "기업 연결 기사 2건" in html and "가격 4위 → 뉴스 반영 3위" in html
+    assert "가격 조건 미달" in html and "탐색 목록 · 순위 제외" in html
+    assert "Unrelated &lt;b&gt;markets&lt;/b&gt;" in html and "Stale story" not in html
+    assert "Raw text must stay" not in html and "Raw text must stay" not in str(review)
+    viewer = TestClient(app_for_test("viewer"))
+    assert viewer.get("/api/swing").json()["markets"][1]["quality"]["article_review"] is None
+    assert "Apple and Target" not in viewer.get("/signals").text
+
+
+def test_article_review_uses_only_frozen_revision_and_rejects_a_gap(article_db):
+    with connection.get_db() as db:
+        db.execute("""INSERT INTO swing_news_articles
+            SELECT 'late-id',market,session_date,url,url_key,publisher,publisher_domain,'After cutoff revision',
+                   'late',snippet,published_at,?,?,content_hash FROM swing_news_articles
+            WHERE url='https://news.example/apple'""", ((article_db + timedelta(minutes=2)).isoformat(),)*2)
+        db.execute("UPDATE swing_news_articles SET url='javascript:alert(0)' WHERE url='https://press.example/market'")
+    owner = TestClient(app_for_test("owner"))
+    html = owner.get("/signals").text
+    assert "After cutoff revision" not in html and "Apple and Target" in html and "javascript:" not in html
+    with connection.get_db() as db:
+        db.execute("UPDATE swing_news_analyses SET completed_at=?", ((article_db + timedelta(seconds=1)).isoformat(),))
+    html = owner.get("/signals").text
+    assert "확정 당시의 기사 목록을 대조할 수 없어" in html and "Apple and Target" not in html
+    assert "신규 진입 잠금" in html
+
+
+@pytest.mark.parametrize("change", [
+    "UPDATE swing_news_analyses SET model='other'",
+    "UPDATE swing_news_analyses SET version='unrelated'",
+    "UPDATE swing_news_articles SET published_at='2011-12-24T12:00:00.000000+00:00'",
+    "UPDATE swing_news_articles SET published_at='2026-12-24T12:00:00.000000'",
+    "UPDATE swing_news_articles SET seen_at='2026-12-24T14:20:00.000000+00:00'",
+    "UPDATE swing_news_articles SET url='https://other.example/' WHERE url='https://news.example/apple'",
+])
+def test_invalid_news_trace_never_hides_frozen_prices_or_owner_holdings(article_db, change):
+    with connection.get_db() as db:
+        db.execute(change)
+    response = TestClient(app_for_test("owner")).get("/api/swing").json()
+    us = response["markets"][1]
+    assert us["quality"]["article_review"] == {"status": "unverified"}
+    assert len(us["observations"]) == 3
+    assert len(response["holdings"]) == 1 and response["entry_allowed"] is False

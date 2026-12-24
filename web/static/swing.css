@@ -72,6 +72,18 @@ main.container:has(.swing),main.container.swing { max-width:1232px; width:100%; 
 .s-list>div, .s-mini-row { display:flex; justify-content:space-between; flex-wrap:wrap; gap:4px 14px; padding:7px 0; }
 .s-list dd { font-weight:615; text-align:right; }
 .s-mini-row { font-size:13px; border-bottom:1px solid #edf1ef; }
+.swing .s-story { margin:13px 0 0; padding:12px 0 0; background:none; border:0; border-top:1px solid var(--mm-line); border-radius:0; box-shadow:none; }
+.s-story-impact { display:flex; align-items:center; flex-wrap:wrap; gap:4px 10px; font-size:13px; margin-bottom:5px; }
+.s-story-impact strong { font-weight:720; }
+.s-story-impact span:last-child { color:#265654; background:#edf6f3; border-radius:4px; padding:2px 6px; }
+.swing .s-story>small { margin-top:4px; }
+.swing .s-story>a { display:flex; align-items:baseline; gap:5px; }
+.swing .s-story>a span { flex-shrink:0; font-size:12px; }
+.swing .s-story details { margin:3px 0 0; }
+.swing .s-story summary { font-size:13px; color:#345a5e; margin:0; cursor:pointer; list-style:none; padding:4px 0; }
+.swing .s-story summary::after { content:" ＋"; background:none; float:none; display:inline; }
+.swing .s-story details[open] summary::after { content:" −"; }
+.s-story time { white-space:nowrap; font-variant-numeric:tabular-nums; }
 .s-scroll { width:100%; overflow:auto; margin:14px 0 10px; }
 .swing .s-table { color:inherit; border-collapse:collapse; font-size:14px; min-width:100%; margin:0; }
 .swing .s-table :is(th,td) { background:white; padding:13px 11px; border-bottom:1px solid #e4ebe7; text-align:right; white-space:nowrap; }

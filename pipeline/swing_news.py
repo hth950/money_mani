@@ -893,6 +893,22 @@ def _missing_reason(retrievals: Counter, date_parse_rate: float | None, usable: 
     return None
 
 
+def article_snapshot(db, market, session_date, cutoff, version):
+    """Latest article revisions and per-article analysis attempts visible at a fixed cutoff."""
+    scope = (market, session_date, _iso(cutoff))
+    # A corrected headline replaces the earlier version of the same URL.
+    latest = {row["url_key"]: row for row in _rows(
+        db, """SELECT * FROM swing_news_articles WHERE market = ? AND session_date = ? AND available_at <= ?
+               ORDER BY seen_at, article_id""", scope)}
+    usable = {row["article_id"]: row for row in latest.values()}
+    attempts = {row["article_id"]: row for row in _rows(
+        db, """SELECT m.article_id, m.analysis_id, m.status, n.model, n.completed_at
+               FROM swing_news_analysis_articles m JOIN swing_news_analyses n ON n.id = m.analysis_id
+               WHERE n.market = ? AND n.session_date = ? AND n.completed_at <= ? AND n.version = ?
+               ORDER BY n.completed_at, n.id""", (*scope, version)) if row["article_id"] in usable}
+    return usable, attempts
+
+
 def window(db, market: str, session_date: str, cutoff: datetime) -> dict:
     """Read the news evidence that was known for a session at the cutoff.
 
@@ -946,16 +962,7 @@ def window(db, market: str, session_date: str, cutoff: datetime) -> dict:
     # A call still running at the cutoff had not reported its usage yet.
     readings = {field: [row[field] for row in calls if row["finished"] and row[field] is not None]
                 for field in ("prompt_tokens", "completion_tokens", "cost_usd")}
-    # A corrected headline replaces the earlier version of the same URL.
-    latest = {row["url_key"]: row for row in _rows(
-        db, """SELECT * FROM swing_news_articles WHERE market = ? AND session_date = ? AND available_at <= ?
-               ORDER BY seen_at, article_id""", scope)}
-    usable = {row["article_id"]: row for row in latest.values()}
-    attempts = {row["article_id"]: row for row in _rows(
-        db, """SELECT m.article_id, m.analysis_id, m.status, n.model
-               FROM swing_news_analysis_articles m JOIN swing_news_analyses n ON n.id = m.analysis_id
-               WHERE n.market = ? AND n.session_date = ? AND n.completed_at <= ? AND n.version = ?
-               ORDER BY n.completed_at, n.id""", (*scope, VERSION)) if row["article_id"] in usable}
+    usable, attempts = article_snapshot(db, market, win.session_date, cutoff, VERSION)
     parsed = [usable[key] for key, row in attempts.items() if row["status"] == "parsed"]
     counts = Counter(row["status"] for row in attempts.values())
     models = [row["model"] for row in attempts.values() if row["status"] == "parsed"]

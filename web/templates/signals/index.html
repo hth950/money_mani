@@ -116,13 +116,14 @@
       {% endif %}
       <div><dt>뉴스 수집</dt><dd>{{ state(n.status or 'waiting') }}</dd></div>
       <div><dt>분석 기사 / 도메인</dt><dd>{{ n.article_count|default('—') }} / {{ n.domain_count|default('—') }}</dd></div>
-      <div><dt>발행 시각 확인 / 24시간 이내</dt><dd>{{ ratio(n.parse_rate) }} / {{ ratio(n.fresh_24h_ratio) }}</dd></div>
+      <div><dt>발행 시각 해석 / 24시간 이내</dt><dd>{{ ratio(n.parse_rate) }} / {{ ratio(n.fresh_24h_ratio) }}</dd></div>
       <div><dt>중복·재게시 / 전체 검색 결과</dt><dd>{% if n.result_count %}{{ n.duplicates }} / {{ n.result_count }} · {{ ratio(n.duplicate_ratio) }}{% else %}—{% endif %}</dd></div>
       <div><dt>모델 호출 / 비용</dt><dd>{{ n.model_calls|default('—') }}회 · {% if n.cost_usd is number %}${{ '%.5f'|format(n.cost_usd) }}{% if n.usage_reported_calls < n.model_calls %} (일부){% endif %}{% else %}미보고{% endif %}</dd></div>
     </dl>
     {% if q.price_reason %}<p class="s-note">{% for code in q.price_reason.split(',') %}{{ reason(code) }}{% if not loop.last %} · {% endif %}{% endfor %}</p>{% endif %}
     {% if n.reason %}<p class="s-note">{{ reason(n.reason) }}</p>{% endif %}
     {% if q.filing_reason %}<p class="s-note">{{ 'DART' if m.market == 'KRX' else 'SEC' }} · {{ reason(q.filing_reason) }}</p>{% endif %}
+    {% if current_user.role == 'owner' and q.article_review %}{% include 'signals/_articles.html' %}{% endif %}
     <details class="s-more">
       <summary>공급자별 수집 내역</summary>
       <p>종목 목록 {{ q.master_at or '—' }} · 주간 선정일 {{ q.weekly_session or '—' }} · 가격 수집 {{ q.price_at or '—' }}</p>

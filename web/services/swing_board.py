@@ -4,6 +4,8 @@ from __future__ import annotations
 from collections import Counter
 from datetime import datetime, timedelta, timezone
 import json
+import logging
+import sqlite3
 from urllib.parse import urlsplit
 
 from market_data.calendar import KST, schedule, session_times
@@ -82,6 +84,91 @@ def _latest_holdings(db, market, now, venue):
     return result
 
 
+def _article_review(db, run, details):
+    # Missing historical metadata must not hide the board or the holding checks.
+    try:
+        return _frozen_articles(db, run, details)
+    except (KeyError, TypeError, ValueError, OverflowError, sqlite3.Error):
+        logging.getLogger(__name__).warning("Cannot verify frozen article metadata", exc_info=True)
+        return {"status": "unverified"}
+
+
+def _frozen_articles(db, run, details):
+    """Read the frozen run's article clocks and rank movements, never live feeds or current tickers."""
+    news = details.get("news", {})
+    if not (run and run["state"] == "complete" and news.get("status") == "available"
+            and news.get("article_count") and news.get("version") and news.get("window_start")):
+        return None
+    from pipeline.swing_news import article_snapshot
+
+    unverified = {"status": "unverified"}
+    market, day = run["market"], run["session_date"]
+    cutoff = datetime.fromisoformat(run["cutoff_at"])
+    if news.get("cutoff") != store.iso(cutoff):
+        return unverified
+    articles, attempts = article_snapshot(db, market, day, cutoff, news["version"])
+    rows = {}
+    for key, attempt in attempts.items():
+        if attempt["status"] != "parsed":
+            continue
+        item = articles[key]
+        if attempt["model"] != news.get("model") or not (
+            news["window_start"] < item["published_at"] <= item["seen_at"] <= item["available_at"]
+            <= attempt["completed_at"] <= news["cutoff"]
+        ):
+            return unverified
+        rows[key] = {
+            "title": item["title"], "publisher": item["publisher_domain"] or item["publisher"],
+            "url": public_url(item["url"]), "published_at": item["published_at"],
+            "seen_at": item["seen_at"], "completed_at": attempt["completed_at"], "links": [],
+        }
+    if len(rows) != news["article_count"]:
+        return unverified
+    # Only links saved at freeze count. A later filing, alias or model answer cannot add a company.
+    linked = [dict(row) for row in db.execute("""
+        SELECT m.ticker,b.rank AS price_rank,d.rank AS news_rank,
+               json_extract(m.features_json,'$.events') AS evidence
+          FROM swing_members m
+          LEFT JOIN swing_ranks b ON b.member_id=m.id AND b.run_id=m.run_id AND b.arm='B'
+          LEFT JOIN swing_ranks d ON d.member_id=m.id AND d.run_id=m.run_id AND d.arm='D'
+         WHERE m.run_id=? AND m.eligible=1 AND json_array_length(m.features_json,'$.events')>0
+         ORDER BY m.ticker""", (run["id"],))]
+    for row in [*linked, *details.get("discovery", [])]:
+        discovery = "evidence" not in row
+        events = row["events"] if discovery else json.loads(row["evidence"])
+        for event in events:
+            item = rows.get(event["article_id"])
+            if (not item or event["published_at"] != item["published_at"]
+                    or event["url"] != articles[event["article_id"]]["url"]
+                    or not item["seen_at"] <= event["available_at"] <= news["cutoff"]):
+                return unverified
+            item["links"].append({
+                "ticker": row["ticker"], "direction": event["direction"],
+                "discovery": discovery, "price_rank": row.get("price_rank"),
+                "news_rank": row.get("news_rank"),
+            })
+    last = db.execute("""SELECT MAX(completed_at) FROM swing_news_retrievals
+        WHERE market=? AND session_date=? AND completed_at<=? AND status IN ('ok','repeated','empty')""",
+        (market, day, news["cutoff"])).fetchone()[0]
+
+    def display(stamp):
+        if not stamp:
+            return None
+        parsed = datetime.fromisoformat(stamp)
+        if not parsed.tzinfo:
+            raise ValueError("Missing timezone")
+        return parsed.astimezone(KST).strftime("%Y.%m.%d %H:%M:%S")
+
+    ordered = sorted(rows.values(), key=lambda r: r["published_at"], reverse=True)
+    ordered.sort(key=lambda r: all(link["discovery"] for link in r["links"]))
+    for item in ordered:
+        for field in ("published", "seen", "completed"):
+            item[field + "_kst"] = display(item[field + "_at"])
+    return {"status": "available", "cutoff_kst": display(news["cutoff"]), "last_fetch_kst": display(last),
+            "linked": [item for item in ordered if item["links"]],
+            "other": [item for item in ordered if not item["links"]]}
+
+
 def _quality(db, run, details, jobs, *, owner=False):
     market_data = details.get("news", {})
     rows, coverage, missing = [], Counter(), Counter()
@@ -145,6 +232,7 @@ def _quality(db, run, details, jobs, *, owner=False):
         "rankings": details.get("ranking_sources", {}), "weekly_session": details.get("weekly_cutoff_session"),
         "master_at": kst(details.get("master_observed_at")), "master_warnings": details.get("master_warnings", []),
         "news": news, "macro": details.get("macro", {}),
+        "article_review": _article_review(db, run, details) if owner else None,
     }
 
 
