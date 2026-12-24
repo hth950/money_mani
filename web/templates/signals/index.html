@@ -127,14 +127,14 @@
       <dl class="s-list">
         {% for provider, count in q.providers.items() %}<div><dt>{{ provider }}</dt><dd>{{ count }}종목</dd></div>{% endfor %}
         <div><dt>종가 × 거래량으로 거래대금 추정</dt><dd>{{ q.coverage.get('proxy', 0) }}종목</dd></div>
-        {% for key, label in [('filing','공시 조회'),('fundamental','재무 완전 수집'),('as_filed','공시 재무 확보'),('comparable','재무 기준 일치'),('flow','원화 수급'),('comparison','기존 전략 계산'),('risk','위험 평가')] %}
+        {% for key, label in [('filing','공시 조회'),('fundamental','재무 완전 수집'),('as_filed','공시 재무 확보'),('comparable','연간 재무 비교 가능'),('annual_match','연간 분자·분모 금액 일치'),('flow','원화 수급'),('comparison','기존 전략 계산'),('risk','위험 평가')] %}
           {% if key != 'flow' or m.market == 'KRX' %}<div><dt>{{ label }}</dt><dd>{{ q.coverage.get(key,0) }} / {{ q.eligible }}{% if q.eligible %} · {{ ratio(q.coverage.get(key,0) / q.eligible) }}{% endif %}</dd></div>{% endif %}
         {% endfor %}
         {% for provider, counts in n.get('sources',{}).items() %}
           <div><dt>{{ provider }}</dt><dd>{% if counts.values()|sum %}{{ ratio(counts.get('ok',0) / (counts.values()|sum)) }} · {% endif %}{% for code,num in counts.items() %}{{ reason(code) }} {{ num }} {% endfor %}</dd></div>
         {% endfor %}
         {% if q.coverage.get('as_filed',0) > q.coverage.get('comparable',0) %}
-          <p class="s-caption">회계 기간과 산출 기준이 일치해야 공시 재무와 기존 값을 비교합니다.</p>
+          <p class="s-caption">공시와 외부 연간 재무제표의 회계 기간·통화·산식이 모두 확인된 종목만 비교합니다.</p>
         {% endif %}
         <div><dt>모델 응답 확인율</dt><dd>{{ ratio(n.llm_parse_rate) }}</dd></div>
         {% for code,count in n.get('rejected_events',{}).items() %}<div><dt>사건 제외 · {{ reason(code) }}</dt><dd>{{ count }}건</dd></div>{% endfor %}

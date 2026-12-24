@@ -72,8 +72,10 @@ def number(value) -> float | None:
     return result if math.isfinite(result) else None
 
 
-def utc_datetime(value: str) -> datetime:
+def utc_datetime(value: str, *, require_zone=False) -> datetime:
     result = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    if require_zone and result.tzinfo is None:
+        raise ValueError("SEC acceptance needs a timezone")
     return result.replace(tzinfo=UTC) if result.tzinfo is None else result.astimezone(UTC)
 
 
@@ -142,32 +144,57 @@ def _hist_close(frame: pd.DataFrame, day: str) -> float | None:
 
 
 def _annual_sec_margin(facts: dict, accession: str, period_end: str) -> dict | None:
-    def fact(tags, currency=None):
-        for taxonomy in ("us-gaap", "ifrs-full"):
-            for tag in tags:
-                for unit, entries in facts.get(taxonomy, {}).get(tag, {}).get("units", {}).items():
-                    if (currency and unit != currency) or not re.fullmatch(r"[A-Z]{3}", unit):
+    """Never pair an annual net income with a different period, unit or revenue subset."""
+    for taxonomy in ("us-gaap", "ifrs-full"):
+        def amounts(tag):
+            values = {}
+            for currency, entries in facts.get(taxonomy, {}).get(tag, {}).get("units", {}).items():
+                if not re.fullmatch(r"[A-Z]{3}", currency):
+                    continue
+                for item in entries:
+                    if item.get("accn") != accession or item.get("end") != period_end:
                         continue
-                    for entry in entries:
-                        if entry.get("accn") != accession or entry.get("end") != period_end:
-                            continue
-                        try:
-                            duration = date.fromisoformat(period_end) - date.fromisoformat(entry["start"])
-                        except (KeyError, TypeError, ValueError):
-                            continue
-                        amount = number(entry.get("val"))
-                        if 330 <= duration.days <= 400 and amount is not None:
-                            return amount, unit, f"{taxonomy}:{tag}"
-        return None
+                    try:
+                        duration = date.fromisoformat(period_end) - date.fromisoformat(item["start"])
+                    except (KeyError, TypeError, ValueError):
+                        continue
+                    amount = number(item.get("val"))
+                    if 330 <= duration.days <= 400 and amount is not None:
+                        values.setdefault((item["start"], currency), set()).add(amount)
+            return values
 
-    income = fact(("NetIncomeLoss", "ProfitLoss", "ProfitLossAttributableToOwnersOfParent"))
-    if income is None:
-        return None
-    revenue = fact(("RevenueFromContractWithCustomerExcludingAssessedTax", "Revenues", "SalesRevenueNet", "Revenue"), income[1])
-    if revenue is None or revenue[0] <= 0:
-        return None
-    return {"value": income[0] / revenue[0], "currency": income[1], "numerator": income[0],
-            "denominator": revenue[0], "line_items": [income[2], revenue[2]]}
+        # A filing may report both contract revenue and total revenue. In that
+        # case the former can omit substantial parts of the issuer's business.
+        income_tags = ("NetIncomeLoss", "ProfitLoss", "ProfitLossAttributableToOwnersOfParent")
+        revenue_tags = ("Revenues", "Revenue", "SalesRevenueNet", "RevenueFromContractWithCustomerExcludingAssessedTax")
+        for income_tag in income_tags:
+            incomes = amounts(income_tag)
+            if not incomes:
+                continue
+            for revenue_tag in revenue_tags:
+                revenues = amounts(revenue_tag)
+                if not revenues:
+                    continue
+                pairs = incomes.keys() & revenues.keys()
+                if len(pairs) != 1:
+                    return None
+                key, = pairs
+                if len(incomes[key]) != 1 or len(revenues[key]) != 1:
+                    return None
+                income, = incomes[key]
+                revenue, = revenues[key]
+                if revenue <= 0:
+                    return None
+                if revenue_tag.startswith("RevenueFromContract") and any(
+                    v != 0 for v in amounts("RevenueNotFromContractWithCustomer").get(key, ())
+                ):
+                    return None
+                return {
+                    "value": income / revenue, "currency": key[1], "period_start": key[0],
+                    "numerator": income, "denominator": revenue,
+                    "line_items": [f"{taxonomy}:{income_tag}", f"{taxonomy}:{revenue_tag}"],
+                }
+    return None
 
 
 def _dart_annual_roe(rows: list[dict], accession: str) -> dict | None:
@@ -303,7 +330,10 @@ class ShadowSources:
         cik = self.sec_tickers.get(ticker.replace(".", "-"))
         if cik is None:
             return Observation("missing", {"reason": "no_sec_cik"}, request_count)
-        recent = self._sec_json(f"https://data.sec.gov/submissions/CIK{cik:010d}.json", headers)["filings"]["recent"]
+        submission = self._sec_json(f"https://data.sec.gov/submissions/CIK{cik:010d}.json", headers)
+        if str(submission.get("cik", "")).lstrip("0") != str(cik):
+            return Observation("error", {"reason": "sec_issuer_mismatch"}, request_count + 1)
+        recent = submission["filings"]["recent"]
         self.sec_submissions[ticker] = cik, recent
         keys = ("form", "acceptanceDateTime", "accessionNumber", "items")
         if not all(isinstance(recent.get(key), list) for key in keys) or len({len(recent[key]) for key in keys}) != 1:
@@ -314,7 +344,7 @@ class ShadowSources:
             if form not in SEC_FORMS:
                 continue
             try:
-                accepted = utc_datetime(stamp)
+                accepted = utc_datetime(stamp, require_zone=True)
             except (AttributeError, ValueError):
                 invalid += 1
                 continue
@@ -333,7 +363,8 @@ class ShadowSources:
         response.raise_for_status()
         return response.json()
 
-    def compare_financial(self, provider: str, ticker: str, observed_at: datetime, incumbent: dict) -> dict:
+    def compare_financial(self, provider: str, ticker: str, observed_at: datetime, incumbent: dict,
+                          *, annual_reference=None) -> dict:
         if provider == "dart":
             as_filed, reason = self._dart_financial(ticker, observed_at)
         else:
@@ -342,12 +373,41 @@ class ShadowSources:
                   "as_filed": as_filed, "difference": None}
         if as_filed is None:
             return {**result, "status": "missing", "reason": reason}
-        if incumbent.get("value") is None:
-            return {**result, "status": "missing", "reason": "incumbent_value_unavailable"}
-        if incumbent.get("period_end") != as_filed.get("period_end") or incumbent.get("basis") != as_filed.get("basis"):
+        if annual_reference is not None:
+            # The quote's trailing margin is a separate observation. A failed
+            # annual lookup must not erase the original SEC/DART evidence.
+            try:
+                reference = annual_reference(as_filed)
+            except Exception as exc:
+                reference = {"status": "error", "reason": type(exc).__name__}
+            result["annual_reference"] = reference
+        else:
+            reference = incumbent
+        if not isinstance(reference, dict):
+            return {**result, "status": "missing", "reason": "invalid_annual_reference"}
+        ratio = number(reference.get("value"))
+        if ratio is None:
+            return {**result, "status": "missing", "reason": reference.get("reason") or "incumbent_value_unavailable"}
+        keys = ("period_end", "basis", "currency") + (("period_start",) if provider == "sec" else ("statement_scope",))
+        if (not all(as_filed.get(k) and as_filed[k] == reference.get(k) for k in keys)
+                or result["metric"] != ("profit_margin" if provider == "sec" else "roe")):
             return {**result, "status": "basis_unverified", "reason": "incumbent_period_or_basis_unverified"}
-        return {**result, "status": "comparable", "reason": None,
-                "difference": as_filed["value"] - incumbent["value"]}
+        matches, amounts = {}, {}
+        for field in ("numerator", "denominator"):
+            amount = number(reference.get(field))
+            if amount is None:
+                return {**result, "status": "basis_unverified", "reason": "annual_amounts_unavailable"}
+            amounts[field] = amount
+            matches[field] = math.isclose(as_filed[field], amount, rel_tol=1e-9, abs_tol=1)
+        if (provider == "sec" and as_filed["line_items"][1].split(":")[-1] not in ("Revenue", "Revenues")
+                and not matches["denominator"]):
+            return {**result, "status": "basis_unverified", "reason": "revenue_scope_unverified"}
+        if amounts["denominator"] <= 0 or not math.isclose(
+            amounts["numerator"] / amounts["denominator"], ratio, rel_tol=1e-9
+        ):
+            return {**result, "status": "basis_unverified", "reason": "inconsistent_annual_ratio"}
+        return {**result, "status": "comparable", "reason": None, "amounts_match": all(matches.values()),
+                "difference": as_filed["value"] - ratio}
 
     def _sec_financial(self, ticker: str, observed_at: datetime) -> tuple[dict | None, str | None]:
         if ticker not in self.sec_submissions:
@@ -360,7 +420,7 @@ class ShadowSources:
             if form not in SEC_ANNUAL_FORMS or not accession or not period:
                 continue
             try:
-                accepted = utc_datetime(stamp)
+                accepted = utc_datetime(stamp, require_zone=True)
             except (AttributeError, ValueError):
                 continue
             if accepted <= observed_at:
@@ -369,6 +429,8 @@ class ShadowSources:
             return None, "no_annual_filing_as_of_observation"
         headers = {"User-Agent": get_env("SEC_USER_AGENT").strip(), "Accept": "application/json"}
         payload = self._sec_json(f"https://data.sec.gov/api/xbrl/companyfacts/CIK{cik:010d}.json", headers)
+        if str(payload.get("cik", "")).lstrip("0") != str(cik):
+            return None, "sec_issuer_mismatch"
         latest_period = max(item[0] for item in known)
         for period, accepted, accession, form in sorted(known, reverse=True):
             if period != latest_period:
@@ -378,7 +440,7 @@ class ShadowSources:
                 return {**amounts, "accession": accession, "period_end": period, "form": form,
                         "available_at": accepted.isoformat(), "availability_precision": "accepted_at",
                         "age_days": (observed_at - accepted).days,
-                        "basis": "annual_profit_loss_over_revenue_same_filing"}, None
+                        "basis": "annual_profit_loss_over_total_revenue"}, None
         return None, "annual_fact_pair_unavailable_for_verified_accession"
 
     def _dart_financial(self, ticker: str, observed_at: datetime) -> tuple[dict | None, str | None]:

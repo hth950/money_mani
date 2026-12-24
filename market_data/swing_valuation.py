@@ -53,6 +53,7 @@ def _yahoo(market, ticker, board, session, close, clock):
     quoted = datetime.fromtimestamp(timestamp, tz=timezone.utc)
     closing = session_times(market, session)[1]
     reference = {"symbol": code, "exchange": info["exchange"], "regular_quote_at": stamp(quoted),
+                 "financial_currency": info.get("financialCurrency"),
                  "price": price, "observed_at": stamp(observed)}
     if quoted.astimezone(ZoneInfo(ZONES[market])).date().isoformat() != session or quoted < closing - timedelta(minutes=1):
         return {}, {**reference, "status": "stale", "reason": "unconfirmed_session_close"}
@@ -153,3 +154,63 @@ def snapshot(collector, market, member, bars, clock):
         )
         result["score"] = None
     return result
+
+
+def _statements(code, equity):
+    import yfinance as yf
+
+    issuer = yf.Ticker(code)
+    income = issuer.get_income_stmt(freq="yearly")
+    balance = issuer.get_balance_sheet(freq="yearly") if equity else None
+    return income, balance
+
+
+def annual_reference(market, quote, filing, clock):
+    """Rebuild an annual ratio independently of the vendor's undated trailing ratio."""
+    import pandas as pd
+
+    proof = quote.get("details", {}).get("quote_checks", {}).get("yfinance", {})
+    ticker = proof.get("symbol")
+    currency = proof.get("financial_currency")
+    if proof.get("status") not in ("available", "missing") or not ticker or not currency:
+        return {"status": "missing", "reason": "annual_identity_or_currency_missing"}
+    started = clock()
+    income, balance = _statements(ticker, market == "KRX")
+    result = {"source": "yfinance_annual", "symbol": ticker, "currency": currency,
+              "requested_at": stamp(started), "observed_at": stamp(clock())}
+    if income is None or income.empty or not income.index.is_unique or not income.columns.is_unique:
+        return {**result, "status": "missing", "reason": "annual_income_missing"}
+    dates = sorted((pd.Timestamp(c) for c in income.columns), reverse=True)
+    if len(dates) < 2 or dates[0].date() > started.astimezone(ZoneInfo(ZONES[market])).date():
+        return {**result, "status": "invalid", "reason": "unverified_fiscal_period"}
+    period = dates[0]
+    start = dates[1].date() + timedelta(days=1)
+    if not 330 <= (period.date() - start).days <= 400:
+        return {**result, "status": "invalid", "reason": "non_annual_period"}
+    result.update(period_end=period.date().isoformat(), period_start=start.isoformat(),
+                  start_basis="day_after_preceding_annual_end", fiscal_interval="annual")
+    if market == "US":
+        consolidated = filing["line_items"][0].split(":")[-1] == "ProfitLoss"
+        numerator = "NetIncomeIncludingNoncontrollingInterests" if consolidated else "NetIncome"
+        denominator = "TotalRevenue"
+        other = income
+        result["basis"] = "annual_profit_loss_over_total_revenue"
+    else:
+        # DART's fiscal year label is a year/month. Retain the full vendor
+        # date separately. Standalone accounts cannot match consolidated equity.
+        result.update(vendor_period_end=result["period_end"], period_end=period.strftime("%Y-%m"),
+                      statement_scope="CFS", basis="annual_profit_loss_over_year_end_equity")
+        numerator = "NetIncomeIncludingNoncontrollingInterests"
+        denominator = "TotalEquityGrossMinorityInterest"
+        other = balance
+    if (
+        numerator not in income.index or other is None or not other.index.is_unique or not other.columns.is_unique
+        or period not in other.columns or denominator not in other.index
+    ):
+        return {**result, "status": "missing", "reason": "annual_account_pair_missing"}
+    profit = _number(income.loc[numerator, period])
+    divisor = _number(other.loc[denominator, period])
+    if profit is None or divisor is None or divisor <= 0:
+        return {**result, "status": "missing", "reason": "invalid_annual_amount"}
+    return {**result, "status": "available", "line_items": [numerator, denominator],
+            "numerator": profit, "denominator": divisor, "value": profit / divisor}

@@ -95,7 +95,9 @@ def _quality(db, run, details, jobs):
                    json_extract(m.features_json,'$.fundamental.status') fundamental_status,
                    json_extract(m.features_json,'$.filings.status') filing_status,
                    json_extract(m.features_json,'$.as_filed.status') financial_status,
-                   json_extract(m.features_json,'$.as_filed.as_filed.available_at') financial_at,
+                   COALESCE(json_extract(m.features_json,'$.as_filed.as_filed.available_at'),
+                            json_extract(m.features_json,'$.as_filed.as_filed.receipt_date')) financial_at,
+                   json_extract(m.features_json,'$.as_filed.amounts_match') amounts_match,
                    json_extract(m.features_json,'$.filings.details.reason') filing_reason,
                    json_extract(m.features_json,'$.liquidity_method') liquidity_method,
                    json_extract(m.features_json,'$.in_watchlist') in_watchlist
@@ -111,6 +113,7 @@ def _quality(db, run, details, jobs):
                     coverage[key] += row[key + "_status"] == "available"
                 coverage["as_filed"] += row["financial_at"] is not None
                 coverage["comparable"] += row["financial_status"] == "comparable"
+                coverage["annual_match"] += row["amounts_match"] == 1
                 coverage["proxy"] += row["liquidity_method"] == "close_times_shares_proxy"
             elif row["action"] == "UNAVAILABLE":
                 missing[row["reason"] or "unknown"] += 1

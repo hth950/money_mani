@@ -210,16 +210,29 @@ def _enrich(data, rows, sources, save, deadline, clock):
         if clock() >= deadline:
             break
         ticker = member["ticker"]
-        fund = member["fundamental"] = observe(
+        member["fundamental"] = observe(
             lambda: swing_valuation.snapshot(fundamentals, market, member, data["prices"][ticker], clock),
             "fundamentals", clock)
+        if (i + 1) % 10 == 0:
+            save()
+    save()
+    # The independent annual comparison is diagnostic only. Collect it last to
+    # preserve the full cross section of time-sensitive observations.
+    for i, member in enumerate(rows):
+        if clock() >= deadline or paused("filings"):
+            break
+        fund = member.get("fundamental", {})
+        ticker = member["ticker"]
         filings = member.get("filings", {})
         if filings.get("status") in ("available", "partial") and clock() < deadline:
             metric = "roe" if market == "KRX" else "profit_margin"
             incumbent = {"metric": metric, "value": fund.get("details", {}).get(metric)}
             provider = filings["provider"]
             member["as_filed"] = observe(
-                lambda: sources.compare_financial(provider, ticker, clock(), incumbent), provider, clock)
+                lambda: sources.compare_financial(
+                    provider, ticker, clock(), incumbent,
+                    annual_reference=lambda filing: swing_valuation.annual_reference(market, fund, filing, clock),
+                ), provider, clock)
         if (i + 1) % 10 == 0:
             save()
     save()
