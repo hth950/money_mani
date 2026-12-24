@@ -26,6 +26,20 @@ _PROVIDER_ERRORS = (requests.RequestException, ValueError, TypeError, KeyError, 
 _kis_lock = threading.Lock()
 _next_kis = 0.0
 _kis_failed_until = 0.0
+KIS_COOLDOWN_SECONDS = 60
+
+
+def transport_failure(exc):
+    """Only classify read failures safe to revisit. Never expose URLs or provider bodies."""
+    if isinstance(exc, requests.HTTPError):
+        response = exc.response
+        if (response is not None and 500 <= response.status_code < 600
+                and "Retry-After" not in response.headers):
+            return "provider_5xx"
+        return "provider_http_rejected"
+    if isinstance(exc, (requests.Timeout, requests.ConnectionError)):
+        return "provider_connection_failed"
+    return None
 
 
 @lru_cache(maxsize=1)
@@ -48,11 +62,11 @@ def kis_quote(path, tr_id, params):
         except requests.RequestException as exc:
             status = exc.response.status_code if exc.response is not None else None
             if status is None or status in (401, 403, 429) or status >= 500:
-                _kis_failed_until = time.monotonic() + 60
+                _kis_failed_until = time.monotonic() + KIS_COOLDOWN_SECONDS
             raise
         if str(payload.get("rt_cd")) != "0":
             if str(payload.get("msg_cd", "")).startswith("EGW"):
-                _kis_failed_until = time.monotonic() + 60
+                _kis_failed_until = time.monotonic() + KIS_COOLDOWN_SECONDS
             raise ValueError("KIS quotation error")
         return payload
 

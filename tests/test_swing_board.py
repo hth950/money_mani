@@ -150,6 +150,25 @@ def test_company_filing_coverage_does_not_disclose_held_instrument_types(board_d
     assert guest.get("/api/swing").json()["markets"][1]["jobs"]["filings:10"]["result"] == {"status": "partial"}
 
 
+def test_recovered_turnover_evidence_keeps_the_original_error_on_screen(board_db, monkeypatch):
+    seed_market("KRX", {"0126Z0": .12}, monkeypatch)
+    original = swing_board.board
+
+    def snapshot(**kwargs):
+        board = original(**kwargs)
+        board["markets"][0]["quality"]["rankings"] = {
+            "KOSPI": dict(source="kis_krx_dated_turnover", verified=60, currency="KRW",
+                          recovered_request=dict(stage="daily", reason="provider_connection_failed")),
+            "KOSDAQ": dict(source="kis_krx_dated_turnover", verified=60, currency="KRW"),
+        }
+        return board
+
+    monkeypatch.setattr(swing_board, "board", snapshot)
+    html = TestClient(app_for_test("owner")).get("/signals").text
+    assert html.count("일봉 재조회 성공 · 공급자 연결 실패") == 1
+    assert html.count("60종목 확인 · KRW") == 2
+
+
 def test_owner_sees_per_instrument_sensitivity_table(board_db, monkeypatch):
     base = swing_board.validation("US")
     row = {"ticker": "GOLD (2026-02-03)", "passed": False, "days": {"basket": 58},

@@ -4,6 +4,7 @@ import random
 
 import pandas as pd
 import pytest
+import requests
 
 from market_data import swing_krx_turnover as kr
 from market_data import swing_ranks as ranks
@@ -105,14 +106,66 @@ def test_short_requests_are_paced_while_slower_checks_do_not_wait_twice(monkeypa
 @pytest.mark.parametrize("status,delay,code", [(500, False, "provider_5xx"), (503, True, "provider_http_rejected"),
                                                (429, False, "provider_http_rejected"), (403, False, "provider_http_rejected")])
 def test_upstream_error_exposes_only_retry_class(status, delay, code):
-    import requests
-
     response = requests.Response()
     response.status_code = status
     if delay:
         response.headers["Retry-After"] = "900"
     assert ranks._rejection(requests.HTTPError("body", response=response)) == code
     assert ranks._rejection(requests.Timeout("url")) == "provider_connection_failed"
+
+
+@pytest.mark.parametrize("fault", ["daily", "rank", "repeat", "moved", "invalid", "auth", "retry_after"])
+def test_only_one_read_recovers_per_board_and_final_anchor_remains_mandatory(monkeypatch, fault):
+    rows = universe()
+    normal = backend(rows)
+    master = {r["mksc_shrn_iscd"]: {"issuer_id": "ISIN"+str(i), "board": "KOSPI", "kind": "common"}
+              for i, r in enumerate(rows)}
+    waits, requests_made, bars = [], [], []
+    monkeypatch.setattr(kr.time, "sleep", waits.append)
+    monkeypatch.setattr(kr, "utc_now", lambda: NOW)
+    monkeypatch.setattr(kr, "_directory", lambda *a: (master, NOW.isoformat()))
+
+    def page(board, lo, hi):
+        requests_made.append((lo, hi))
+        if fault == "rank" and len(requests_made) == 2:
+            raise requests.ConnectionError("transient")
+        result = normal(board, lo, hi)
+        if fault == "moved" and bars:
+            result[0]["acml_vol"] = "999999"
+        return result
+
+    def check(row, day, board):
+        bars.append(row["ticker"])
+        if len(bars) == 17:
+            if fault == "invalid":
+                raise ValueError("KRX ranking day mismatch")
+            if fault in ("auth", "retry_after"):
+                res = requests.Response()
+                res.status_code = 403 if fault == "auth" else 503
+                if fault == "retry_after":
+                    res.headers["Retry-After"] = "900"
+                raise requests.HTTPError(response=res)
+            if fault != "rank":
+                raise requests.Timeout("dropped")
+        if len(bars) == 23 and fault == "repeat":
+            raise requests.ConnectionError("second")
+
+    monkeypatch.setattr(kr, "_fetch", page)
+    monkeypatch.setattr(kr, "_check_bar", check)
+    if fault in ("invalid", "auth", "retry_after", "repeat", "moved"):
+        err = ValueError if fault in ("invalid", "moved") else requests.RequestException
+        with pytest.raises(err):
+            kr.verified_ranking("KOSPI", DAY)
+        assert waits == ([61] if fault in ("repeat", "moved") else [])
+        return
+    result = kr.verified_ranking("KOSPI", DAY)
+    assert waits == [61] and result["recovered_request"]["stage"] == fault
+    assert len(set(bars)) == result["verified"] == 60
+    assert requests_made[0] == requests_made[-1] == (0, None)
+    if fault == "daily":
+        assert len(bars) == 61 and bars[16] == bars[17]
+    else:
+        assert len(bars) == 60 and requests_made[1] == requests_made[2]
 
 
 def test_moving_leader_or_wrong_venue_is_never_saved(monkeypatch):

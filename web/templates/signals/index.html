@@ -148,6 +148,9 @@
       {% for venue, source in q.rankings.items() %}
         <p>{{ venue }} · {{ reason(source.source) }}
           {% if source.get('verified') %}<small>{{ source.verified }}종목 확인 · {{ source.currency }}</small>{% endif %}
+          {% if source.get('recovered_request') %}
+            <small>{{ '일봉' if source.recovered_request.stage == 'daily' else '순위' }} 재조회 성공 · {{ reason(source.recovered_request.reason) }}</small>
+          {% endif %}
           {% for provider, error in source.get('rejected',{}).items() %}<small>{{ provider }} 제외 · {{ reason(error) }}</small>{% endfor %}
         </p>
       {% endfor %}

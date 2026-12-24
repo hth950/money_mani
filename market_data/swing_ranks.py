@@ -11,7 +11,7 @@ import requests
 
 from market_data import swing_krx_turnover
 from market_data.swing_master import BOARDS, get, stamp, symbol, utc_now
-from market_data.swing_prices import _PROVIDER_ERRORS, kis_quote
+from market_data.swing_prices import _PROVIDER_ERRORS, kis_quote, transport_failure
 
 
 def _positive(value):
@@ -207,14 +207,8 @@ def _kis_us(board, day):
 
 
 def _rejection(exc):
-    # Classify without copying provider URLs, credentials or response bodies.
-    if isinstance(exc, requests.HTTPError) and exc.response is not None:
-        status = exc.response.status_code
-        if 500 <= status < 600 and "Retry-After" not in exc.response.headers:
-            return "provider_5xx"
-        return "provider_http_rejected"
-    if isinstance(exc, (requests.Timeout, requests.ConnectionError)):
-        return "provider_connection_failed"
+    if failure := transport_failure(exc):
+        return failure
     if type(exc) is ValueError and str(exc) in (
         "KRX ranking totals mismatch", "KRX ranking day mismatch",
         "KRX master unavailable", "KRX ranking listing mismatch",
@@ -275,6 +269,7 @@ def fetch_ranks(market, day, boards=None):
                         detail["rejected"]["kis_krx_turnover"] = _rejection(secondary)
                 else:
                     for b, ranking in rankings.items():
+                        diagnostics[b]["recovered_request"] = ranking.get("recovered_request")
                         diagnostics[b].update({k: ranking[k] for k in (
                             "source", "observed_at", "requested_at", "master_observed_at", "venue",
                             "currency", "verified", "bounds",
