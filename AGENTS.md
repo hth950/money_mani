@@ -1,19 +1,18 @@
-# money_mani — AI 주식 스코어링 시스템 (Agent 가이드)
+# Money Mani 스윙 검증 운영 가이드
 
-> **컨텍스트 압축 후에도 이 파일을 읽으면 프로젝트 전체 상태를 파악할 수 있습니다.**
-> 세션 시작 시 항상 이 파일을 먼저 읽으세요.
+> 세션 시작 시 이 파일과 [스윙 검증 운영 가이드](docs/swing-validation.md)를 확인하세요. 이 문서 하단의 5축 스캔과 매매 기능 설명은 2026년 12월 개편 전 기록입니다.
 
----
+## 현재 운영
 
-## 프로젝트 개요
+- 한국·미국 주식의 5~20거래일 관찰 후보와 장부별 보유 위험을 관리합니다. 신규 자동 진입과 신규·추가 모의 매수는 잠겨 있습니다. KIS는 조회 전용입니다.
+- Hostinger Hermes VPS의 `compose.hermes.yml`에서 웹 하나와 스케줄러 하나를 실행합니다. 운영 DB는 `/srv/money-mani/shared/data/money_mani.db`입니다. 배포 방법은 README를 참고하세요. 공유 설정과 전략은 VPS 소유입니다.
+- `pipeline/swing_clock.py`가 실제 거래소 개장·폐장 기준으로 실행합니다. `market_data/swing_*.py`에서 종목, 거래대금과 시세를 검증합니다. `pipeline/swing_inputs.py`, `swing_news.py`, `swing_session.py`가 입력 시각과 판단을 기록합니다. DeepSeek는 근거 기사에 나온 사건을 추출합니다.
+- `scoring/swing_policy.py`와 `swing_ranking.py`가 상태와 비교군별 순위를 구분합니다. `pipeline/swing_holdings.py`는 기존 보유분만 추적합니다. `web/services/swing_*.py`에서 저장, 평가와 화면 데이터를 확인하세요.
+- `/`와 `/signals`는 관찰 보드, `/validation`은 관리자용 검증, `/operations`는 과거 기록을 포함한 운영 화면입니다. 과거 추천을 현재 후보로 사용하지 않습니다.
+- 로컬 테스트는 `MONEY_MANI_DB_PATH="$(mktemp -d)/test.db" .venv/bin/python -m pytest -q tests`로 실행합니다. 운영 DB에 과거 시각의 판단이나 가상 결과를 생성하면 안 됩니다.
 
-- **목적**: KRX(국내) + US(미국) 주식 대상 5축 스코어링 → 매수/관망/스킵 결정 → Discord 알림
-- **현재 운영**: Hostinger Hermes VPS의 `compose.hermes.yml` 웹·스케줄러와 `/srv/money-mani/shared/data/money_mani.db`. 로컬 개발용 웹은 `http://localhost:31234`.
-- **매수 후보 검증**: 관리자 `/validation`에서 한국·미국의 다음 시가 기준 성과와 병렬 실험을 확인합니다. 운영·재평가 명령은 README의 ‘매수 후보 병렬 검증’에 있습니다.
-- **레거시 원격 서버**: `168.107.42.41:8000` (현재 운영 대상 아님)
-- **Python**: 로컬·원격 모두 프로젝트 `.venv/bin/python` 사용
-
----
+<details>
+<summary>개편 전 아키텍처와 변경 이력</summary>
 
 ## 아키텍처 개요
 
@@ -246,35 +245,7 @@ Stochastic RSI 반전, Williams %R 반전, 볼린저 밴드 수축 돌파, 볼�
 
 ---
 
-## 현재 로컬 운영 방법
-
-```bash
-# 웹 UI (config/settings.yaml의 기본 포트 31234)
-.venv/bin/python run_web.py
-
-# 스케줄러
-.venv/bin/python -c 'from pipeline.scheduler import start_scheduler; start_scheduler()'
-```
-
-## 레거시 원격 배포 방법 (현재 운영 대상 아님)
-
-```bash
-rsync -avz --exclude='.git' --exclude='__pycache__' --exclude='*.pyc' \
-  --exclude='output/' --exclude='.venv/' \
-  /Users/hwangtaehwan/Desktop/project/money_mani/ \
-  money-mani:~/money_mani/
-
-# 단일 파일 업로드
-scp 파일경로 money-mani:~/money_mani/같은경로
-
-# 서버에서 Python 실행
-ssh money-mani "cd ~/money_mani && .venv/bin/python -c '...'"
-
-# 서비스 재시작 (필요 시)
-ssh money-mani "pkill -f uvicorn; cd ~/money_mani && nohup .venv/bin/python run_web.py &"
-```
-
----
+</details>
 
 ## 환경 변수 (.env 필요 키)
 
