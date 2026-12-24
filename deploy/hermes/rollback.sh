@@ -8,13 +8,11 @@ source "${SCRIPT_DIR}/common.sh"
 
 TARGET_SHA=""
 DATABASE_BACKUP=""
-CUSTOM_TARGET=0
 CUSTOM_BACKUP=0
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --to)
             TARGET_SHA="${2:-}"
-            CUSTOM_TARGET=1
             shift 2
             ;;
         --database-backup)
@@ -43,17 +41,13 @@ fi
 [[ -f "$METADATA" ]] || die "No deployment metadata is available"
 
 RECORDED_PREVIOUS="$(read_json_field "$METADATA" previous_sha)"
-RECORDED_BACKUP="$(read_json_field "$METADATA" pre_deploy_backup)"
 ROLLED_BACK_FROM="$(read_json_field "$METADATA" deployed_sha)"
 TARGET_SHA="${TARGET_SHA:-$RECORDED_PREVIOUS}"
-DATABASE_BACKUP="${DATABASE_BACKUP:-$RECORDED_BACKUP}"
 TARGET_SHA="${TARGET_SHA,,}"
 assert_exact_sha "$TARGET_SHA"
-if [[ "$CUSTOM_TARGET" == "1" && "$CUSTOM_BACKUP" != "1" ]]; then
-    die "A custom rollback SHA requires --database-backup"
+if [[ "$CUSTOM_BACKUP" == "1" && ! -f "$DATABASE_BACKUP" ]]; then
+    die "Verified database backup is required"
 fi
-[[ -f "$DATABASE_BACKUP" ]] \
-    || die "Verified pre-deploy database backup is required: ${DATABASE_BACKUP}"
 
 cd "$REPO_DIR"
 [[ -z "$(git status --porcelain)" ]] \
@@ -61,6 +55,7 @@ cd "$REPO_DIR"
 git cat-file -e "${TARGET_SHA}^{commit}" 2>/dev/null \
     || die "Rollback commit is unavailable: ${TARGET_SHA}"
 
+assert_observation_release "$TARGET_SHA"
 CURRENT_SAFETY_BACKUP=""
 if [[ -f "$DB_PATH" ]]; then
     CURRENT_SAFETY_BACKUP="$(
@@ -73,14 +68,18 @@ if [[ -f "$DB_PATH" ]]; then
     )"
 fi
 
-log "Stopping scheduler and web before database restore"
-compose stop scheduler web
-python3 deploy/hermes/restore_sqlite.py \
-    --backup "$DATABASE_BACKUP" \
-    --target "$DB_PATH" \
-    --safety-directory "${STATE_DIR}/restore-safety" \
-    --preserve-auth-state \
-    --confirm-services-stopped >/dev/null
+if [[ "$CUSTOM_BACKUP" == "1" ]]; then
+    log "Stopping scheduler and web before database restore"
+    compose stop scheduler web
+    python3 deploy/hermes/restore_sqlite.py \
+        --backup "$DATABASE_BACKUP" \
+        --target "$DB_PATH" \
+        --safety-directory "${STATE_DIR}/restore-safety" \
+        --preserve-auth-state \
+        --confirm-services-stopped >/dev/null
+else
+    log "Code-only rollback. Retaining all observations and the current ledger."
+fi
 
 log "Switching code to ${TARGET_SHA}"
 git switch --detach "$TARGET_SHA"

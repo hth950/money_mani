@@ -35,6 +35,7 @@ git cat-file -e "${TARGET_SHA}^{commit}" 2>/dev/null \
     || die "Git commit is unavailable after fetch: ${TARGET_SHA}"
 git branch --remotes --contains "$TARGET_SHA" | grep -q . \
     || die "Commit is not present on a fetched remote branch; push it first"
+assert_observation_release "$TARGET_SHA"
 python3 deploy/hermes/secret_scan.py --revision "$TARGET_SHA"
 
 CURRENT_METADATA="${DEPLOYMENTS_DIR}/current.json"
@@ -76,7 +77,7 @@ log "Starting web and the single scheduler"
 compose up --detach --no-build web scheduler
 if ! wait_for_web_health 180; then
     compose logs --tail 100 web >&2 || true
-    die "New web container did not become healthy; run rollback.sh"
+    die "New web container did not become healthy. Inspect logs and use a guarded release."
 fi
 assert_single_scheduler
 

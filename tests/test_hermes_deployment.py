@@ -483,3 +483,33 @@ def test_secret_scan_handles_unicode_git_paths(tmp_path, monkeypatch):
     )
     monkeypatch.chdir(tmp_path)
     assert scan_revision("HEAD") == []
+
+
+def test_rollback_guard_rejects_legacy_before_stop_or_restore(tmp_path):
+    common = PROJECT_ROOT / "deploy/hermes/common.sh"
+    deploy = (common.parent / "deploy.sh").read_text()
+    rollback = (common.parent / "rollback.sh").read_text()
+    assert deploy.index("assert_observation_release") < deploy.index("git switch --detach")
+    assert rollback.index("assert_observation_release") < rollback.index("compose stop")
+    assert 'if [[ "$CUSTOM_BACKUP" == "1" ]]; then' in rollback
+    assert "RECORDED_BACKUP" not in rollback
+
+    def git(*args):
+        return subprocess.run(["git", *args], cwd=tmp_path, capture_output=True,
+                              check=True, text=True).stdout.strip()
+    git("init", "-q")
+    git("config", "user.email", "test@example.invalid")
+    git("config", "user.name", "Test")
+    git("commit", "--allow-empty", "-m", "legacy")
+    old = git("rev-parse", "HEAD")
+    for path in ("web/services/position_service.py", "web/services/paper_trading_service.py",
+                 "pipeline/scheduler.py", "pipeline/swing_controls.py", "web/services/swing_board.py"):
+        destination = tmp_path / path
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        destination.write_bytes((PROJECT_ROOT / path).read_bytes())
+    git("add", "pipeline", "web")
+    git("commit", "-m", "guarded")
+    for target, allowed in ((old, False), (git("rev-parse", "HEAD"), True)):
+        result = subprocess.run(["bash", "-c", 'source "$1" && assert_observation_release "$2"',
+                                 "test", str(common), target], cwd=tmp_path, capture_output=True)
+        assert (result.returncode == 0) is allowed, result.stderr

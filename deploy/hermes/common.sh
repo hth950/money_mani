@@ -36,6 +36,21 @@ assert_exact_sha() {
 }
 
 
+assert_observation_release() {
+    local sha="$1"
+    assert_exact_sha "$sha"
+    # Fail before stopping containers, restoring a database or changing the
+    # checkout. An older commit may still accept strategy or paper buys.
+    git grep -q -F 'raise PermissionError(ENTRY_LOCK_REASON)' "$sha" -- web/services/position_service.py \
+        && git grep -q -F 'raise PaperTradingConflict(ENTRY_LOCK_REASON)' "$sha" -- web/services/paper_trading_service.py \
+        && git grep -q -F 'self._require_entry_allowed()' "$sha" -- web/services/paper_trading_service.py \
+        && git grep -q -F 'from pipeline.swing_clock import GROUPS' "$sha" -- pipeline/scheduler.py \
+        && git cat-file -e "$sha:pipeline/swing_controls.py" 2>/dev/null \
+        && git cat-file -e "$sha:web/services/swing_board.py" 2>/dev/null \
+        || die "Target lacks the observation-only entry locks or swing runtime. Pause screening instead."
+}
+
+
 ensure_layout() {
     umask 077
     mkdir -p \
