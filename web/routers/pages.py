@@ -1,5 +1,8 @@
 """HTML page routes."""
-from fastapi import APIRouter, Request
+from typing import Literal
+
+from fastapi import APIRouter, HTTPException, Query, Request
+from web.services import swing_board
 from fastapi.responses import HTMLResponse
 from fastapi.templating import Jinja2Templates
 from pathlib import Path
@@ -7,9 +10,22 @@ from pathlib import Path
 router = APIRouter()
 templates = Jinja2Templates(directory=str(Path(__file__).parent.parent / "templates"))
 
-@router.get("/", response_class=HTMLResponse)
-async def dashboard(request: Request):
+@router.get("/operations", response_class=HTMLResponse)
+async def operations(request: Request):
     return templates.TemplateResponse(request, "dashboard.html", {"request": request})
+
+
+@router.get("/api/swing")
+def swing_snapshot(request: Request):
+    return swing_board.board(owner=request.state.user.role == "owner")
+
+
+@router.get("/api/swing/validation")
+def swing_report(market: Literal["KRX", "US"], version: str | None = Query(None, max_length=80)):
+    try:
+        return swing_board.validation(market, version)
+    except LookupError:
+        raise HTTPException(status_code=404, detail="해당 실험 버전을 찾을 수 없습니다.")
 
 @router.get("/strategies", response_class=HTMLResponse)
 async def strategies_page(request: Request):
@@ -33,8 +49,13 @@ async def backtest_page(request: Request):
     return templates.TemplateResponse(request, "backtest/index.html", {"request": request})
 
 @router.get("/validation", response_class=HTMLResponse)
-async def validation_page(request: Request):
-    return templates.TemplateResponse(request, "validation/index.html", {"request": request})
+def validation_page(request: Request, venue: Literal["KRX", "US"] = "KRX",
+                    version: str | None = Query(None, max_length=80),
+                    period: Literal["5", "10", "20"] = "10"):
+    report = swing_report(venue, version)
+    return templates.TemplateResponse(request, "validation/index.html", {
+        "request": request, "swing": report, "period": period,
+    })
 
 @router.get("/backtest/{result_id}", response_class=HTMLResponse)
 async def backtest_detail_page(request: Request, result_id: int):
@@ -49,9 +70,12 @@ async def backtest_detail_page(request: Request, result_id: int):
 async def monitor_page(request: Request):
     return templates.TemplateResponse(request, "monitor/index.html", {"request": request})
 
+@router.get("/", response_class=HTMLResponse)
 @router.get("/signals", response_class=HTMLResponse)
-async def signals_page(request: Request):
-    return templates.TemplateResponse(request, "signals/index.html", {"request": request})
+def signals_page(request: Request):
+    return templates.TemplateResponse(request, "signals/index.html", {
+        "request": request, "board": swing_snapshot(request),
+    }, headers={"Cache-Control": "private, no-store"})
 
 @router.get("/scanner", response_class=HTMLResponse)
 async def scanner_page(request: Request):

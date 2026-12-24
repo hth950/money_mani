@@ -1,12 +1,12 @@
 {% extends "base.html" %}
 {% block title %}일일 스캔 - Money Mani{% endblock %}
 {% block content %}
-<h1>일일 스캔</h1>
+<h1>스캔 이력</h1>
 
 <article>
     <header>스캔 실행</header>
-    <p>검증된(validated) 전략으로 최신 데이터를 스캔하여 매매 신호를 탐지합니다.</p>
-    <button id="scan-btn" onclick="runScan()">스캔 실행</button>
+    <p>장전 준비 시간에 한해 예정된 작업을 확인합니다. 이미 마친 회차와 장중 순위는 변경하지 않습니다.</p>
+    <button id="scan-btn" onclick="runScan()">장전 작업 확인</button>
     <div id="scan-status"></div>
 </article>
 

@@ -56,6 +56,7 @@ def viewer_path_allowed(path: str) -> bool:
     if any(path == prefix or path.startswith(prefix + "/") for prefix in VIEWER_API_PREFIXES):
         return True
     if path in {
+        "/api/swing",
         "/api/signals",
         "/api/signals/actions",
         "/api/signals/exit-scores",

@@ -325,8 +325,11 @@ def test_viewer_pages_hide_mutation_controls_and_base_injects_csrf(client):
     assert _login(client, "guest").status_code == 303
 
     signals = client.get("/signals")
-    assert "const SIGNALS_CAN_PAPER_TRADE = false" in signals.text
-    assert "const SIGNALS_CAN_AI_SUMMARY = false" in signals.text
+    assert "오늘의 관찰 후보" in signals.text and "신규 진입 잠금" in signals.text
+    assert "/api/paper-trading/orders" not in signals.text
+    assert "/api/signals/summary/" not in signals.text
+    assert 'href="/validation"' not in signals.text
+    assert 'href="/operations"' not in signals.text
     assert "headers.set('X-CSRF-Token', token)" in signals.text
     assert "htmx:configRequest" in signals.text
 

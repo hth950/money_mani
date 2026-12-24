@@ -1,7 +1,10 @@
 {% extends "base.html" %}
 {% block title %}전략 검증 - Money Mani{% endblock %}
 {% block content %}
-<h1>전략 검증</h1>
+{% if swing %}{% include "validation/_swing.html" %}{% endif %}
+<details class="s-archive">
+<summary>개편 전 실험 및 과거 전략 자료 보기</summary>
+<p>이전 검증 기록은 신규 관측 기간과 별도로 보관합니다.</p>
 
 
 <article id="validation-policy">검증 정책을 불러오는 중입니다.</article>
@@ -196,6 +199,9 @@ async function loadSelection(market, horizon, id) {
 document.getElementById('reload').addEventListener('click', load);
 document.getElementById('market').addEventListener('change', load);
 document.getElementById('horizon').addEventListener('change', load);
-load();
+document.querySelector('.s-archive').addEventListener('toggle', function() {
+  if (this.open && !requestId) load();
+});
 </script>
+</details>
 {% endblock %}

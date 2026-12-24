@@ -1,24 +1,8 @@
 {% extends "base.html" %}
 {% block title %}시장 인텔리전스 - Money Mani{% endblock %}
 {% block content %}
-<h2>시장 인텔리전스</h2>
-<p>LLM 웹검색 기반 시장 이슈 감지 및 종목 추적</p>
-
-<!-- Manual scan controls -->
-{% if request.state.user.role == 'owner' %}
-<details>
-    <summary>수동 스캔 실행</summary>
-    <div class="grid" style="margin-top:1rem">
-        <button onclick="runScan('pre_market')">KRX 장전 브리핑</button>
-        <button onclick="runScan('midday')">KRX 장중 업데이트</button>
-        <button onclick="runScan('post_market')">KRX 장후 분석</button>
-        <button onclick="runScan('us_pre_market')">US Pre-Market</button>
-        <button onclick="runScan('us_midday')">US Midday</button>
-        <button onclick="runScan('us_post_market')">US After-Hours</button>
-    </div>
-    <div id="scan-status" style="margin-top:0.5rem"></div>
-</details>
-{% endif %}
+<h2>개편 전 뉴스 기록</h2>
+<p>당시의 모델 응답과 검증 내역입니다. 최신 기사 근거는 <a href="/signals">관찰 보드</a>에 표시합니다.</p>
 
 <!-- Accuracy stats -->
 <div id="accuracy-section" style="margin-top:1.5rem">
@@ -77,23 +61,6 @@ const SENTIMENT_COLORS = {
 const SENTIMENT_LABELS = {
     positive: '긍정', negative: '부정', neutral: '중립', mixed: '혼합'
 };
-
-async function runScan(scanType) {
-    const el = document.getElementById('scan-status');
-    el.innerHTML = '<small aria-busy="true">스캔 실행 중...</small>';
-    try {
-        const res = await fetch('/api/intel/scan', {
-            method: 'POST',
-            headers: {'Content-Type': 'application/json'},
-            body: JSON.stringify({scan_type: scanType})
-        });
-        const data = await res.json();
-        el.innerHTML = '<small style="color:green">스캔 시작됨: ' + escapeHtml(data.message) + '</small>';
-        setTimeout(() => { loadIssues(); loadScans(); }, 30000);
-    } catch(e) {
-        el.innerHTML = '<small style="color:red">오류: ' + escapeHtml(e.message) + '</small>';
-    }
-}
 
 async function loadIssues() {
     const cat = document.getElementById('category-filter').value;

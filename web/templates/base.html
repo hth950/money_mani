@@ -7,6 +7,7 @@
     <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@picocss/pico@2.1.1/css/pico.min.css"
           integrity="sha384-L1dWfspMTHU/ApYnFiMz2QID/PlP1xCW9visvBdbEkOLkSSWsP6ZJWhPw6apiXxU" crossorigin="anonymous">
     <link rel="stylesheet" href="/static/style.css?v=20260730-signals-four-rows">
+    <link rel="stylesheet" href="/static/swing.css?v=20261224.1">
     <script src="https://unpkg.com/htmx.org@1.9.12/dist/htmx.min.js"
             integrity="sha384-ujb1lZYygJmzgSwoxRggbCHcjc0rB2XoQrxeTUQyRjrOnlCoYta87iKBWq3EsdM2" crossorigin="anonymous"></script>
     <script src="https://unpkg.com/htmx.org@1.9.12/dist/ext/sse.js"
@@ -35,44 +36,60 @@
     </script>
 </head>
 {% set current_user = request.state.user %}
+{% set page_path = request.url.path if request.url is defined else '' %}
 <body data-role="{{ current_user.role }}">
-    <nav class="container-fluid">
-        <ul>
-            <li><strong><a href="{{ '/' if current_user.role == 'owner' else '/signals' }}">Money Mani</a></strong></li>
-        </ul>
-        <ul>
-            <li><a href="/strategies">전략 관리</a></li>
-            <li><a href="/backtest">백테스트</a></li>
-            {% if current_user.role == 'owner' %}<li><a href="/validation">전략 검증</a></li>{% endif %}
-            <li><a href="/signals">신호 이력</a></li>
-            {% if current_user.role == 'owner' %}
-            <li><a href="/scanner">일일 스캔</a></li>
-            <li><a href="/discovery">전략 탐색</a></li>
-            <li><a href="/monitor">실시간 모니터</a></li>
-            {% endif %}
-            <li><a href="/paper-trading">모의투자</a></li>
-            {% if current_user.role == 'owner' %}
-            <li><a href="/portfolio">실계좌 포트폴리오</a></li>
-            {% endif %}
-            <li><a href="/performance">성과 추적</a></li>
-            <li><a href="/intel">시장 인텔</a></li>
-            <li><a href="/scoring">스코어링</a></li>
-            <li><a href="/guide">매매 가이드</a></li>
-            <li><a href="/macro">매크로</a></li>
-            {% if current_user.role == 'owner' %}
-            <li><a href="/settings">설정</a></li>
-            {% endif %}
-            <li><small>{{ current_user.username }} · {{ current_user.role }}</small></li>
-            <li><button id="logout-button" type="button" class="outline secondary" style="padding:.3rem .6rem;margin:0;">로그아웃</button></li>
-        </ul>
-    </nav>
-    <main class="container">
+    <header class="mm-header">
+      <nav class="mm-nav" aria-label="주 메뉴">
+        <a class="mm-brand" href="{{ '/' if current_user.role == 'owner' else '/signals' }}">
+          <svg width="28" height="28" viewBox="0 0 28 28" aria-hidden="true"><rect width="28" height="28" rx="7" fill="currentColor"/><path d="M6 20V9l5 5 6-7v12l5-6v7" fill="none" stroke="white" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+          Money Mani
+        </a>
+        <div class="mm-links">
+          <a href="/signals" {% if page_path in ('/', '/signals') %}aria-current="page"{% endif %}>관찰 보드</a>
+          {% if current_user.role == 'owner' %}<a href="/validation" {% if page_path == '/validation' %}aria-current="page"{% endif %}>전략 검증</a>{% endif %}
+          <a href="/paper-trading" {% if page_path == '/paper-trading' %}aria-current="page"{% endif %}>모의 장부</a>
+          <details class="mm-menu">
+            <summary>더보기</summary>
+            <div>
+              <a href="/guide">사용 가이드</a>
+              <a href="/strategies">전략 관리</a>
+              <a href="/backtest">백테스트</a>
+              <a href="/intel">뉴스 기록</a>
+              <a href="/scoring">기존 점수</a>
+              <a href="/performance">기존 성과</a>
+              <a href="/macro">거시경제</a>
+              {% if current_user.role == 'owner' %}
+              <a href="/portfolio">실계좌 조회</a>
+              <a href="/operations">운영 현황</a>
+              <a href="/scanner">스캔 이력</a>
+              <a href="/discovery">전략 탐색</a>
+              <a href="/monitor">실시간 모니터</a>
+              <a href="/settings">설정</a>
+              {% endif %}
+            </div>
+          </details>
+        </div>
+        <div class="mm-user">
+          <span>{{ current_user.username }} · {{ '관리자' if current_user.role == 'owner' else '조회 전용' }}</span>
+          <button id="logout-button" type="button">로그아웃</button>
+        </div>
+      </nav>
+    </header>
+    <main class="container {% block page_class %}{% endblock %}">
         {% block content %}{% endblock %}
     </main>
     <footer class="container">
-        <small>Money Mani Trading System</small>
+        <small>Money Mani · 스윙 전략 연구</small>
     </footer>
     <script>
+    document.addEventListener('click', function(e) {
+        document.querySelectorAll('.mm-menu[open]').forEach(el => {
+            if (!el.contains(e.target)) el.open = false;
+        });
+    });
+    document.addEventListener('keydown', e => {
+        if (e.key === 'Escape') document.querySelectorAll('.mm-menu[open]').forEach(el => el.open = false);
+    });
     document.getElementById('logout-button')?.addEventListener('click', async () => {
         const response = await fetch('/logout', {method: 'POST'});
         if (response.ok) window.location.assign('/login');

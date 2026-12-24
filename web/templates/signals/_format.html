@@ -1,0 +1,55 @@
+{% macro pct(value, signed=True, suffix='%') -%}
+  {%- if value is number -%}{{ ('%+.2f' if signed else '%.2f')|format(value) }}{{ suffix }}{%- else -%}—{%- endif -%}
+{%- endmacro %}
+{% macro ratio(value) -%}
+  {%- if value is number -%}{{ '%.0f'|format(value * 100) }}%{%- else -%}—{%- endif -%}
+{%- endmacro %}
+{% macro state(action) -%}
+  <span class="s-tag s-{{ action|lower }}">{{ {
+    'OBSERVE':'관찰', 'WATCH':'지켜보기', 'HOLD_OFF':'진입 보류', 'EXIT_REVIEW':'청산 검토',
+    'UNAVAILABLE':'확인 불가', 'EXCLUDED':'대상 제외', 'available':'정상', 'partial':'일부 누락',
+    'missing':'자료 부족', 'error':'수집 실패', 'waiting':'수집 대기', 'prepare':'가격 준비',
+    'news':'뉴스 수집', 'frozen':'장전', 'live':'정규장', 'collecting':'검증 중',
+    'reference':'비교 기준','awaiting_review':'판정 대기','pass':'기준 충족','fail':'기준 미달'
+  }.get(action, '대기') }}</span>
+{%- endmacro %}
+{% macro reason(code) -%}
+{{ {
+  'rate_limited':'검색 요청 제한','not_collected':'수집 전','no_relevant_event':'관련 기업 사건 없음',
+  'source_error':'뉴스 공급자 오류','parse_rate_below_threshold':'발행 시각 확인율 미달',
+  'model_parse_rate_below_threshold':'모델 응답 해석률 미달','insufficient_articles':'유효 기사 3건 미만',
+  'insufficient_domains':'원문 도메인 2개 미만','missing_credentials':'인증 정보 없음',
+  'sec_contact_user_agent_unconfigured':'SEC 연락처 미설정','preparation_missing':'장전 자료가 없습니다.',
+  'missed_premarket_decision':'장전 확정 시각을 넘겼습니다.','no_verifiable_universe':'검증된 종목이 없습니다.',
+  'model_changed':'뉴스 모델 변경','instrument_master_unresolved':'발행사 연결 불가',
+  'model_unavailable':'모델 사용 불가','model_error':'모델 응답 실패','non_editorial':'광고·설문·게시판',
+  'duplicate':'중복 원문','repeated_packet':'반복 검색 결과','repeated':'반복','republished':'재게시',
+  'duplicate_title':'중복 제목','undated':'발행 시각 없음','stale':'기준 기간 이전','future':'미래 시각',
+  'over_limit':'매체별 수집 한도','foreign_link':'매체 주소 불일치','after_cutoff':'확정 이후 발견',
+  'invalid_url':'주소 확인 불가','invalid_title':'제목 확인 불가','empty':'검색 결과 없음',
+  'invalid_ticker':'종목 코드 오류','unknown_instrument':'미등록 종목','issuer_mismatch':'회사명 불일치',
+  'issuer_not_in_article':'해당 기업의 원문 근거 없음','sec_issuer_mismatch':'SEC 발행사 번호 불일치',
+  'invalid':'검증 오류','not_applicable':'비활성','disabled':'수집 중지','skipped':'건너뜀',
+  'prepare':'가격 준비','news':'뉴스 수집','freeze':'후보 확정','holdings':'보유 점검',
+  'filings':'공시 확인','turnover':'거래대금','settle':'성과 갱신','unverified_issuer_history':'발행사 이력 불일치',
+  'price_history_missing':'가격 이력 없음','below_price_floor':'최소 주가 미달','below_turnover_floor':'거래대금 미달',
+  'inconsistent_ohlc':'시가·고가·저가·종가 불일치','not_common_stock':'보통주 아님','halted':'거래정지',
+  'missing_or_unexpected_sessions':'일봉 거래일 누락 또는 불일치','weekly_listing_identity_changed':'주간 편입 후 발행사 변경',
+  'price_provider_disagreement':'가격 공급자 간 불일치','recent_split':'최근 주식 분할·병합','insufficient_price_history':'가격 이력 부족',
+  'nasdaq_kis_metadata_unavailable':'나스닥 KIS 종목 정보 미수신','nyse_kis_metadata_unavailable':'뉴욕 KIS 종목 정보 미수신',
+  'nasdaq_current_halts_unavailable':'미국 거래정지 자료 확인 불가','sec_issuer_mapping_unavailable':'SEC 발행사 목록 미수신',
+  'listing_master_missing_or_stale':'종목 목록 누락 또는 지연','halted_or_invalid_volume':'거래정지 또는 거래량 이상',
+  'missing_dart_key':'DART 인증 정보 없음','no_sec_cik':'SEC 발행사 번호 없음',
+  'instrument_master_unavailable':'종목 목록 확인 불가',
+  'analysis_pending':'분석 대기','preliminary_candidates_missing_evidence':'예비 종목 일부의 가격 근거 누락',
+  'member_evidence_incomplete':'종목 자료 일부 누락','weekly_universe_unavailable':'주간 목록 미확보',
+  'unverified KIS ranking session':'KIS 거래일 대조 실패','listing_unresolved':'종목 식별 불가',
+  'invalid_price':'유효하지 않은 가격','latest_completed_bar_missing':'직전 정규장 종가 누락',
+  'incomplete_session_history':'최근 거래일 누락', 'issuer_changed':'발행사 변경',
+  'unavailable':'자료 없음', 'available':'정상', 'error':'수집 실패', 'partial':'일부 누락',
+  'ok':'정상','missing':'자료 부족','failed':'실패', 'complete':'완료', 'done':'완료', 'running':'진행 중'
+}.get(code, code or '—') }}
+{%- endmacro %}
+{% macro arm_name(arm) -%}
+{{ {'A':'동일 비중','B':'가격 강도','C':'가격 + 수급','D':'가격 + 뉴스','E':'기존 전략 합의'}[arm] }}
+{%- endmacro %}

@@ -388,50 +388,25 @@ def test_owner_discovery_and_scan_history_renderers_escape_job_data():
     assert "&lt;img" in scan_result and "&lt;script" in scan_result and "&lt;svg" in scan_result
 
 
-def test_signal_card_escapes_viewer_visible_conviction_date_and_price():
-    payload = {
-        "ticker_name": '<img src=x onerror="alert(1)">',
-        "ticker": '"><svg onload="alert(2)">',
-        "market": "</span><script>alert(3)</script>",
-        "action": "WATCH",
-        "composite_score": 0.6,
-        "conviction": "</span><iframe srcdoc=x>",
-        "last_signal_date": '<img src=x onerror="alert(4)">',
-        "signal_price": "</div><script>alert(5)</script>",
-        "is_holding": False,
-    }
-    block = _inline_script("signals/index.html", "function renderCard")
-    script = block.split("// Merge exit score data", 1)[0]
-    script = re.sub(r"\{\{[\s\S]*?\}\}", "false", script)
-    result = _node_json(
-        f"""
-        global.document = {{createElement: () => {{
-          let value = '';
-          return {{
-            set textContent(next) {{ value = String(next ?? ''); }},
-            get innerHTML() {{
-              return value.replace(/[&<>\"']/g, ch => ({{'&':'&amp;','<':'&lt;','>':'&gt;','\"':'&quot;',"'":'&#39;'}})[ch]);
-            }}
-          }};
-        }}}};
-        var _paperPositions = new Map();
-        {script}
-        const markup = renderCard({json.dumps(payload)});
-        process.stdout.write(JSON.stringify({{markup}}));
-        """
-    )
-    markup = result["markup"]
+def test_signal_card_escapes_issuer_news_and_rejects_unsafe_urls():
+    from web.routers.pages import templates
+    from web.services.swing_board import public_url
+
+    for value in ("javascript:alert(1)", "data:text/html,x", "//example.org/", "https://user@example.org",
+                  "https://bad.example/\\x", "https://bad.example/\n", "https://[invalid"):
+        assert public_url(value) is None
+    root = "https://www.example.org/story?id=55"
+    template = templates.get_template("signals/_candidate.html")
+    markup = template.render(item=dict(
+        ticker_name='<img src=x onerror="alert(1)">', ticker='"><svg onload="alert(2)">',
+        market="US", board="NYSE", action="WATCH", close=114., ret20=.04, strength=2.,
+        benchmark="^GSPC", index_ret20=.02, reason="<script>alert(3)</script>",
+        risk={}, warnings=[], events=[dict(url=public_url(root), title="<iframe srcdoc=x>",
+                                        publisher="<script>alert(4)</script>", summary="<img src=x>")],
+    ))
     inspector = _RenderedMarkupInspector()
     inspector.feed(markup)
     assert not ({"img", "script", "svg", "iframe", "object"} & set(inspector.tags))
-    event_attributes = {
-        (name.lower(), value)
-        for name, value in inspector.attributes
-        if name.lower().startswith("on")
-    }
-    assert event_attributes == {
-        ("onmouseover", "this.style.boxShadow='0 2px 8px rgba(0,0,0,0.1)'"),
-        ("onmouseout", "this.style.boxShadow='none'"),
-    }
-    assert inspector.hrefs and all(href.startswith("/scoring?ticker=") for href in inspector.hrefs)
-    assert "&lt;img" in markup and "&lt;script" in markup and "&lt;svg" in markup and "&lt;iframe" in markup
+    assert not any(name.lower().startswith("on") for name, value in inspector.attributes)
+    assert inspector.hrefs == [root]
+    assert all("&lt;" + tag in markup for tag in ("img", "script", "svg", "iframe"))

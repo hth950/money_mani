@@ -1,0 +1,253 @@
+"""Read-only projections for the observation board and the owner review page."""
+from __future__ import annotations
+
+from collections import Counter
+from datetime import datetime, timedelta, timezone
+import json
+from urllib.parse import urlsplit
+
+from market_data.calendar import KST, schedule, session_times
+from scoring.swing_policy import ENTRY_LOCK_REASON
+from pipeline.swing_controls import STAGES, paused
+from web.db.connection import get_db
+from web.services import swing_performance, swing_store as store
+
+MARKETS = ("KRX", "US")
+
+
+def kst(value):
+    if not value:
+        return None
+    dt = datetime.fromisoformat(value) if isinstance(value, str) else value
+    return dt.astimezone(KST).strftime("%m.%d %H:%M") if dt.tzinfo else None
+
+
+def public_url(value):
+    if not isinstance(value, str) or any(ord(c) < 33 for c in value) or "\\" in value:
+        return None
+    try:
+        parsed = urlsplit(value)
+        if (parsed.scheme in ("http", "https") and parsed.hostname and "." in parsed.hostname
+                and not parsed.username and not parsed.password and parsed.port in (None, 80, 443)):
+            return value
+    except ValueError:
+        pass
+    return None
+
+
+def _clock(market, now):
+    data = schedule(market)
+    i = int(data["close"].searchsorted(now, side="right"))
+    when = data.index[i].date().isoformat()
+    opening, closing = session_times(market, when)
+    cutoff = opening - timedelta(minutes=15)
+    phase = ("live" if opening <= now else "frozen" if cutoff <= now else
+             "news" if opening - timedelta(minutes=30) <= now else
+             "prepare" if opening - timedelta(hours=1) <= now else "waiting")
+    return {
+        "session": when, "phase": phase, "opening": kst(opening), "closing": kst(closing),
+        "preparation": kst(opening - timedelta(minutes=60)),
+        "news_at": kst(opening - timedelta(minutes=30)), "cutoff": kst(cutoff),
+        "next_at": store.iso(cutoff if now < cutoff else closing),
+    }
+
+
+def _latest_holdings(db, market, now, venue):
+    from pipeline.swing_holdings import open_rows
+    result = []
+    for position in open_rows(db, market):
+        last = db.execute("""SELECT * FROM swing_holding_events
+            WHERE ledger=? AND position_id=? AND market=? AND ticker=? AND observed_at<=?
+            ORDER BY observed_at DESC,id DESC LIMIT 1""",
+            (position["ledger"], position["position_id"], market, position["ticker"], store.iso(now))).fetchone()
+        details = json.loads(last["details_json"]) if last else {}
+        quote = details.get("quote", {})
+        opening = session_times(market, venue["session"])[0]
+        quote_at = datetime.fromisoformat(quote["price_at"]) if quote.get("price_at") else None
+        expired = bool(last and venue["phase"] == "live" and (
+            last["session_date"] != venue["session"] or
+            now - datetime.fromisoformat(last["observed_at"]) > timedelta(minutes=50) or
+            (quote_at and (quote_at < opening or now - quote_at > timedelta(minutes=50)))))
+        warning = last and last["action"] == "EXIT_REVIEW" and last["session_date"] == venue["session"]
+        if expired:
+            quote = {}
+        result.append({
+            **position, "price": quote.get("price"), "price_time": kst(quote.get("price_at")),
+            "pnl_pct": details.get("pnl_pct") if quote else None, "as_of": kst(last["observed_at"]) if last else None,
+            "action": last["action"] if last and (not expired or warning) else "UNAVAILABLE",
+            "reason": (last["reason"] + " · 장중 시세 대기" if expired and warning else
+                       "장중 시세 확인 대기" if expired else last["reason"] if last else "첫 시세 점검 대기"),
+            "source": quote.get("source"), "stale": expired,
+        })
+    return result
+
+
+def _quality(db, run, details, jobs):
+    market_data = details.get("news", {})
+    rows, coverage, missing = [], Counter(), Counter()
+    if run:
+        for row in db.execute("""
+            SELECT m.ticker,m.name,m.board,m.reason,m.eligible,m.close,m.ret20,m.index_ret20,
+                   m.liquidity,m.flow,m.news,m.legacy_score,d.action,d.reason AS explanation,
+                   json_extract(m.features_json,'$.price_source') price_source,
+                   json_extract(m.features_json,'$.comparison.status') comparison_status,
+                   json_extract(d.risk_json,'$.status') risk_status,
+                   json_extract(m.features_json,'$.fundamental.status') fundamental_status,
+                   json_extract(m.features_json,'$.filings.status') filing_status,
+                   json_extract(m.features_json,'$.as_filed.status') financial_status,
+                   json_extract(m.features_json,'$.as_filed.as_filed.available_at') financial_at,
+                   json_extract(m.features_json,'$.filings.details.reason') filing_reason,
+                   json_extract(m.features_json,'$.liquidity_method') liquidity_method,
+                   json_extract(m.features_json,'$.in_watchlist') in_watchlist
+            FROM swing_members m JOIN swing_decisions d ON m.id=d.member_id
+            WHERE m.run_id=? ORDER BY m.eligible DESC,m.liquidity DESC,m.ticker""", (run["id"],)):
+            member = dict(row)
+            rows.append(member)
+            if row["eligible"]:
+                coverage["eligible"] += 1
+                for key in ("flow", "news", "legacy_score"):
+                    coverage[key] += row[key] is not None
+                for key in ("fundamental", "filing", "comparison", "risk"):
+                    coverage[key] += row[key + "_status"] == "available"
+                coverage["as_filed"] += row["financial_at"] is not None
+                coverage["comparable"] += row["financial_status"] == "comparable"
+                coverage["proxy"] += row["liquidity_method"] == "close_times_shares_proxy"
+            elif row["action"] == "UNAVAILABLE":
+                missing[row["reason"] or "unknown"] += 1
+    if not run and jobs.get("news"):
+        market_data = jobs["news"]["result"]
+    news = dict(market_data)
+    discarded = news.get("discarded_results") or {}
+    duplicates = sum(discarded.get(why, 0) for why in ("duplicate", "duplicate_title", "republished"))
+    news["duplicates"] = duplicates
+    news["duplicate_ratio"] = duplicates / news["result_count"] if news.get("result_count") else None
+    eligible = coverage["eligible"]
+    total = len(rows)
+    return {
+        "members": rows, "total": total, "eligible": eligible, "coverage": dict(coverage),
+        "missing": dict(missing), "invalid": sum(missing.values()),
+        "missing_pct": 100 * sum(missing.values()) / total if total else None,
+        "filing_reason": next((r["filing_reason"] for r in rows if r["filing_reason"]), None),
+        "providers": dict(Counter(r["price_source"] for r in rows if r["price_source"])),
+        "price_status": details.get("status"), "price_reason": details.get("reason"),
+        "price_at": kst(details.get("observed_at")), "as_of": details.get("as_of_session"),
+        "rankings": details.get("ranking_sources", {}), "weekly_session": details.get("weekly_cutoff_session"),
+        "master_at": kst(details.get("master_observed_at")), "master_warnings": details.get("master_warnings", []),
+        "news": news, "macro": details.get("macro", {}),
+    }
+
+
+def _jobs(db, market, session):
+    return {row["phase"]: {"state": row["state"], "attempts": row["attempts"], "time": kst(row["finished_at"] or row["claimed_at"]),
+                           "result": json.loads(row["result_json"] or "{}")}
+            for row in db.execute("SELECT * FROM swing_jobs WHERE market=? AND session_date=?",
+                                  (market, session))}
+
+
+def _report(db, market, version, now):
+    result = swing_performance.report(db, market, version, as_of=now)
+    window = result["window"]
+    counts = db.execute("""SELECT count(*),COALESCE(SUM(state='complete'),0)
+        FROM swing_runs WHERE market=? AND version=? AND session_date BETWEEN ? AND ?
+        AND julianday(decided_at)<=julianday(?)""",
+        (market, version, window["start"], window["end"], store.iso(now))).fetchone()
+    window.update(recorded=counts[0], complete=counts[1], maturity_kst=kst(window.get("matures_at")),
+                  repair_kst=kst(window.get("repair_deadline")))
+    return result
+
+
+def validation(market, version=None, *, now=None):
+    if market not in MARKETS:
+        raise ValueError("unknown market")
+    now = now or datetime.now(timezone.utc)
+    with get_db() as db:
+        db.execute("BEGIN")
+        versions = [r[0] for r in db.execute("""SELECT version FROM swing_runs WHERE market=?
+            AND julianday(decided_at)<=julianday(?)
+            GROUP BY version ORDER BY MAX(session_date) DESC""", (market, store.iso(now)))]
+        if version and version not in versions:
+            raise LookupError("unknown version")
+        active = version or (versions[0] if versions else "")
+        result = _report(db, market, active, now)
+        result["versions"] = versions
+        result["exit_reviews"] = [dict(r) for r in db.execute("""
+            SELECT h.ledger,l.horizon,count(*) samples,avg(l.avoided_loss_pct) mean_pct,
+                   avg(l.avoided_loss_pct>0)*100 win_rate_pct
+            FROM swing_holding_events h JOIN swing_exit_labels l ON h.id=l.event_id
+            WHERE h.market=? AND l.observed_at<=? AND l.label_version=?
+            GROUP BY h.ledger,l.horizon ORDER BY h.ledger,l.horizon""",
+            (market, store.iso(now), result["label_version"]))]
+        return result
+
+
+def board(*, now=None, owner=False):
+    now = now or datetime.now(timezone.utc)
+    venues, holdings = [], []
+    with get_db() as db:
+        db.execute("BEGIN")
+        for market in MARKETS:
+            clock = _clock(market, now)
+            run = store.latest_run(db, market, now)
+            is_current = store.is_current(run, now)
+            jobs = _jobs(db, market, clock["session"])
+            details = json.loads(run["details_json"]) if run else {}
+            rows = store.observations(db, run["id"]) if is_current else []
+            if rows:
+                from pipeline.swing_news import session_window
+                start = session_window(market, run["session_date"]).start
+            for row in rows:
+                row["disclosures"] = []
+                for record in db.execute("""SELECT provider,description,first_seen_at,original_at,precision,url
+                        FROM swing_disclosures WHERE market=? AND instrument_id=? AND first_seen_at>?
+                        AND first_seen_at<=? ORDER BY first_seen_at DESC""",
+                        (market, row["instrument_id"], store.iso(start), run["cutoff_at"])):
+                    original = record["original_at"]
+                    if record["precision"] == "timestamp" and datetime.fromisoformat(original) <= start:
+                        continue
+                    if record["precision"] == "date" and original < str(start.astimezone(KST).date()):
+                        continue
+                    row["disclosures"].append({
+                        "provider": record["provider"], "description": record["description"],
+                        "seen": kst(record["first_seen_at"]), "url": public_url(record["url"]),
+                        "published": original if record["precision"] == "date" else kst(original),
+                    })
+                row["strength"] = (row["ret20"] - row["index_ret20"]) * 100
+                prices = row.pop("close_history", [])
+                if len(prices) == 21:
+                    low, high = min(prices), max(prices)
+                    row["points"] = " ".join(f"{i * 4},{28 - (p-low)/(high-low or 1)*24:.1f}"
+                                             for i, p in enumerate(prices))
+                row["warnings"] = [key for key, ok in row["risk"].get("quality", {}).items()
+                                   if key.endswith("_available") and not ok]
+                for event in row["events"]:
+                    event["url"] = public_url(event.get("url"))
+                    event["published_kst"] = kst(event.get("published_at"))
+            disclosures = [dict(r) for r in db.execute("""SELECT ticker,provider,first_seen_at,
+                    original_at,url,description FROM swing_disclosures
+                WHERE market=? AND first_seen_at BETWEEN ? AND ? AND original_at>=?
+                ORDER BY first_seen_at DESC LIMIT 6""",
+                (market, store.iso(now - timedelta(days=7)), store.iso(now),
+                 (now - timedelta(days=7)).date().isoformat()))]
+            for filing in disclosures:
+                filing["url"] = public_url(filing["url"])
+                filing["seen"] = kst(filing["first_seen_at"])
+            version = run["version"] if run else ""
+            report = _report(db, market, version, now)
+            summary = {"window": report["window"], "price": report["horizons"]["10"]["B"],
+                       "gate": report["gates"]["B"]["status"]}
+            if owner:
+                holdings.extend(_latest_holdings(db, market, now, clock))
+            venues.append({
+                "market": market, "label": "한국" if market == "KRX" else "미국",
+                **clock, "active": is_current, "latest_session": run["session_date"] if run else None,
+                "version": version, "observations": rows,
+                "count": sum(r["action"] == "OBSERVE" for r in rows),
+                "decided": kst(run["decided_at"]) if run else None,
+                "state": run["state"] if run else None, "reason": run["reason"] if run else None,
+                "quality": _quality(db, run, details, jobs),
+                "jobs": jobs, "validation": summary, "disclosures": disclosures,
+                "exploration": [d["ticker"] for d in details.get("discovery", [])],
+            })
+    return {"as_of": kst(now), "as_of_utc": store.iso(now), "markets": venues,
+            "paused": [k for k, groups in STAGES.items() if paused(groups[0])],
+            "holdings": holdings, "entry_allowed": False, "lock_reason": ENTRY_LOCK_REASON}

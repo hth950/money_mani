@@ -1,0 +1,98 @@
+{% from 'signals/_format.html' import pct, state, arm_name, reason %}
+{% set m=swing.market %}{% set window=swing.window %}{% set primary=swing.horizons[period] %}
+<div class="swing">
+<header class="s-title">
+  <div><span class="s-kicker">FORWARD TEST</span><h1>전략 검증</h1>
+    <p>동일한 시가·종가와 비용을 적용해 가격 선별과 보조 정보의 효과를 따로 측정합니다.</p></div>
+  <a href="/signals">관찰 보드 ↗</a>
+</header>
+<div class="s-row s-selector">
+  <div class="s-tabs" aria-label="검증 시장">{% for code,name in [('KRX','한국'),('US','미국')] %}
+   <a href="?venue={{ code }}&period={{ period }}" {% if code == m %}aria-current="true"{% endif %}>{{ name }}</a>
+  {% endfor %}</div>
+  <div class="s-tabs" aria-label="성과 기간">{% for n in ['5','10','20'] %}
+    <a href="?venue={{ m }}&period={{ n }}{% if swing.version %}&version={{ swing.version|urlencode }}{% endif %}" {% if n==period %}aria-current="true"{% endif %}>{{ n }}일{{ ' · 주 평가' if n=='10' else '' }}</a>
+  {% endfor %}</div>
+</div>
+<section class="s-panel">
+ <div class="s-row"><h2>{{ '한국' if m=='KRX' else '미국' }} · 최초 관측 기간</h2>{{ state(swing.gates.B.status) }}</div>
+ <div class="s-progress"><b>{{ window.recorded }} / {{ window.planned_sessions }} 거래일</b>
+  <progress value="{{ window.recorded }}" max="{{ window.planned_sessions }}" aria-label="모집 기간 진행률"></progress>
+ </div>
+ <div class="s-session">
+  <div><small>최초 모집 구간</small>{{ window.start or '첫 관측 전' }}{% if window.end %} ~ {{ window.end }}{% endif %}</div>
+  <div><small>자료가 유효한 회차</small>{{ window.complete }}일</div>
+  <div><small>최종 만기 예정</small>{{ window.matures_at[:10] if window.matures_at else '—' }}</div>
+ </div>
+ <p class="s-caption">장전 판단 이후 첫 시가에 진입해 {{ period }}거래일째 종가로 평가합니다. 왕복 비용은 {{ swing.round_trip_cost_pct }}%입니다. 현금 보유일 수익은 0이며, 결측일은 성과에서 제외하고 평가 가능 비율에 반영합니다.</p>
+ {% if window.mature and swing.label_failures and not swing.gate_as_of %}
+ <p class="s-note">성과 자료 복구 중입니다. 기존 모집 구간을 유지하고 {{ window.repair_kst }}까지 재확인합니다.</p>
+ {% endif %}
+ <small>{{ swing.label_version }} · {{ swing.version or '전략 버전 확정 전' }}</small>
+ {% if swing.versions|length > 1 %}
+ <details class="s-more"><summary>버전별 관측 보기</summary>
+ {% for v in swing.versions %}<p><a href="?venue={{ m }}&period={{ period }}&version={{ v|urlencode }}">{{ v }}</a></p>{% endfor %}
+ </details>
+ {% endif %}
+</section>
+<section class="s-panel">
+ <div class="s-row"><h2>실험군별 성과</h2><small>{{ period }}거래일 · {{ '최초 60회차' if window.mature else '만기가 지난 최근 최대 60회차' }}</small></div>
+ <div class="s-scroll">
+ <table class="s-table">
+  <thead><tr><th>실험군</th><th>평가 / 만기</th><th>선별일</th><th>현금일</th><th>평균 순수익률</th><th>비용 2배</th><th>승률</th><th>지수 대비</th><th>최대 낙폭</th><th>집중도</th></tr></thead>
+  <tbody>
+  {% for arm,r in primary.items() %}
+   <tr><th>{{ arm }} · {{ arm_name(arm) }}</th>
+    <td>{{ r.valid_days }} / {{ r.planned_days }}</td><td>{{ r.picked_days }}</td><td>{{ r.cash_days }}</td>
+    <td>{{ pct(r.avg_net_pct) }}</td><td>{{ pct(r.avg_double_cost_net_pct) }}</td>
+    <td>{{ pct(r.win_rate_pct,False) }}</td><td>{{ pct(r.avg_index_spread_pct,True,'%p') }}</td>
+    <td>{{ pct(r.max_drawdown_pct,False) }}</td><td>{{ pct(r.concentration_pct,False) }}</td>
+   </tr>
+  {% endfor %}
+  </tbody>
+ </table></div>
+ {% if not primary.B.planned_days %}<div class="s-blank"><strong>평가 기간이 끝난 회차가 없습니다.</strong>만기 전 수익률은 표시하지 않습니다.</div>{% endif %}
+ <p class="s-caption">승률은 결과가 확인된 선별일 중 비용 차감 후 수익이 양수인 비율입니다. 최대 낙폭은 보유 기간이 겹치지 않는 경로 중 가장 큰 값이며, 집중도는 가장 많이 선택된 종목의 비중입니다.</p>
+ <div class="s-scroll">
+ <table class="s-table">
+   <thead><tr><th>선별 효과</th><th>동일 비중 대비</th><th>95% 신뢰구간</th><th>가격 선별 대비</th><th>95% 신뢰구간</th><th>회전율</th></tr></thead>
+   <tbody>{% for arm,r in primary.items() if arm != 'A' %}
+   <tr><th>{{ arm }} · {{ arm_name(arm) }}</th>
+     {% for s in [r.vs_basket,r.vs_price] %}
+     <td>{{ pct(s.mean_pct,True,'%p') }}</td><td>{% if s.ci_low_pct is number %}{{ pct(s.ci_low_pct,True,'') }} ~ {{ pct(s.ci_high_pct,True,'%p') }}{% else %}—{% endif %}</td>
+     {% endfor %}<td>{{ pct(r.turnover_pct,False) }}</td>
+   </tr>{% endfor %}</tbody>
+ </table></div>
+ <p class="s-caption">종목을 고른 날은 전체 적격 종목을 같은 비중으로 보유한 경우와, 현금일은 현금 보유와 비교합니다. {{ period }}거래일 묶음을 2,000번 재표집합니다. 가격 기반 선별은 B입니다.</p>
+ {% for arm,r in primary.items() %}
+ <details class="s-more"><summary>{{ arm }} · {{ arm_name(arm) }}의 비중복 결과와 종목 의존도</summary>
+   <p>최다 선정 종목 {{ r.most_selected_ticker or '—' }} · 서로 다른 종목 {{ r.distinct_tickers }}개 · 누락 {{ r.missing_days }}일</p>
+   {% if r.leave_one_out %}
+     <p>{{ r.leave_one_out.tested }}개 종목을 하나씩 제외해 재계산했습니다. 동일 비중 대비 최소 평균 차이는 {{ pct(r.leave_one_out.worst_mean_pct.basket,True,'%p') }}입니다.</p>
+     {% if r.leave_one_out.failed %}<p>제외 시 기준 미달 · {{ r.leave_one_out.failed|join(', ') }}</p>{% endif %}
+   {% else %}<p>종목별 제외 결과는 최초 평가 만기 후 10거래일 기준으로 공개합니다.</p>{% endif %}
+   {% for phase in r.nonoverlap %}<small>시작 간격 {{ phase.offset }}일 · {{ phase.valid_days }}건 · 평균 {{ pct(phase.avg_net_pct) }} · 낙폭 {{ pct(phase.max_drawdown_pct,False) }}</small>{% endfor %}
+ </details>
+ {% endfor %}
+</section>
+<section class="s-panel">
+ <h2>최초 검증 판정 <small>10거래일 기준</small></h2>
+ <p class="s-caption">60거래일을 모집하고 20거래일을 더 기다립니다. 성과 자료가 누락되면 두 거래일 내 복구를 시도한 뒤 한 번 판정합니다. 이후 데이터가 복구돼도 최초 판정은 그대로 유지합니다. 모든 기준을 통과해도 주문은 잠긴 상태로 유지됩니다.</p>
+ <p class="s-caption">보조 정보 확보율 {{ pct(swing.axis_coverage_pct,False) }} · 충돌 종목 오진입 {{ swing.conflicting_entries }}건</p>
+ {% set labels={'coverage_90pct':'평가 가능 비율 90% 이상','no_conflicting_entry':'충돌 종목 오진입 0건','basket_pair_coverage_90pct':'비교군 동시 평가 90% 이상','valid_picked_days_30':'평가를 마친 선별일 30일 이상','positive_net':'평균 순수익률 양수','positive_index_spread':'지수 대비 초과수익 양수','basket_ci_lower_positive':'동일 비중 대비 95% 신뢰구간 하단 양수','leave_one_out_positive':'개별 종목 제외 후 개선 방향 유지','price_pair_coverage_90pct':'가격 선별 동시 평가 90% 이상','price_ci_lower_positive':'가격 선별 대비 95% 신뢰구간 하단 양수','axis_coverage_90pct':'보조 정보 확보율 90% 이상'} %}
+ {% for arm,gate in swing.gates.items() if arm not in ('A','E') %}
+   <div class="s-row s-gate"><b>{{ arm }} · {{ arm_name(arm) }}</b>{{ state(gate.status) }}</div>
+   {% for key,passed in gate.checks.items() %}<p class="s-caption">{{ '통과' if passed else '미달' }} · {{ labels.get(key,key) }}</p>{% endfor %}
+   {% if swing.gate_evidence %}{% set evidence=swing.gate_evidence.arms[arm] %}
+     <p class="s-caption">최초 판정 근거 · {{ evidence.valid_days }}일 평가 · 순수익률 {{ pct(evidence.avg_net_pct) }} · 동일 비중 대비 {{ pct(evidence.vs_basket.mean_pct,True,'%p') }}</p>
+   {% endif %}
+ {% endfor %}
+ {% if swing.label_failures %}<details class="s-more"><summary>성과 자료 누락 사유</summary>{% for code,num in swing.label_failures.items() %}<p>{{ reason(code) }} · {{ num }}건</p>{% endfor %}</details>{% endif %}
+</section>
+<section class="s-panel">
+  <h2>보유 종목 청산 효과</h2>
+  <p class="s-caption">같은 보유분의 첫 경보 후 다음 시가에 청산했을 때 계속 보유한 경우보다 피한 손실을 측정합니다. 양수면 조기 청산이 유리한 경우입니다.</p>
+  {% for row in swing.exit_reviews %}<p>{{ '전략' if row.ledger=='strategy' else '모의' }} 장부 · {{ row.horizon }}거래일 · {{ row.samples }}건 · 평균 {{ pct(row.mean_pct) }} · 유리한 비율 {{ pct(row.win_rate_pct,False) }}</p>
+  {% else %}<small>평가 기간이 끝난 청산 경보가 없습니다.</small>{% endfor %}
+</section>
+</div>

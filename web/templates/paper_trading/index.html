@@ -9,11 +9,11 @@
 <header class="paper-page-header">
   <div>
     <h1>🧪 모의투자</h1>
-    <p class="paper-muted" style="margin:0.25rem 0 0;">추천을 가상 주문으로 검증하고 실제 체결 없이 성과를 추적합니다.</p>
+    <p class="paper-muted" style="margin:0.25rem 0 0;">검증 기간에는 신규·추가 매수가 잠겨 있습니다. 보유분의 시세 확인과 모의 매도는 가능합니다.</p>
   </div>
   <div class="paper-inline-actions">
     <span id="paper-last-updated" class="paper-muted"></span>
-    {% if can_paper_trade %}<button id="paper-refresh-button" class="outline paper-compact-button" type="button">시세·점수 갱신</button>{% endif %}
+    {% if can_paper_trade %}<button id="paper-refresh-button" class="outline paper-compact-button" type="button">시세·위험 갱신</button>{% endif %}
   </div>
 </header>
 
@@ -60,7 +60,7 @@
       <p>신규 매수와 추가 매수가 잠겨 있습니다. 보유 종목의 매도와 평가금액 갱신은 계속 사용할 수 있습니다.</p>
     </article>
     <article class="paper-panel">
-      <h3 class="paper-negative">매도 후보</h3>
+      <h3 class="paper-negative">청산 검토</h3>
       <div id="paper-sell-recommendations" class="paper-card-grid"></div>
     </article>
   </div>
@@ -70,7 +70,7 @@
   <div class="paper-section-header">
     <div>
       <h2 id="paper-positions-title">모의 보유 종목</h2>
-      <p class="paper-muted" style="margin:0.25rem 0 0;">평가 시각과 지연 여부를 함께 확인하세요.</p>
+      <p class="paper-muted" style="margin:0.25rem 0 0;">시세 기준 시각과 지연 여부를 확인하세요. 보유 점수가 낮을수록 청산 검토가 필요합니다.</p>
     </div>
     <span id="paper-position-count" class="paper-badge muted">0종목</span>
   </div>
@@ -80,11 +80,11 @@
         <tr>
           <th>시장·종목</th>
           <th>보유</th>
-          <th>취득비용·현재가</th>
+          <th>취득비용·평가가</th>
           <th>평가금액</th>
           <th>평가손익</th>
           <th>실현손익</th>
-          <th>5축 점수 변화</th>
+          <th>보유 위험 점검</th>
           <th>시세 상태</th>
           <th>작업</th>
         </tr>
@@ -147,14 +147,6 @@
         </label>
       </div>
       <div id="paper-order-error" class="paper-error-box" role="alert" hidden></div>
-      <div id="paper-order-risk" class="paper-risk-ack" hidden>
-        <strong id="paper-order-risk-score">진입 위험</strong>
-        <div id="paper-order-risk-details" class="paper-risk-details"></div>
-        <label for="paper-order-risk-ack">
-          <input id="paper-order-risk-ack" type="checkbox">
-          위 위험을 이해했습니다
-        </label>
-      </div>
       <div id="paper-order-preview" class="paper-preview-box" hidden></div>
       <footer class="paper-dialog-actions">
         <small class="paper-muted">확정 시에도 서버가 시세를 다시 조회합니다.</small>
@@ -318,7 +310,7 @@
     const error = pick(row, 'last_refresh_error', 'price_error', 'mark_error', 'error_message', 'error');
     const delayed = truthyFlag(pick(row, 'is_delayed', 'delayed'));
     const source = pick(row, 'price_source', 'source');
-    const priceAt = pick(row, 'price_at', 'marked_at', 'last_refresh_attempt_at', 'updated_at');
+    const priceAt = pick(row, 'price_at');
     if (error) badges.push(`<span class="paper-badge error" title="${escapeHtml(error)}">시세 오류</span><small class="paper-negative">${escapeHtml(error)}</small>`);
     else if (delayed) badges.push('<span class="paper-badge warn">지연 시세</span>');
     else if (priceAt || source) badges.push('<span class="paper-badge ok">시세 확인</span>');
@@ -357,10 +349,10 @@
     const market = String(pick(item, 'market') || 'KRX').toUpperCase();
     const ticker = String(pick(item, 'ticker', 'symbol') || '');
     const tickerName = String(pick(item, 'ticker_name', 'name') || ticker || '이름 없음');
-    const score = pick(item, 'composite_score', 'score');
-    const recommendation = pick(item, 'recommendation', 'decision', 'action') || side;
+    const score = item.exit_score;
+
     const price = pick(item, 'current_price', 'signal_price', 'price');
-    const reason = pick(item, 'reason', 'exit_reason', 'block_reason');
+    const reason = exitExplanation(pick(item, 'reason', 'exit_reason', 'block_reason'));
     const mappedPosition = state.positionsByKey.get(positionKey(market, ticker));
     const position = mappedPosition || (item.paper_position_id ? {
       id: item.paper_position_id,
@@ -368,9 +360,6 @@
     } : null);
     const quantity = numberValue(pick(position, 'quantity', 'qty', 'shares')) || 0;
     const sellDisabled = side === 'SELL' && !position;
-    const tier = String(item.recommendation_tier || '');
-    const conditional = side === 'BUY' && tier === 'BUY_CONDITIONAL';
-    const riskScore = numberValue(item.risk_score);
     return `
       <article class="paper-recommendation-card">
         <div class="paper-section-header">
@@ -380,50 +369,25 @@
           </div>
           <div class="paper-inline-actions">
             ${position ? `<span class="paper-badge info">모의 보유 ${escapeHtml(formatNumber(quantity, 4))}주</span>` : ''}
-            <span class="paper-badge ${conditional ? 'warn' : side === 'BUY' ? 'ok' : 'error'}">${escapeHtml(conditional ? '조건부' : recommendation)}</span>
+            <span class="paper-badge error">청산 검토</span>
           </div>
         </div>
         <dl class="paper-metrics" style="margin-top:0.75rem;">
-          <div><dt>복합 점수</dt><dd>${escapeHtml(scorePercent(score))}</dd></div>
-          ${side === 'BUY' ? `<div><dt>진입 위험</dt><dd>${riskScore === null ? '-' : `${escapeHtml(riskScore.toFixed(1))}점`}</dd></div>` : ''}
+          <div><dt>보유 점수</dt><dd>${escapeHtml(scorePercent(score))}</dd></div>
           <div><dt>참고 가격</dt><dd>${escapeHtml(formatMoney(price, market))}</dd></div>
         </dl>
-        ${conditional ? riskReasonMarkup(item) : ''}
         ${reason ? `<p class="paper-muted" style="font-size:0.82rem;margin:0.65rem 0 0;">${escapeHtml(reason)}</p>` : ''}
         ${PAPER_CAN_TRADE ? `<div class="paper-inline-actions" style="margin-top:0.75rem;">
           <button type="button" class="${side === 'SELL' ? 'secondary' : ''} paper-compact-button"
             data-paper-order data-side="${side}" data-market="${escapeHtml(market)}"
             data-ticker="${escapeHtml(ticker)}" data-name="${escapeHtml(tickerName)}"
-            data-recommendation-tier="${escapeHtml(tier)}"
-            data-risk-score="${escapeHtml(riskScore ?? '')}"
-            data-risk-snapshot-hash="${escapeHtml(item.risk_snapshot_hash || '')}"
             data-position-id="${escapeHtml(pick(position, 'id', 'position_id') || '')}"
             data-max-quantity="${escapeHtml(quantity || '')}" ${sellDisabled ? 'disabled' : ''}>
-            모의 ${side === 'BUY' ? '매수' : '매도'}
+            모의 매도
           </button>
           ${sellDisabled ? '<small class="paper-muted">모의 보유 없음</small>' : ''}
         </div>` : ''}
       </article>`;
-  }
-
-  function riskReasonMarkup(item) {
-    const reasons = [];
-    const collect = (value) => {
-      if (Array.isArray(value)) {
-        value.forEach(collect);
-      } else if (value && typeof value === 'object') {
-        const direct = value.reasons || value.reason;
-        if (Array.isArray(direct)) direct.forEach((reason) => reasons.push(String(reason)));
-        else if (direct) reasons.push(String(direct));
-        Object.entries(value).forEach(([key, nested]) => {
-          if (key !== 'reasons' && key !== 'reason') collect(nested);
-        });
-      }
-    };
-    collect(item.risk_breakdown || {});
-    const unique = [...new Set(reasons)].slice(0, 4);
-    if (!unique.length) return '';
-    return `<ul class="paper-risk-list">${unique.map((reason) => `<li>${escapeHtml(reason)}</li>`).join('')}</ul>`;
   }
 
   function renderRecommendations(items, side, targetId) {
@@ -434,63 +398,22 @@
       : '<p class="paper-empty">현재 후보가 없습니다.</p>';
   }
 
-  const SCORE_AXES = [
-    ['technical', '기술'],
-    ['fundamental', '펀더멘털'],
-    ['flow', '수급'],
-    ['intel', '인텔'],
-    ['macro', '매크로'],
-  ];
-
-  function scoreMap(item, entry = false) {
-    if (!entry) {
-      const nested = objectValue(pick(item, 'scores', 'score_breakdown', 'score_breakdown_json'));
-      return {
-        composite: pick(item, 'composite_score', 'score', 'current_composite_score') ?? pick(nested, 'composite', 'composite_score'),
-        technical: pick(nested, 'technical', 'technical_score') ?? pick(item, 'technical_score'),
-        fundamental: pick(nested, 'fundamental', 'fundamental_score') ?? pick(item, 'fundamental_score'),
-        flow: pick(nested, 'flow', 'flow_score') ?? pick(item, 'flow_score'),
-        intel: pick(nested, 'intel', 'intel_score') ?? pick(item, 'intel_score'),
-        macro: pick(nested, 'macro', 'macro_score') ?? pick(item, 'macro_score'),
-      };
-    }
-    const snapshotRoot = objectValue(pick(item, 'entry_score_snapshot', 'entry_scores', 'entry_score_breakdown', 'recommendation_snapshot'));
-    const nested = objectValue(pick(snapshotRoot, 'scores', 'score_breakdown', 'score_breakdown_json'));
-    const source = Object.keys(nested).length ? nested : snapshotRoot;
-    return {
-      composite: pick(item, 'entry_composite_score') ?? pick(source, 'composite', 'composite_score'),
-      technical: pick(source, 'technical', 'technical_score'),
-      fundamental: pick(source, 'fundamental', 'fundamental_score'),
-      flow: pick(source, 'flow', 'flow_score'),
-      intel: pick(source, 'intel', 'intel_score'),
-      macro: pick(source, 'macro', 'macro_score'),
-    };
+  function exitMarkup(item) {
+    const signal = pick(item, 'exit_decision');
+    const label = {SELL_EXECUTE: '청산 검토', SELL_WATCH: '추세 약화', HOLD: '보유 점검'}[signal];
+    if (!label || item.last_refresh_error) return '<span class="paper-badge muted">확인 대기</span>';
+    const style = {SELL_EXECUTE: 'error', SELL_WATCH: 'warn', HOLD: 'muted'}[signal];
+    return '<span class="paper-badge ' + style + '">' + label + '</span> ' + escapeHtml(scorePercent(item.exit_score));
   }
 
-  function scoreChangeMarkup(item) {
-    const current = scoreMap(item, false);
-    const entry = scoreMap(item, true);
-    const changes = objectValue(pick(item, 'score_changes', 'score_change'));
-    const explicitComposite = pick(item, 'composite_score_change') ?? pick(changes, 'composite', 'composite_score');
-    const line = (key, label, explicitChange = null) => {
-      const currentPoints = scorePoints(current[key]);
-      const entryPoints = scorePoints(entry[key]);
-      const changePoints = explicitChange === null
-        ? (currentPoints !== null && entryPoints !== null ? currentPoints - entryPoints : null)
-        : scorePoints(explicitChange);
-      const change = changePoints === null ? '' : ` <span class="${pnlClass(changePoints)}">(${changePoints >= 0 ? '+' : ''}${changePoints.toFixed(1)}%p)</span>`;
-      const title = entryPoints === null ? '' : ` title="매수 당시 ${entryPoints.toFixed(1)}%"`;
-      return `<div${title}><small><strong>${label}</strong> ${currentPoints === null ? '-' : `${currentPoints.toFixed(1)}%`}${change}</small></div>`;
-    };
-    const rows = [line('composite', '복합', explicitComposite)];
-    for (const [key, label] of SCORE_AXES) {
-      rows.push(line(key, label, pick(changes, key, `${key}_score`, `${key}_change`, `${key}_score_change`)));
-    }
-    const scoreDecision = pick(item, 'score_decision', 'decision');
-    const exitDecision = pick(item, 'exit_decision') || 'HOLD';
-    const exitScore = pick(item, 'exit_score');
-    rows.push(`<div style="margin-top:0.25rem;" class="paper-inline-actions">${scoreDecision ? `<span class="paper-badge info">${escapeHtml(scoreDecision)}</span>` : ''}<span class="paper-badge ${exitDecision === 'SELL_EXECUTE' ? 'error' : exitDecision === 'SELL_WATCH' ? 'warn' : 'muted'}">Exit ${escapeHtml(scorePercent(exitScore))} · ${escapeHtml(exitDecision)}</span></div>`);
-    return rows.join('');
+  function exitExplanation(value) {
+    const text = String(value || '');
+    if (text.startsWith('STOP_LOSS:')) return '손실 한도 도달 ' + text.slice(10).replace('<=', '≤');
+    return {
+      'Strong sell signal (trend + momentum bearish)': '추세와 상승 탄력이 함께 약해졌습니다.',
+      'Sell watch (weakening trend)': '상승 추세가 약해졌습니다.',
+      'Hold (trend healthy)': '추세를 유지하고 있습니다.'
+    }[text] || text;
   }
 
   function renderPositions(positions) {
@@ -520,16 +443,16 @@
       const realizedPnl = pick(item, 'cumulative_realized_pnl', 'realized_pnl');
       const holdingDays = pick(item, 'holding_days');
       const openedAt = pick(item, 'opened_at', 'entry_at', 'created_at');
-      const exitReason = pick(item, 'exit_reason', 'reason');
+      const exitReason = item.last_refresh_error ? null : exitExplanation(pick(item, 'exit_reason', 'reason'));
       return `<tr>
         <td><strong>${escapeHtml(name)}</strong><br><small class="paper-muted">${escapeHtml(market)} · ${escapeHtml(ticker)}</small></td>
         <td><strong>${escapeHtml(formatNumber(quantity, 4))}주</strong><br><small class="paper-muted">${holdingDays === null ? '-' : `${escapeHtml(formatNumber(holdingDays, 0))}일`} · ${escapeHtml(formatDateTime(openedAt))}</small></td>
-        <td>비용 ${escapeHtml(formatMoney(remainingCost, market))}<br><small class="paper-muted">평균 ${escapeHtml(formatMoney(average, market))} · 현재 ${escapeHtml(formatMoney(current, market))}<br>지급 수수료 ${escapeHtml(formatMoney(totalFees, market))} · 예상 매도 수수료 ${escapeHtml(formatMoney(estimatedSellFee, market))}</small></td>
+        <td>비용 ${escapeHtml(formatMoney(remainingCost, market))}<br><small class="paper-muted">평균 ${escapeHtml(formatMoney(average, market))} · 평가 ${escapeHtml(formatMoney(current, market))}<br>지급 수수료 ${escapeHtml(formatMoney(totalFees, market))} · 예상 매도 수수료 ${escapeHtml(formatMoney(estimatedSellFee, market))}</small></td>
         <td>${escapeHtml(formatMoney(marketValue, market))}</td>
         <td class="${pnlClass(pnl)}"><strong>${escapeHtml(formatMoney(pnl, market))}</strong><br><small>${escapeHtml(formatPercent(pnlPct))}</small></td>
         <td class="${pnlClass(realizedPnl)}">${escapeHtml(formatMoney(realizedPnl, market))}</td>
         <td class="paper-wrap">
-          ${scoreChangeMarkup(item)}
+          ${exitMarkup(item)}
           ${exitReason ? `<br><small class="paper-muted">${escapeHtml(exitReason)}</small>` : ''}
         </td>
         <td class="paper-wrap">${qualityBadges(item)}</td>
@@ -645,15 +568,12 @@
       side, market, ticker, ticker_name: name,
       position_id: numberValue(button.dataset.positionId),
       max_quantity: maxQuantity,
-      recommendation_tier: button.dataset.recommendationTier || null,
-      risk_score: numberValue(button.dataset.riskScore),
-      risk_snapshot_hash: button.dataset.riskSnapshotHash || null,
       idempotency_key: globalThis.crypto?.randomUUID?.() || `${Date.now()}-${Math.random().toString(16).slice(2)}`,
     };
     state.preview = null;
-    byId('paper-order-title').textContent = `모의 ${side === 'BUY' ? '매수' : '매도'} 주문`;
+    byId('paper-order-title').textContent = `모의 매도 주문`;
     byId('paper-order-subtitle').textContent = `${market} · ${name} (${ticker})`;
-    byId('paper-order-side').value = side === 'BUY' ? '매수' : '매도';
+    byId('paper-order-side').value = '매도';
     const quantity = byId('paper-order-quantity');
     quantity.value = String(defaultQuantity || (side === 'SELL' && maxQuantity ? maxQuantity : 1));
     if (side === 'SELL' && maxQuantity) quantity.max = String(maxQuantity);
@@ -663,16 +583,6 @@
     byId('paper-order-preview').hidden = true;
     byId('paper-order-preview').innerHTML = '';
     byId('paper-confirm-button').disabled = true;
-    const conditional = side === 'BUY' && state.order.recommendation_tier === 'BUY_CONDITIONAL';
-    byId('paper-order-risk').hidden = !conditional;
-    byId('paper-order-risk-ack').checked = false;
-    byId('paper-order-risk-score').textContent =
-      `진입 위험 ${state.order.risk_score === null ? '-' : state.order.risk_score.toFixed(1)}점`;
-    const overviewItem = (state.overview?.buy_recommendations || []).find(
-      (item) => positionKey(item.market, item.ticker) === positionKey(market, ticker)
-    );
-    byId('paper-order-risk-details').innerHTML =
-      conditional && overviewItem ? riskReasonMarkup(overviewItem) : '';
     syncPreviewButtonState();
     byId('paper-order-dialog').showModal();
   }
@@ -684,18 +594,11 @@
       throw new Error(`보유 수량 ${formatNumber(state.order.max_quantity, 4)}주를 초과할 수 없습니다.`);
     }
     const payload = {
-      side: state.order.side,
+      side: 'SELL',
       market: state.order.market,
       ticker: state.order.ticker,
       quantity,
     };
-    if (state.order.side === 'BUY' && state.order.recommendation_tier === 'BUY_CONDITIONAL') {
-      if (!byId('paper-order-risk-ack').checked) {
-        throw new Error("위험 내용을 확인하고 '위 위험을 이해했습니다'에 동의해 주세요.");
-      }
-      payload.risk_acknowledged = true;
-      payload.risk_snapshot_hash = state.order.risk_snapshot_hash;
-    }
     if (includeIdempotency) {
       payload.idempotency_key = state.order.idempotency_key;
       if (state.preview?.estimated_price !== undefined && state.preview?.estimated_price !== null) {
@@ -712,58 +615,8 @@
     error.hidden = false;
   }
 
-  function canPreviewCurrentOrder() {
-    if (!state.order) return false;
-    if (state.order.side !== 'BUY') return true;
-    if (state.order.recommendation_tier === 'BUY_READY') return true;
-    if (state.order.recommendation_tier !== 'BUY_CONDITIONAL') return false;
-    return Boolean(
-      state.order.risk_snapshot_hash &&
-      byId('paper-order-risk-ack').checked
-    );
-  }
-
   function syncPreviewButtonState() {
-    byId('paper-preview-button').disabled = !canPreviewCurrentOrder();
-  }
-
-  async function refreshOrderRiskAfterConflict(error) {
-    if (
-      error?.status !== 409 ||
-      state.order?.recommendation_tier !== 'BUY_CONDITIONAL'
-    ) return;
-    await loadOverview({ quiet: true });
-    const latest = (state.overview?.buy_recommendations || []).find(
-      (item) => positionKey(item.market, item.ticker) ===
-        positionKey(state.order.market, state.order.ticker)
-    );
-    state.preview = null;
-    byId('paper-confirm-button').disabled = true;
-    byId('paper-order-preview').hidden = true;
-    byId('paper-order-risk-ack').checked = false;
-    byId('paper-preview-button').disabled = true;
-    if (!latest) {
-      state.order.recommendation_tier = 'UNAVAILABLE';
-      state.order.risk_score = null;
-      state.order.risk_snapshot_hash = null;
-      byId('paper-order-risk').hidden = false;
-      byId('paper-order-risk-score').textContent = '진입 위험 판단 불가';
-      byId('paper-order-risk-details').innerHTML =
-        '<p class="paper-negative" style="margin:0;">조건부 후보가 최신 추천에서 사라졌습니다. 주문창을 닫고 신호를 다시 확인해 주세요.</p>';
-      showOrderError('최신 추천에서 조건부 후보가 사라져 모의매수를 진행할 수 없습니다.');
-      syncPreviewButtonState();
-      return;
-    }
-    state.order.recommendation_tier = latest.recommendation_tier;
-    state.order.risk_score = numberValue(latest.risk_score);
-    state.order.risk_snapshot_hash = latest.risk_snapshot_hash || null;
-    const conditional = latest.recommendation_tier === 'BUY_CONDITIONAL';
-    byId('paper-order-risk').hidden = !conditional;
-    byId('paper-order-risk-score').textContent =
-      `진입 위험 ${state.order.risk_score === null ? '-' : state.order.risk_score.toFixed(1)}점`;
-    byId('paper-order-risk-details').innerHTML =
-      conditional ? riskReasonMarkup(latest) : '';
-    syncPreviewButtonState();
+    byId('paper-preview-button').disabled = state.order?.side !== 'SELL';
   }
 
   async function previewOrder(event) {
@@ -781,18 +634,6 @@
       state.preview = preview;
       const market = preview.market || payload.market;
       const delayedBadge = truthyFlag(preview.is_delayed) ? '<span class="paper-badge warn">지연 시세</span>' : '<span class="paper-badge ok">시세 확인</span>';
-      const snapshot = preview.recommendation_snapshot;
-      if (state.order.side === 'BUY' && snapshot) {
-        state.order.recommendation_tier = snapshot.recommendation_tier;
-        state.order.risk_score = numberValue(snapshot.risk_score);
-        state.order.risk_snapshot_hash = snapshot.risk_snapshot_hash || null;
-        const conditional = snapshot.recommendation_tier === 'BUY_CONDITIONAL';
-        byId('paper-order-risk').hidden = !conditional;
-        byId('paper-order-risk-score').textContent =
-          `진입 위험 ${state.order.risk_score === null ? '-' : state.order.risk_score.toFixed(1)}점`;
-        byId('paper-order-risk-details').innerHTML =
-          conditional ? riskReasonMarkup(snapshot) : '';
-      }
       byId('paper-order-preview').innerHTML = `
         <div class="paper-section-header"><strong>예상 주문</strong>${delayedBadge}</div>
         <dl class="paper-metrics" style="margin-top:0.65rem;">
@@ -802,13 +643,13 @@
           <div><dt>예상 합계</dt><dd>${escapeHtml(formatMoney(preview.estimated_total, market))}</dd></div>
         </dl>
         <p style="margin:0.65rem 0 0;"><small class="paper-muted">${escapeHtml(preview.price_source || '출처 미상')} · ${escapeHtml(formatDateTime(preview.price_at))}</small></p>
-        ${snapshot ? `<details style="margin-top:0.65rem;"><summary>추천 스냅샷</summary><pre style="font-size:0.75rem;white-space:pre-wrap;">${escapeHtml(JSON.stringify(snapshot, null, 2))}</pre></details>` : ''}`;
+        `;
       byId('paper-order-preview').hidden = false;
       byId('paper-confirm-button').disabled = false;
     } catch (error) {
       state.preview = null;
       showOrderError(error.message);
-      await refreshOrderRiskAfterConflict(error);
+      if (error.status === 409) { state.preview = null; await loadOverview({ quiet: true }); }
     } finally {
       syncPreviewButtonState();
       button.removeAttribute('aria-busy');
@@ -837,7 +678,7 @@
       setTimeout(() => byId('paper-order-dialog').close(), 900);
     } catch (error) {
       showOrderError(error.message);
-      await refreshOrderRiskAfterConflict(error);
+      if (error.status === 409) { state.preview = null; await loadOverview({ quiet: true }); }
       button.disabled = !state.preview;
     } finally {
       button.removeAttribute('aria-busy');
@@ -906,7 +747,7 @@
         return;
       }
       if (!globalThis.Chart) throw new Error('차트 라이브러리를 불러오지 못했습니다.');
-      const labels = items.map((item) => formatDateTime(pick(item, 'marked_at', 'price_at', 'created_at', 'date')));
+      const labels = items.map((item) => formatDateTime(pick(item, 'price_at', 'marked_at')));
       const prices = items.map((item) => numberValue(pick(item, 'current_price', 'mark_price', 'price')));
       const composites = items.map((item) => scorePoints(pick(item, 'composite_score', 'score')));
       const exits = items.map((item) => scorePoints(pick(item, 'exit_score')));
@@ -915,9 +756,9 @@
         data: {
           labels,
           datasets: [
-            { label: '현재가', data: prices, borderColor: '#1a73e8', backgroundColor: 'rgba(26,115,232,0.12)', fill: true, tension: 0.2, spanGaps: true },
-            { label: '복합 점수', data: composites, borderColor: '#198754', backgroundColor: 'transparent', yAxisID: 'score', tension: 0.2, spanGaps: true },
-            { label: 'Exit 점수', data: exits, borderColor: '#e05252', backgroundColor: 'transparent', yAxisID: 'score', borderDash: [5, 4], tension: 0.2, spanGaps: true },
+            { label: '현재가', data: prices, borderColor: '#1a73e8', backgroundColor: 'rgba(26,115,232,0.12)', fill: true, tension: 0.2, spanGaps: false },
+            { label: '과거 5축 점수', data: composites, borderColor: '#198754', backgroundColor: 'transparent', yAxisID: 'score', tension: 0.2, spanGaps: false },
+            { label: '보유 점수', data: exits, borderColor: '#e05252', backgroundColor: 'transparent', yAxisID: 'score', borderDash: [5, 4], tension: 0.2, spanGaps: false },
           ],
         },
         options: {
@@ -950,12 +791,6 @@
     state.preview = null;
     byId('paper-confirm-button').disabled = true;
     byId('paper-order-preview').hidden = true;
-  });
-  byId('paper-order-risk-ack').addEventListener('change', (event) => {
-    state.preview = null;
-    byId('paper-confirm-button').disabled = true;
-    byId('paper-order-preview').hidden = true;
-    syncPreviewButtonState();
   });
   document.querySelectorAll('[data-paper-close]').forEach((button) => button.addEventListener('click', () => byId('paper-order-dialog').close()));
   document.querySelectorAll('[data-paper-chart-close]').forEach((button) => button.addEventListener('click', () => byId('paper-chart-dialog').close()));
