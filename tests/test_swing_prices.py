@@ -159,3 +159,26 @@ def test_legacy_kis_flow_never_maps_missing_quantities_to_zero(monkeypatch):
     assert flow.attrs == {"source": "kis", "unit": "shares"}
     assert flow.index.strftime("%Y-%m-%d").tolist() == ["2026-12-23"]
     assert flow["외국인합계"].tolist() == [0]
+
+
+@pytest.mark.parametrize("quote_at,kept", [
+    (None, False), ("2026-12-24T06:20:00Z", False), ("2026-12-24T06:30:00Z", True),
+    ("2026-12-24T07:00:00Z", False),
+])
+def test_lagged_daily_chart_cannot_supply_the_session_close(monkeypatch, quote_at, kept):
+    timestamp = lambda iso: int(pd.Timestamp(iso).timestamp())
+    info = {"symbol": "005930.KS", "exchangeTimezoneName": "Asia/Seoul"}
+    if quote_at:
+        info["regularMarketTime"] = timestamp(quote_at)
+    payload = {
+        "meta": info,
+        "timestamp": [timestamp("2026-12-23T00:00Z"), timestamp("2026-12-24T00:00Z")],
+        "indicators": {"quote": [{k: [100, 105] for k in ("open", "high", "low", "close", "volume")}]},
+    }
+    monkeypatch.setattr(prices, "get", lambda *a, **kw: SimpleNamespace(json=lambda: {"chart": {"result": [payload]}}))
+    monkeypatch.setattr(prices, "utc_now", lambda: pd.Timestamp("2026-12-24T06:47Z").to_pydatetime())
+    bars = prices._yahoo("KRX", "005930", "2026-12-23", "2026-12-24", "KOSPI")
+    assert len(bars) == 1 + int(kept)
+    assert bars.index[0].date().isoformat() == "2026-12-23"
+    if not kept:
+        assert bars.attrs["withheld_unfinalized_session"] == "2026-12-24"

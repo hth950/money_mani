@@ -295,3 +295,18 @@ def test_stage_pauses_never_disable_holding_checks_or_unlock_entry(ledger):
     assert paused("settle") and not paused("holdings")
     with pytest.raises(PaperTradingConflict):
         PaperTradingService().preview_order({"market": "US", "ticker": "LMT", "quantity": 1, "side": "BUY"})
+
+
+def test_delayed_report_defers_without_consuming_another_session_or_budget(ledger, monkeypatch):
+    missing = {"status": "missing", "ranking_sources": {"KOSPI": {
+        "rejected": {"dated_krx_report": "KRX report not published after close"}}}}
+    jobs = iter([missing, {"status": "available"}])
+    monkeypatch.setattr(swing_clock, "_execute", lambda *a: next(jobs))
+    tick = lambda time: swing_clock.tick("KRX", "turnover", clock=lambda: stamp(DAY + "T" + time + "Z"))
+    assert tick("07:00") == missing
+    assert tick("07:05") is None and tick("12:29") is None
+    assert tick("12:30")["status"] == "available" and tick("12:31") is None
+    with connection.get_db() as db:
+        assert list(map(tuple, db.execute("SELECT phase, state, attempts FROM swing_jobs ORDER BY claimed_at"))) == [
+            ("turnover", "deferred", 1), ("turnover:evening", "done", 1)]
+    assert swing_clock.due("US", "turnover", stamp("2026-12-25T00:30Z")) is None

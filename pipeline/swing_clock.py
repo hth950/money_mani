@@ -31,6 +31,10 @@ def due(market: str, group: str, now: datetime):
     opening, closing = times
     minute = int((now - opening).total_seconds() // 60)
     after = int((now - closing).total_seconds() // 60)
+    if market == "KRX" and group == "turnover" and 360 <= after < 450:
+        # The public KRX daily archive often replaces its midday file around 21:00 KST.
+        # The capture path reuses already verified boards and only requests missing ones.
+        return day, "turnover:evening"
     if ((group == "prepare" and -60 <= minute < -15)
             or (group == "news" and -30 <= minute < -15)
             or (group == "freeze" and -15 <= minute < 0)
@@ -61,7 +65,7 @@ def _claim(market, day, phase, now):
                 return False
             # A crashed scheduler must not burn a second news budget or publish
             # a second alert. Only deterministic, idempotent work can resume.
-            if phase not in ("prepare", "freeze", "turnover", "settle"):
+            if phase not in ("prepare", "freeze", "turnover", "turnover:evening", "settle"):
                 return False
             if row["state"] == "error":
                 ttl = 1 if phase == "freeze" else 5
@@ -154,6 +158,11 @@ def tick(market, group, *, clock=utc_now):
         result = _execute(market, day, group, clock)
         payload = store.dumps(result)
         state = "error" if group in ("prepare", "turnover") and result.get("status") == "missing" else "done"
+        if market == "KRX" and phase == "turnover" and state == "error" and any(
+            src.get("rejected", {}).get("dated_krx_report") == "KRX report not published after close"
+            for src in result.get("ranking_sources", {}).values()
+        ):
+            state = "deferred"
         log.info("Swing %s %s %s %s", market, day, phase, payload[:900])
     except Exception as exc:
         log.exception("Swing %s %s %s failed", market, day, phase)

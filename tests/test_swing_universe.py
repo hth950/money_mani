@@ -116,6 +116,13 @@ def test_prior_completed_us_rank_requires_dates_exchange_and_usd(monkeypatch):
     monkeypatch.setattr(ranks, "get", lambda *a, **kw: SimpleNamespace(json=lambda: {"stocks": rows}))
     ranked = ranks._naver_us("NYSE", "2026-12-23")
     assert len(ranked["rows"]) == 60 and ranked["rows"][0]["ticker"] == "BRK-B"
+    rows[-1]["marketStatus"] = "OPEN"
+    with pytest.raises(ValueError):
+        ranks._naver_us("NYSE", "2026-12-23")
+    rows[-1]["marketStatus"] = "CLOSE"
+    rows[-1]["localTradedAt"] = "2026-12-23T13:04:00-05:00"
+    with pytest.raises(ValueError):
+        ranks._naver_us("NYSE", "2026-12-23")
     rows[-1]["localTradedAt"] = "2026-12-22T16:00:00-05:00"
     with pytest.raises(ValueError):
         ranks._naver_us("NYSE", "2026-12-23")
@@ -285,3 +292,39 @@ def test_arca_etfs_resolve_for_existing_holdings_only(monkeypatch):
     assert [x["ticker"] for x in nyse] == ["LMT"]
     assert [(x["ticker"], x["kind"]) for x in arca] == [("VOO", "etf")]
     assert "NYSE_ARCA" not in master.BOARDS["US"]
+
+
+def test_krx_dated_file_rejects_intraday_revision_and_pins_postclose_version(monkeypatch):
+    day = "2026-12-24"
+    now = datetime(2026, 12, 24, 12, 30, tzinfo=UTC)
+    monkeypatch.setattr(ranks, "utc_now", lambda: now)
+    revision = {"sha": "a" * 40, "commit": {"committer": {"date": "2026-12-24T04:51:37Z"}}}
+    calls = []
+    rows = ["Code,MarketId,Amount,ISU_CD"]
+    rows.extend(f"{i:06d},{'STK' if i < 501 else 'KSQ'},{10000 + i},KR{i:010d}" for i in range(1, 1001))
+
+    def get(url, **kwargs):
+        calls.append(url)
+        if "api.github.com" in url:
+            assert kwargs["params"]["path"].endswith(day + ".csv")
+            return SimpleNamespace(json=lambda: [revision])
+        assert f'/{revision["sha"]}/' in url and "master" not in url
+        return SimpleNamespace(content="\n".join(rows).encode())
+
+    monkeypatch.setattr(ranks, "get", get)
+    monkeypatch.setattr(ranks, "get_krx_report", lambda day: {})
+    ranks.krx_daily_amounts.cache_clear()
+    try:
+        snapshots, errors, sources = ranks.fetch_ranks("KRX", day)
+        assert not snapshots and errors and len(calls) == 1
+        assert sources["KOSPI"]["rejected"]["dated_krx_report"] == "KRX report not published after close"
+        revision["commit"]["committer"]["date"] = "2026-12-24T13:00:00Z"
+        assert not ranks.fetch_ranks("KRX", day)[0]
+        revision["commit"]["committer"]["date"] = "2026-12-24T11:53:30Z"
+        snapshots, errors, sources = ranks.fetch_ranks("KRX", day)
+        assert not errors and len(snapshots["KOSDAQ"]["rows"]) == 60
+        assert sources["KOSPI"]["revision"] == "a" * 40
+        assert sources["KOSPI"]["published_at"].startswith("2026-12-24T11:53:30")
+        assert len(calls) == 4
+    finally:
+        ranks.krx_daily_amounts.cache_clear()

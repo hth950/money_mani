@@ -198,6 +198,26 @@ def _yahoo(market, ticker, start, end, board):
     frame["Volume"] = frame["Volume"] / factors
     frame["Stock Splits"] = splits
     frame = frame.loc[start:end].copy()
+    # The day label and candle timestamp can both refer to the open, even
+    # after the bell. A lagged quote must not become an immutable close.
+    if len(frame) and frame.index[-1] == index[-1] and (pd.Timestamp(now) - index[-1]).days <= 8:
+        from market_data.calendar import session_times
+
+        day = index[-1].date()
+        session = session_times(market, day)
+        quote_at = pd.to_datetime(payload["meta"].get("regularMarketTime"), unit="s", utc=True, errors="coerce")
+        if (
+            not session
+            or now < session[1]
+            or pd.isna(quote_at)
+            or quote_at < session[1] - timedelta(minutes=1)
+            or quote_at > now
+            or quote_at.tz_convert(zone).date() != day
+        ):
+            frame = frame.iloc[:-1].copy()
+            frame.attrs["withheld_unfinalized_session"] = day.isoformat()
+        if not pd.isna(quote_at):
+            frame.attrs["last_regular_quote_at"] = quote_at.isoformat()
     frame.attrs.update(
         source="yahoo_chart",
         price_basis="as_traded",

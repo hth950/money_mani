@@ -3,6 +3,7 @@
 import csv
 import io
 import math
+import re
 from datetime import datetime, timedelta
 from functools import lru_cache
 
@@ -30,20 +31,49 @@ def _top(rows, board, source, day):
     }
 
 
+def _published_krx(day, close):
+    """The dated file is also written before the open and during the session."""
+    path = f"data/listing/krx/{day}.csv"
+    history = get(
+        "https://api.github.com/repos/FinanceData/fdr_krx_data_cache/commits",
+        params={"path": path, "per_page": 1, "sha": "master"},
+    ).json()
+    if not isinstance(history, list) or not history or not isinstance(history[0], dict):
+        raise ValueError("missing KRX report revision")
+    revision = history[0]["sha"]
+    published = datetime.fromisoformat(str(history[0]["commit"]["committer"]["date"]).replace("Z", "+00:00"))
+    if not re.fullmatch("[a-f0-9]{40}", revision) or not published.tzinfo or not close <= published <= utc_now():
+        raise ValueError("KRX report not published after close")
+    # Pin to the verified revision. The branch URL can resolve to a cached intraday file.
+    url = f"https://raw.githubusercontent.com/FinanceData/fdr_krx_data_cache/{revision}/{path}"
+    records = list(csv.DictReader(io.StringIO(get(url).content.decode("utf-8-sig"))))
+    if not records or not {"Code", "MarketId", "Amount", "ISU_CD"} <= records[0].keys():
+        raise ValueError("missing FDR columns")
+    proof = {"revision": revision, "published_at": stamp(published)}
+    shares = _parse_krx_amounts(records)
+    for row in shares.values():
+        row["publication"] = proof
+    return shares, "fdr_dated_krx", stamp(utc_now())
+
+
 @lru_cache(maxsize=24)
 def krx_daily_amounts(day):
-    """One dated market-wide snapshot supplies all names' reported KRW turnover."""
-    date8 = day.replace("-", "")
-    if len(date8) != 8 or not date8.isdigit():
+    """One validated market-wide snapshot supplies all names' reported KRW turnover."""
+    from market_data.calendar import session_times
+
+    if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", day):
         raise ValueError("invalid KRX session")
+    session = session_times("KRX", day)
+    if not session or session[1] > utc_now():
+        raise ValueError("unfinished KRX session")
     try:
-        url = f"https://raw.githubusercontent.com/FinanceData/fdr_krx_data_cache/master/data/listing/krx/{day}.csv"
-        records = list(csv.DictReader(io.StringIO(get(url).content.decode("utf-8-sig"))))
-        if not records or not {"Code", "MarketId", "Amount"} <= records[0].keys():
-            raise ValueError("missing FDR columns")
-        return _parse_krx_amounts(records), "fdr_dated_krx", stamp(utc_now())
-    except _PROVIDER_ERRORS:
-        payload = get_krx_report(day)
+        return _published_krx(day, session[1])
+    except _PROVIDER_ERRORS as primary:
+        try:
+            payload = get_krx_report(day)
+            raw = payload["OutBlock_1"]
+        except _PROVIDER_ERRORS:
+            raise primary from None
         records = [
             {
                 "Code": r["ISU_SRT_CD"],
@@ -51,7 +81,7 @@ def krx_daily_amounts(day):
                 "Amount": r["ACC_TRDVAL"],
                 "ISU_CD": r.get("ISU_CD"),
             }
-            for r in payload["OutBlock_1"]
+            for r in raw
         ]
         return _parse_krx_amounts(records), "krx_dated_market_report", stamp(utc_now())
 
@@ -115,6 +145,7 @@ def _naver_us(board, day):
         if (
             r["stockExchangeType"]["name"] != board
             or r["currencyType"]["code"] != "USD"
+            or r.get("marketStatus") != "CLOSE"
             or not ticker
             or trade_time[:10] != day
         ):
@@ -122,7 +153,7 @@ def _naver_us(board, day):
         traded = datetime.fromisoformat(trade_time)
         if (
             traded.tzinfo is None
-            or traded < session["open"]
+            or traded < session["close"] - timedelta(minutes=5)
             or traded > session["close"] + timedelta(minutes=5)
             or utc_now() < session["close"]
         ):
@@ -181,6 +212,9 @@ def _rejection(exc):
         "incomplete or duplicate turnover ranking",
         "KIS quotes unavailable",
         "KIS quotation error",
+        "KRX report not published after close",
+        "missing KRX report revision",
+        "unfinished KRX session",
         "invalid turnover",
         "Naver turnover order changed",
         "undated, open or wrong-exchange turnover ranking",
@@ -197,7 +231,14 @@ def fetch_ranks(market, day, boards=None):
             return (
                 rankings,
                 [],
-                {k: {"source": v["source"], "observed_at": v["observed_at"]} for k, v in rankings.items()},
+                {
+                    k: {
+                        "source": v["source"],
+                        "observed_at": v["observed_at"],
+                        **v["rows"][0].get("publication", {}),
+                    }
+                    for k, v in rankings.items()
+                },
             )
         except _PROVIDER_ERRORS as exc:
             diagnostics = {
