@@ -1,10 +1,11 @@
 """Listing, time and unit checks for the legacy fundamental axis."""
 from datetime import datetime
 
+import pandas as pd
 import pytest
 
 from market_data import swing_valuation as valuation
-from pipeline.swing_inputs import observe
+from pipeline.swing_inputs import encode_bars, observe, policy
 from scoring.data_collectors import FundamentalCollector
 
 
@@ -35,11 +36,11 @@ def quote():
     }
 
 
-def evaluate(monkeypatch, market, info, kis=None, change=None):
+def evaluate(monkeypatch, market, info, kis=None, change=None, *, encoded=None):
     ticker, board, session = (("BRK-B", "NYSE", "2026-12-23") if market == "US"
                               else ("0126Z0", "KOSDAQ", "2026-12-24"))
     member = dict(ticker=ticker, board=board, instrument_id="stable", close=1500, as_of_session=session)
-    bars = {"days": [session], "data": [[1490, 1510, 1450, 1500, 30000]]}
+    bars = encoded or {"days": [session], "data": [[1490, 1510, 1450, 1500, 30000]]}
     member.update(change or {})
     calls = []
 
@@ -128,3 +129,81 @@ def test_quote_outage_preserves_partial_metrics_only(monkeypatch):
     r, _ = evaluate(monkeypatch, "KRX", {}, quote())
     assert r["status"] == "partial" and r["details"]["source"] == "kis"
     assert set(r["details"]["missing_metrics"]) == {"roe", "div"}
+
+
+def reconciled_quote(**attrs):
+    candle = pd.DataFrame({"Open": [1490], "High": [1510], "Low": [1450], "Close": [1500],
+                           "Volume": [30000]}, index=pd.to_datetime(["2026-12-24"]))
+    candle.attrs.update(source="kis_daily_raw", last_close_source="naver_krx_regular",
+                        last_close_session="2026-12-24", reported_close=1509, later_close=1509, evidence_id=42,
+                        krx_close_basis=valuation.KRX_CLOSE_BASIS)
+    candle.attrs.update(attrs)
+    member = dict(price_source="kis_daily_raw", close_source="naver_krx_regular",
+                  close_corrected=True, quote_evidence_id=42)
+    kis = dict(quote(), stck_oprc="1490", stck_hgpr="1510", stck_lwpr="1450",
+               stck_prpr="1509", per="12.58", pbr="1.21")
+    return member, encode_bars(candle), kis
+
+
+def test_recalculate_only_after_matching_undated_quote_to_verified_after_market_bar(monkeypatch):
+    member, bars, kis = reconciled_quote()
+    r, calls = evaluate(monkeypatch, "KRX", source("KRX"), kis, member, encoded=bars)
+    details = r["details"]
+    assert r["status"] == "available" and calls == ["0126Z0.KQ", "FHKST01010100"]
+    assert details["per"] == 1500 / 120 and details["pbr"] == 1500 / 1250
+    assert details["recalculated_metrics"] == ["per", "pbr"]
+    check = details["quote_checks"]["kis"]
+    assert check["price"] == 1500 and check["quoted_price"] == 1509 and check["quote_evidence_id"] == 42
+    assert check["reported"] == {"per": 12.58, "eps": 120, "pbr": 1.21, "bps": 1250,
+                                  "stck_oprc": 1490, "stck_hgpr": 1510, "stck_lwpr": 1450}
+    assert check["basis"] == "regular_close_recalculated" and not details["period_verified"]
+
+
+@pytest.mark.parametrize("attrs,change,raw", [
+    ({"source": "yahoo_chart"}, {}, {}), ({"last_close_error": "unverified"}, {}, {}),
+    ({"last_close_source": "kis_yahoo_agreement"}, {}, {}), ({"last_close_session": "2026-12-23"}, {}, {}),
+    ({"krx_close_basis": "earlier"}, {}, {}), ({"reported_close": None}, {}, {}),
+    ({"reported_close": 1508}, {}, {}), ({"later_close": 1508}, {}, {}),
+    ({"evidence_id": 41}, {}, {}), ({}, {"quote_evidence_id": None}, {}),
+    ({"evidence_id": True}, {"quote_evidence_id": 1}, {}),
+    ({}, {"close_corrected": False}, {}), ({}, {"close_error": "unknown"}, {}),
+    ({}, {"close_source": "missing"}, {}), ({}, {"price_source": "yahoo_chart"}, {}),
+    ({}, {}, {"stck_shrn_iscd": "005930"}), ({}, {}, {"acml_vol": "29999"}),
+    ({}, {}, {"temp_stop_yn": "Y"}), ({}, {}, {"stck_oprc": ""}),
+    ({}, {}, {"stck_hgpr": 1511}), ({}, {}, {"stck_lwpr": 1449}),
+    ({}, {}, {"stck_prpr": "1508"}), ({}, {}, {"stck_prpr": "nan"}),
+])
+def test_repricing_rejects_unproved_close_or_wrong_ohlcv(monkeypatch, attrs, change, raw):
+    member, bars, kis = reconciled_quote(**attrs)
+    r, _ = evaluate(monkeypatch, "KRX", source("KRX"), {**kis, **raw}, {**member, **change}, encoded=bars)
+    assert r["status"] == "partial"
+    assert r["details"]["quote_checks"]["kis"]["reason"] == "kis_dated_bar_mismatch"
+    assert "recalculated_metrics" not in r["details"]
+
+
+def test_quote_that_has_reverted_to_the_regular_close_requires_no_repricing(monkeypatch):
+    member, bars, _ = reconciled_quote()
+    r, _ = evaluate(monkeypatch, "KRX", source("KRX"), quote(), member, encoded=bars)
+    assert r["status"] == "available"
+    assert r["details"]["quote_checks"]["kis"]["basis"] == "matched_dated_close_and_volume"
+    assert "recalculated_metrics" not in r["details"]
+
+
+@pytest.mark.parametrize("bad", [{"eps": -120, "per": -12.58}, {"eps": "0"}, {"per": "12.50"}])
+def test_krx_uses_only_positive_denominators_confirmed_at_the_reported_price(monkeypatch, bad):
+    member, bars, kis = reconciled_quote()
+    r, _ = evaluate(monkeypatch, "KRX", source("KRX"), {**kis, **bad}, member, encoded=bars)
+    assert r["status"] == "partial" and r["details"]["missing_metrics"] == ["per"]
+    assert r["details"]["recalculated_metrics"] == ["pbr"]
+
+
+def test_krx_repricing_keeps_independent_observations(monkeypatch):
+    member, bars, kis = reconciled_quote()
+    r, _ = evaluate(monkeypatch, "KRX", dict(source("KRX"), trailingPE=14.1), kis, member, encoded=bars)
+    assert r["details"]["per"] == 14.1 and r["details"]["recalculated_metrics"] == ["pbr"]
+
+
+def test_multiple_basis_changes_only_the_korean_cohort(monkeypatch):
+    before = {market: policy(market)[0] for market in ("KRX", "US")}
+    monkeypatch.setattr(valuation, "KRX_MULTIPLES", "prospective")
+    assert policy("KRX")[0] != before["KRX"] and policy("US")[0] == before["US"]

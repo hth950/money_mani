@@ -79,6 +79,7 @@ def policy(market):
     if market == "KRX":
         spec["turnover"] = "dated_krx_or_verified_kis_reported_krw_v2"
         spec["regular_close"] = KRX_CLOSE_BASIS
+        spec["krx_multiples"] = swing_valuation.KRX_MULTIPLES
     version = RULES + "-" + hashlib.sha256(store.dumps(spec).encode()).hexdigest()[:16]
     return version, spec, comparator
 
@@ -107,9 +108,14 @@ def plain(obj):
 
 def encode_bars(frame):
     bars = frame.tail(265)
-    return {"days": bars.index.strftime("%Y-%m-%d").tolist(),
-            "data": plain(bars[list(COLUMNS)].to_numpy(dtype=float).tolist()),
-            "actions": swing_indicators.action_evidence(bars)}
+    payload = {"days": bars.index.strftime("%Y-%m-%d").tolist(),
+               "data": plain(bars[list(COLUMNS)].to_numpy(dtype=float).tolist()),
+               "actions": swing_indicators.action_evidence(bars)}
+    if (frame.attrs.get("source") == "kis_daily_raw" and frame.attrs.get("reported_close") is not None
+            and frame.attrs.get("last_close_source") == "naver_krx_regular" and not frame.attrs.get("last_close_error")):
+        payload["krx_closes"] = plain({key: frame.attrs.get(key) for key in (
+            "evidence_id", "krx_close_basis", "last_close_session", "reported_close", "later_close")})
+    return payload
 
 
 def decode_bars(payload):

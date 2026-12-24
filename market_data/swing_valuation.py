@@ -7,9 +7,10 @@ from zoneinfo import ZoneInfo
 
 from market_data.calendar import completed_sessions, session_times
 from market_data.swing_master import stamp, symbol
-from market_data.swing_prices import ZONES, kis_quote
+from market_data.swing_prices import KRX_CLOSE_BASIS, ZONES, kis_quote
 
 VERSION = "listing_quote_v1"
+KRX_MULTIPLES = "krx_regular_multiples_v1"
 EXCHANGES = {
     "KOSPI": ("KSC",),
     "KOSDAQ": ("KOE",),
@@ -77,31 +78,64 @@ def _yahoo(market, ticker, board, session, close, clock):
                       "sector": info.get("sector"), "dividend_basis": basis}
 
 
-def _kis(ticker, close, volume, clock):
-    # FHKST01010100 has no session date. Require the exact symbol, price AND
-    # volume of the dated daily bar, then independently check the two ratios.
+def _after_market_match(member, bars, quote, price):
+    """Only identify the raw KIS print already reconciled to both Naver prices."""
+    pair = bars.get("krx_closes")
+    evidence = member.get("quote_evidence_id")
+    if (not isinstance(pair, dict) or type(evidence) is not int or evidence <= 0
+            or type(pair.get("evidence_id")) is not int
+            or pair.get("evidence_id") != evidence or member.get("price_source") != "kis_daily_raw"
+            or member.get("close_source") != "naver_krx_regular" or member.get("close_corrected") is not True
+            or member.get("close_error") or pair.get("krx_close_basis") != KRX_CLOSE_BASIS
+            or pair.get("last_close_session") != member["as_of_session"]
+            or price is None or price <= 0 or price != _number(pair.get("reported_close"))
+            or price != _number(pair.get("later_close"))):
+        return False
+    # Volume alone cannot establish the session of this undated quote.
+    candle = bars["data"][-1]
+    if len(candle) != 5:
+        return False
+    for field, value in zip(("stck_oprc", "stck_hgpr", "stck_lwpr"), candle[:3]):
+        actual = _number(quote.get(field))
+        if actual is None or actual <= 0 or actual != _number(value):
+            return False
+    return True
+
+
+def _kis(member, bars, close, volume, clock):
+    # FHKST01010100 has no session date. Bind the quote to the dated daily bar.
+    ticker = member["ticker"]
     data = kis_quote(
         "/uapi/domestic-stock/v1/quotations/inquire-price", "FHKST01010100",
         {"FID_COND_MRKT_DIV_CODE": "J", "FID_INPUT_ISCD": ticker},
     )["output"]
+    price = _number(data.get("stck_prpr"))
+    reprice = price != close
     if (
-        data.get("stck_shrn_iscd") != ticker or _number(data.get("stck_prpr")) != close
+        data.get("stck_shrn_iscd") != ticker
         or _number(data.get("acml_vol")) != volume or volume <= 0 or data.get("temp_stop_yn") != "N"
+        or (reprice and not _after_market_match(member, bars, data, price))
     ):
         return {}, {"status": "invalid", "reason": "kis_dated_bar_mismatch"}
-    values, checks = {}, {}
+    values, checks, inputs = {}, {}, {}
+    if reprice:
+        inputs.update({key: _number(data[key]) for key in ("stck_oprc", "stck_hgpr", "stck_lwpr")})
     for name, denominator in (("per", "eps"), ("pbr", "bps")):
         ratio, divisor = _number(data.get(name)), _number(data.get(denominator))
+        inputs.update({name: ratio, denominator: divisor})
         if ratio is None or ratio <= 0 or divisor is None or divisor <= 0:
             checks[name] = "missing_or_nonpositive"
-        elif abs(close / divisor - ratio) > 0.011:
+        elif abs(price / divisor - ratio) > 0.011 or not math.isfinite(close / divisor):
             checks[name] = "ratio_mismatch"
         else:
             checks[name] = "verified"
-            values[name] = ratio
+            # Never carry the after-market multiple into a regular-close valuation.
+            values[name] = close / divisor if reprice else ratio
     return values, {
         "status": "available" if len(values) == 2 else "partial" if values else "missing",
-        "checks": checks, "basis": "matched_dated_close_and_volume", "price": close, "shares": volume,
+        "checks": checks, "basis": "regular_close_recalculated" if reprice else "matched_dated_close_and_volume",
+        "price": close, "shares": volume, "quoted_price": price, "reported": inputs,
+        "quote_evidence_id": member.get("quote_evidence_id"),
         "observed_at": stamp(clock()), "time_precision": "observation_only",
     }
 
@@ -133,7 +167,7 @@ def snapshot(collector, market, member, bars, clock):
     providers = dict.fromkeys(values, "yfinance")
     sources = {"yfinance": yahoo}
     if market == "KRX" and not {"per", "pbr"} <= values.keys():
-        fallback, sources["kis"] = _attempt(lambda: _kis(ticker, close, volume, clock), clock)
+        fallback, sources["kis"] = _attempt(lambda: _kis(member, bars, close, volume, clock), clock)
         for key, value in fallback.items():
             if key not in values:
                 providers[key] = "kis"
@@ -145,6 +179,8 @@ def snapshot(collector, market, member, bars, clock):
         "quote_checks": sources, "observed_at": stamp(clock()), "period_verified": False,
         "roe_unit": "ratio", "dividend_unit": "percentage_points", "dividend_basis": yahoo.get("dividend_basis"),
     }
+    if sources.get("kis", {}).get("basis") == "regular_close_recalculated":
+        provenance["recalculated_metrics"] = [k for k, provider in providers.items() if provider == "kis"]
     result = collector.score_observed(market, ticker, values, yahoo.get("sector"), provenance)
     result["details"].update(provenance)
     if not values:

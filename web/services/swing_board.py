@@ -190,6 +190,7 @@ def _quality(db, run, details, jobs, *, owner=False):
                    json_array_length(m.features_json,'$.indicator_history.splits') indicator_splits,
                    json_extract(d.risk_json,'$.status') risk_status,
                    json_extract(m.features_json,'$.fundamental.status') fundamental_status,
+                   json_array_length(m.features_json,'$.fundamental.details.recalculated_metrics') recalculated_metrics,
                    json_extract(m.features_json,'$.filings.status') filing_status,
                    json_extract(m.features_json,'$.as_filed.status') financial_status,
                    COALESCE(json_extract(m.features_json,'$.as_filed.as_filed.available_at'),
@@ -225,6 +226,7 @@ def _quality(db, run, details, jobs, *, owner=False):
                 coverage["proxy"] += row["liquidity_method"] == "close_times_shares_proxy"
                 coverage["regular_close"] += bool(row["close_source"])
                 coverage["corrected_close"] += bool(row["close_corrected"])
+                coverage["recalculated_multiples"] += bool(row["recalculated_metrics"])
                 coverage["indicator_history"] += bool(row["indicator_from"])
                 coverage["rebased"] += bool(row["indicator_splits"])
                 coverage["trimmed"] += bool(row["indicator_trimmed"])

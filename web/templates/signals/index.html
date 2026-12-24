@@ -104,6 +104,7 @@
       {% if m.market == 'KRX' and q.eligible %}
         <div><dt>정규장 종가 확인</dt><dd>{{ q.coverage.get('regular_close',0) }} / {{ q.eligible }}</dd></div>
         <div><dt>장후 가격과 종가 구분</dt><dd>{{ q.coverage.get('corrected_close',0) }}종목</dd></div>
+        <div><dt>정규장 종가로 PER 또는 PBR 재계산</dt><dd>{{ q.coverage.get('recalculated_multiples',0) }}종목</dd></div>
       {% endif %}
       <div><dt>목록 내 가격 누락·무효</dt><dd>{{ pct(q.missing_pct, False) }}</dd></div>
       {% if q.price_evidence %}
@@ -192,6 +193,7 @@
         {% if row.indicator_splits %}<small>분할·병합 {{ row.indicator_splits }}건 반영</small>{% endif %}
         {% if row.indicator_trimmed %}<small>장기 지표는 {{ row.indicator_from }}부터 계산</small>{% endif %}
         {% if row.close_corrected %}<small>정규장 종가 사용 · 네이버와 Yahoo 일치</small>{% endif %}
+        {% if row.recalculated_metrics %}<small>검증한 주당 지표와 정규장 종가로 투자 배수 {{ row.recalculated_metrics }}개 재계산</small>{% endif %}
         {% if row.close_error %}<small>{{ reason(row.close_error) }}</small>{% endif %}
         {% if row.security_url %}<small><a href="{{ row.security_url }}" target="_blank" rel="noopener noreferrer">SEC 주식 종류 확인 ↗</a></small>{% endif %}</span>
         <span>{{ row.explanation }}{% if row.reason %}<small>{{ reason(row.reason) }}</small>{% endif %}</span></div>{% endfor %}

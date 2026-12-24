@@ -174,6 +174,7 @@ def test_krx_board_explains_use_of_regular_close(board_db, monkeypatch):
 
     def save(market, day, version, data, *args, **kwargs):
         data["members"][0].update(close_source="naver_krx_regular", close_corrected=True,
+                                  fundamental={"status": "partial", "details": {"recalculated_metrics": ["pbr"]}},
                                   krx_history_checks={"2026-01-02": {"kind": "cash"},
                                                       "2026-03-27": {"kind": "prior_close"}})
         return original(market, day, version, data, *args, **kwargs)
@@ -184,6 +185,8 @@ def test_krx_board_explains_use_of_regular_close(board_db, monkeypatch):
     assert "정규장 종가 확인</dt><dd>1 / 1" in html
     assert "정규장 종가 사용 · 네이버와 Yahoo 일치" in html
     assert html.count("장후 가격과 종가 구분") == 1
+    assert "정규장 종가로 PER 또는 PBR 재계산</dt><dd>1종목" in html
+    assert "정규장 종가로 투자 배수 1개 재계산" in html
     assert "장기 지표용 과거 현금배당 확인</dt><dd>1건" in html
     assert "전일 가격이 반복된 시세 대조</dt><dd>1건" in html
 
