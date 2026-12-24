@@ -13,7 +13,7 @@ import zlib
 import pandas as pd
 
 from llm.client import openrouter_model
-from market_data import swing_security, swing_universe, swing_us_turnover, swing_valuation
+from market_data import swing_indicators, swing_security, swing_universe, swing_us_turnover, swing_valuation
 from market_data.calendar import completed_sessions, session_times
 from market_data.swing_master import get
 from market_data.selection_shadow_sources import ShadowSources
@@ -63,6 +63,7 @@ def policy(market):
         "consensus_threshold": CONSENSUS_THRESHOLD, "market": market,
         "comparator": catalog[-1] if catalog else None,
         "portfolio_risk": swing_exposure.VERSION, "risk": load_entry_risk_config(),
+        "indicator_history": swing_indicators.VERSION,
         "price_coverage": "weekly_and_daily_v1",
         "security_type": swing_security.VERSION if market == "US" else "kis_master",
         "provider": cfg.get("provider", "openrouter"),
@@ -103,9 +104,10 @@ def plain(obj):
 
 
 def encode_bars(frame):
-    bars = frame.loc[:, list(COLUMNS)].tail(265)
+    bars = frame.tail(265)
     return {"days": bars.index.strftime("%Y-%m-%d").tolist(),
-            "data": plain(bars.to_numpy(dtype=float).tolist())}
+            "data": plain(bars[list(COLUMNS)].to_numpy(dtype=float).tolist()),
+            "actions": swing_indicators.action_evidence(bars)}
 
 
 def decode_bars(payload):

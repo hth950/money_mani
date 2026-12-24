@@ -10,7 +10,7 @@ from zoneinfo import ZoneInfo
 
 import pandas as pd
 
-from market_data import swing_universe as universe
+from market_data import swing_indicators, swing_universe as universe
 from market_data.calendar import completed_sessions, schedule, session_times
 from market_data.swing_master import continuous_listing, get
 from market_data.swing_prices import ZONES
@@ -83,7 +83,7 @@ def valuation_session(market, now):
     return today if times and now >= times[0] else completed_sessions(market, now, 1)[0]
 
 
-def live_bar(market, ticker, board, opening, now):
+def live_bar(market, ticker, board, opening, now, *, clock=None):
     """Use the publisher's exchange timestamp. Never date an old trade at retrieval time."""
     code = ticker
     if market == "KRX":
@@ -93,8 +93,13 @@ def live_bar(market, ticker, board, opening, now):
     }, headers={"User-Agent": "Mozilla/5.0"}).json()["chart"]["result"][0]
     meta = body["meta"]
     observed = datetime.fromtimestamp(int(meta["regularMarketTime"]), tz=timezone.utc)
+    # A trade can occur while the daily and intraday requests are in flight.
+    # Use receipt as the time ceiling, never as the timestamp of the trade.
+    received = clock() if clock is not None else now
+    session = session_times(market, opening.astimezone(ZoneInfo(ZONES[market])).date())
     if (meta.get("symbol", "").upper() != code or meta.get("exchangeTimezoneName") != ZONES[market]
-            or not opening <= observed <= now or now - observed > timedelta(minutes=20)
+            or not session or session[0] != opening or not opening <= now <= received < session[1]
+            or not opening <= observed <= received or received - observed > timedelta(minutes=20)
             or body.get("events", {}).get("splits")):
         raise ValueError("unverified_intraday_price")
     quote = body["indicators"]["quote"][0]
@@ -115,7 +120,7 @@ def live_bar(market, ticker, board, opening, now):
     return values, observed
 
 
-def _bars(market, session, row, item, now, fetch, live):
+def _bars(market, session, row, item, now, fetch, live=None, *, clock=None):
     if not item or item.get("halted"):
         raise ValueError("instrument_unavailable")
     if not row["entry_date"] or row["entry_date"] > session:
@@ -140,25 +145,36 @@ def _bars(market, session, row, item, now, fetch, live):
         raise ValueError("unverified_issuer_history")
     df = frame.copy()
     df.index = pd.to_datetime(df.index.astype(str).str[:10])
-    df = df.loc[df.index <= pd.Timestamp(end), ["Open", "High", "Low", "Close", "Volume"]].sort_index()
+    df = df.loc[df.index <= pd.Timestamp(end)].sort_index()
     if not df.index.is_unique:
         raise ValueError("duplicate_daily_bars")
     if item.get("history_from"):
         df = df.loc[item["history_from"]:]
     source = df.attrs.get("source", "verified_daily")
+    # The entry basis was verified above. Only correct earlier history for indicators.
+    df, basis = swing_indicators.for_indicators(df, swing_indicators.action_evidence(df), sessions)
+    if basis["trimmed"] and basis["from"] > row["entry_date"]:
+        raise ValueError("unverified_holding_period")
     price_at = session_times(market, end)[1]
     if opening <= now < closing:
-        daily, price_at = live(market, row["ticker"], item["board"], opening, now)
+        args = (market, row["ticker"], item["board"], opening, now)
+        daily, price_at = live(*args) if live else live_bar(*args, clock=clock)
+        if clock is not None:
+            now = clock()
+            if not opening <= price_at <= now < closing or now - price_at > timedelta(minutes=20):
+                raise ValueError("unverified_intraday_price")
         if not 1/1.8 < daily["Open"] / df.Close.iloc[-1] < 1.8:
             raise ValueError("unverified_price_discontinuity")
         df.loc[pd.Timestamp(session)] = daily
         source = "yahoo_regular"
     quote = {"price": float(df.Close.iloc[-1]), "source": source, "price_at": store.iso(price_at),
              "is_delayed": source != "yahoo_regular" or now - price_at > timedelta(minutes=1)}
+    if basis["splits"] or basis["trimmed"]:
+        quote["indicator_history"] = basis
     return df, quote
 
 
-def _evaluate(row, item, session, sell, now, scorer, fetch, live):
+def _evaluate(row, item, session, sell, now, scorer, fetch, live=None, *, clock=None):
     market, code = row["market"], row["ticker"]
     details = {"board": (item or {}).get("board"), "sell_consensus": sell}
     warning = ""
@@ -167,7 +183,7 @@ def _evaluate(row, item, session, sell, now, scorer, fetch, live):
         entry = row["entry_price"]
         if not math.isfinite(entry) or entry <= 0:
             raise ValueError("missing_entry_price")
-        df, quote = _bars(market, session, row, item, now, fetch, live)
+        df, quote = _bars(market, session, row, item, now, fetch, live, clock=clock)
         details.update(quote=quote, pnl_pct=100 * (quote["price"] / entry - 1))
         result = scorer.evaluate(code, market, entry, row["entry_date"], df, session_date=session)
         details["exit"] = plain(result)
@@ -240,7 +256,7 @@ def mark_paper_positions(paper, source, *, clock=utc_now):
     for row, item, session, sell in jobs:
         try:
             action, details = _evaluate(row, item, session, sell, clock(), scorer,
-                                         universe.fetch_history, live_bar)
+                                         universe.fetch_history, clock=clock)
             current = _record(row, item, session, clock(), action, details, paper, source)
             if not current or not details.get("error"):
                 continue
@@ -268,7 +284,7 @@ def refresh(market, session, *, clock=utc_now, fetch=None, live=None, send=None)
         key = (item or {}).get("instrument_id")
         try:
             decision, details = _evaluate(row, item, session, key in sells, clock(), scorer,
-                                          fetch or universe.fetch_history, live or live_bar)
+                                          fetch or universe.fetch_history, live, clock=clock)
             stamp = clock()
             if not _record(row, item, session, stamp, decision, details, paper):
                 continue

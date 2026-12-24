@@ -1,6 +1,7 @@
 """Point-in-time material filing evidence, independent of news direction."""
 from __future__ import annotations
 
+from collections import Counter
 from datetime import datetime, timedelta
 import re
 
@@ -75,13 +76,28 @@ def check(market, session, *, clock=inputs.utc_now, send=None):
         entities = {t: resolve_instrument(db, market, t, clock()) for t in tickers}
     source = ShadowSources()
     available = new_count = alerts = 0
+    etfs = partial = 0
+    issues = Counter()
     try:
         for ticker, item in sorted(entities.items()):
-            if not item or clock() >= closing:
+            # The company feed only covers SEC_FORMS. Fund filings require a
+            # different identifier and form set. Retain the full monitored count.
+            if market == "US" and item and item.get("kind") == "etf":
+                etfs += 1
+                continue
+            if not item:
+                issues["listing_unresolved"] += 1
+                continue
+            if clock() >= closing:
+                issues["after_close"] += 1
                 continue
             data = inputs.disclosure(source, market, ticker, clock, issuer_id=item.get("issuer_id"))
-            if data.get("status") in ("available", "partial"):
+            if data.get("status") == "available":
                 available += 1
+            else:
+                partial += data.get("status") == "partial"
+                reason = (data.get("details") or {}).get("reason")
+                issues[reason or data.get("status") or "missing"] += 1
             for number, when, precision, url, description in record(market, ticker, item["instrument_id"], data):
                 new_count += 1
                 now = clock()
@@ -95,5 +111,9 @@ def check(market, session, *, clock=inputs.utc_now, send=None):
                     alerts += 1
     finally:
         source.close()
-    return {"total": len(tickers), "available": available, "new": new_count, "sent": alerts,
-            "status": "available" if available == len(tickers) else "partial" if available else "missing"}
+    applicable = len(tickers) - etfs
+    return {"total": len(tickers), "applicable": applicable, "etf_excluded": etfs,
+            "available": available, "partial": partial, "issues": dict(issues),
+            "new": new_count, "sent": alerts,
+            "status": ("not_applicable" if not applicable else "available" if available == applicable
+                       else "partial" if available or partial else "missing")}

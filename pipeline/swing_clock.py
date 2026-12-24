@@ -54,11 +54,26 @@ def due(market: str, group: str, now: datetime):
     return None
 
 
+def _retryable_krx_failure(row):
+    """Only retry interrupted transport. A failed data check is conclusive for this slot."""
+    if row["state"] != "error" or not row["finished_at"]:
+        return False
+    try:
+        result = json.loads(row["result_json"] or "{}")
+        sources = result.get("ranking_sources", {})
+        reasons = {s.get("rejected", {}).get("kis_krx_turnover") for s in sources.values()}
+    except (TypeError, ValueError, AttributeError):
+        return False
+    # HTTPError is the undifferentiated code on older workers. New workers
+    # never shorten the backoff on 4xx responses or an explicit Retry-After.
+    return bool(reasons) and reasons <= {"HTTPError", "provider_5xx", "provider_connection_failed"}
+
+
 def _claim(market, day, phase, now):
     with get_db() as db:
         store.ensure_schema(db)
         db.execute("BEGIN IMMEDIATE")
-        row = db.execute("""SELECT state,claimed_at,finished_at,attempts FROM swing_jobs
+        row = db.execute("""SELECT state,claimed_at,finished_at,attempts,result_json FROM swing_jobs
             WHERE market=? AND session_date=? AND phase=?""", (market, day, phase)).fetchone()
         if row:
             evening = market == "KRX" and phase == "turnover:evening"
@@ -71,10 +86,12 @@ def _claim(market, day, phase, now):
             if phase not in ("prepare", "prepare:amounts", "freeze", "turnover", "turnover:evening", "settle"):
                 return False
             if evening:
-                # At most five half-hour slots on a regular day. Count from
-                # the start of the claimed minute to avoid drift from network latency.
+                # Publication delays keep the half-hour cadence. The alternate
+                # source runs only in the last half hour before midnight.
                 since = datetime.fromisoformat(row["claimed_at"]).replace(second=0, microsecond=0)
                 ttl = 30
+                if since >= datetime.fromisoformat(day + "T23:30:00+09:00") and _retryable_krx_failure(row):
+                    since, ttl = datetime.fromisoformat(row["finished_at"]), 7
             elif row["state"] == "error":
                 since = datetime.fromisoformat(row["finished_at"] or row["claimed_at"])
                 ttl = 1 if phase == "freeze" else 5

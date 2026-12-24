@@ -105,6 +105,51 @@ def test_new_board_links_only_active_evidence_and_never_sends_twice(board_db, mo
     assert "매수" not in notices[0]
 
 
+@pytest.mark.parametrize("legacy", [False, True])
+def test_frozen_board_distinguishes_share_basis_and_legacy_records(board_db, monkeypatch, legacy):
+    assess = swing_session.assess
+
+    def with_history(*args, **kwargs):
+        members, ranks = assess(*args, **kwargs)
+        for m in members:
+            info = m["indicator_history"]
+            if legacy:
+                del m["indicator_history"]
+            elif m["ticker"] == "NVDA":
+                info["splits"] = [{"date": "2026-07-02", "factor": 4}]
+            else:
+                info.update({"from": "2026-06-17", "trimmed": 3})
+        return members, ranks
+
+    monkeypatch.setattr(swing_session, "assess", with_history)
+    seed_market("US", {"NVDA": .18, "AMD": -.02}, monkeypatch)
+    html = TestClient(app_for_test("owner")).get("/signals").text
+    if legacy:
+        assert "주식 수 환산 기록이 없는 회차" in html and "분할·병합 1건 반영" not in html
+    else:
+        assert "분할·병합을 반영한 종목 1개" in html and "과거 자료 일부를 제외한 종목 1개" in html
+        assert "분할·병합 1건 반영" in html and "장기 지표는 2026-06-17부터 계산" in html
+
+
+def test_company_filing_coverage_does_not_disclose_held_instrument_types(board_db, monkeypatch):
+    from web.services import swing_store
+
+    now = datetime(2026, 12, 24, 15, tzinfo=timezone.utc)
+    result = dict(status="partial", available=2, applicable=3, total=4, etf_excluded=1,
+                  issues={"no_sec_cik": 1})
+    with connection.get_db() as db:
+        db.execute("""INSERT INTO swing_jobs (market,session_date,phase,claimed_at,state,result_json)
+            VALUES('US',?,'filings:10',?,'done',?)""", (DAY, now.isoformat(), swing_store.dumps(result)))
+    original = swing_board.board
+    monkeypatch.setattr(swing_board, "board", lambda **kw: original(now=now, **kw))
+    html = TestClient(app_for_test("owner")).get("/signals").text
+    assert "기업 공시 확인 2 / 3" in html and "ETF 1개는 기업 공시 대상 밖" in html
+    assert "SEC 발행사 번호 없음 1개" in html
+    guest = TestClient(app_for_test("viewer"))
+    assert "ETF 1개는 기업 공시 대상 밖" not in guest.get("/signals").text
+    assert guest.get("/api/swing").json()["markets"][1]["jobs"]["filings:10"]["result"] == {"status": "partial"}
+
+
 def test_owner_sees_per_instrument_sensitivity_table(board_db, monkeypatch):
     base = swing_board.validation("US")
     row = {"ticker": "GOLD (2026-02-03)", "passed": False, "days": {"basket": 58},

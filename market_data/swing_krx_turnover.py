@@ -4,6 +4,7 @@ from __future__ import annotations
 from datetime import timedelta
 import json
 import sqlite3
+import time
 
 from market_data.calendar import KST, completed_sessions, session_times
 from market_data.swing_master import stamp, symbol, utc_now
@@ -17,8 +18,17 @@ MAX_SPLITS = 16
 SOURCE = "kis_krx_dated_turnover"
 
 
+def _paced(request, *args):
+    """Space the two full-board checks like the US bulk turnover confirmation."""
+    started = time.monotonic()
+    result = request(*args)
+    time.sleep(max(0., 1.05 - (time.monotonic() - started)))
+    return result
+
+
 def _fetch(board, low, high):
-    return kis_quote(
+    return _paced(
+        kis_quote,
         "/uapi/domestic-stock/v1/quotations/volume-rank", "FHPST01710000",
         {"FID_COND_MRKT_DIV_CODE": "J", "FID_COND_SCR_DIV_CODE": "20171",
          "FID_INPUT_ISCD": MARKETS[board], "FID_DIV_CLS_CODE": "0",
@@ -92,7 +102,7 @@ def _leaders(board):
 
 
 def _check_bar(row, day, board):
-    frame = _kis_history("KRX", row["ticker"], day, day, board)
+    frame = _paced(_kis_history, "KRX", row["ticker"], day, day, board)
     if len(frame) != 1 or frame.index[0].strftime("%Y-%m-%d") != day:
         raise ValueError("KRX ranking day mismatch")
     bar = frame.iloc[0]

@@ -180,6 +180,9 @@ def _quality(db, run, details, jobs, *, owner=False):
                    json_extract(m.features_json,'$.security_proof.status') security_status,
                    json_extract(m.features_json,'$.security_proof.url') security_url,
                    json_extract(m.features_json,'$.comparison.status') comparison_status,
+                   json_extract(m.features_json,'$.indicator_history.from') indicator_from,
+                   json_extract(m.features_json,'$.indicator_history.trimmed') indicator_trimmed,
+                   json_array_length(m.features_json,'$.indicator_history.splits') indicator_splits,
                    json_extract(d.risk_json,'$.status') risk_status,
                    json_extract(m.features_json,'$.fundamental.status') fundamental_status,
                    json_extract(m.features_json,'$.filings.status') filing_status,
@@ -209,6 +212,9 @@ def _quality(db, run, details, jobs, *, owner=False):
                 coverage["comparable"] += row["financial_status"] == "comparable"
                 coverage["annual_match"] += row["amounts_match"] == 1
                 coverage["proxy"] += row["liquidity_method"] == "close_times_shares_proxy"
+                coverage["indicator_history"] += bool(row["indicator_from"])
+                coverage["rebased"] += bool(row["indicator_splits"])
+                coverage["trimmed"] += bool(row["indicator_trimmed"])
             elif row["action"] == "UNAVAILABLE":
                 missing[row["reason"] or "unknown"] += 1
     if not run and jobs.get("news"):
@@ -293,7 +299,7 @@ def board(*, now=None, owner=False):
             rows = store.observations(db, run["id"], owner=owner) if is_current else []
             if not owner:
                 for phase, job in jobs.items():
-                    if phase.startswith("holdings:"):
+                    if phase.startswith(("holdings:", "filings:")):
                         job["result"] = {"status": job["result"].get("status", job["state"])}
             if rows:
                 from pipeline.swing_news import session_window

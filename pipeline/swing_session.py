@@ -9,6 +9,7 @@ import math
 
 import pandas as pd
 
+from market_data import swing_indicators
 from market_data.calendar import completed_sessions
 from pipeline import swing_exposure, swing_inputs as inputs, swing_news
 from pipeline.swing_controls import paused
@@ -145,7 +146,8 @@ def _validate(member, frame, sessions, cutoff):
 
 def assess(data, news, market, cutoff, comparator, positions, scorer):
     members = data.get("members", [])
-    sessions = completed_sessions(market, cutoff, 60)
+    history = completed_sessions(market, cutoff, 265)
+    sessions = history[-60:]
     frames, funds = {}, {}
     macro_input = swing_exposure.mapping(data.get("macro"))
     latest_us = completed_sessions("US", cutoff, 1)[0]
@@ -160,7 +162,11 @@ def assess(data, news, market, cutoff, comparator, positions, scorer):
         try:
             frame = inputs.decode_bars(data["prices"][t])
             problem = _validate(m, frame, sessions, cutoff)
-        except (KeyError, ValueError, TypeError, IndexError):
+            if not problem:
+                frame, m["indicator_history"] = swing_indicators.for_indicators(
+                    frame, data["prices"][t]["actions"], history,
+                )
+        except (KeyError, ValueError, TypeError, IndexError, AttributeError, OverflowError):
             problem = "invalid_price"
         if problem:
             m.update(eligible=False, reason=problem)

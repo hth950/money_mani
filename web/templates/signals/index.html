@@ -121,6 +121,11 @@
       <div><dt>모델 호출 / 비용</dt><dd>{{ n.model_calls|default('—') }}회 · {% if n.cost_usd is number %}${{ '%.5f'|format(n.cost_usd) }}{% if n.usage_reported_calls < n.model_calls %} (일부){% endif %}{% else %}미보고{% endif %}</dd></div>
     </dl>
     {% if q.price_reason %}<p class="s-note">{% for code in q.price_reason.split(',') %}{{ reason(code) }}{% if not loop.last %} · {% endif %}{% endfor %}</p>{% endif %}
+    {% if q.eligible and q.coverage.get('indicator_history',0) < q.eligible %}
+      <p class="s-note">장기 지표의 주식 수 환산 기록이 없는 회차입니다. 과거 분할·병합이 기술 지표와 위험 점수에 영향을 줄 수 있습니다.</p>
+    {% elif q.eligible %}
+      <p class="s-caption">장기 지표 계산 시 분할·병합을 반영한 종목 {{ q.coverage.rebased }}개 · 과거 자료 일부를 제외한 종목 {{ q.coverage.trimmed }}개</p>
+    {% endif %}
     {% if n.reason %}<p class="s-note">{{ reason(n.reason) }}</p>{% endif %}
     {% if q.filing_reason %}<p class="s-note">{{ 'DART' if m.market == 'KRX' else 'SEC' }} · {{ reason(q.filing_reason) }}</p>{% endif %}
     {% if current_user.role == 'owner' and q.article_review %}{% include 'signals/_articles.html' %}{% endif %}
@@ -169,13 +174,21 @@
     <details class="s-more">
       <summary>평가한 전체 종목 {{ q.total }}개</summary>
       {% for row in q.members %}<div class="s-mini-row"><span>{{ row.name }} <small>{{ row.ticker }}</small>
+        {% if row.indicator_splits %}<small>분할·병합 {{ row.indicator_splits }}건 반영</small>{% endif %}
+        {% if row.indicator_trimmed %}<small>장기 지표는 {{ row.indicator_from }}부터 계산</small>{% endif %}
         {% if row.security_url %}<small><a href="{{ row.security_url }}" target="_blank" rel="noopener noreferrer">SEC 주식 종류 확인 ↗</a></small>{% endif %}</span>
         <span>{{ row.explanation }}{% if row.reason %}<small>{{ reason(row.reason) }}</small>{% endif %}</span></div>{% endfor %}
     </details>
     {% endif %}
     {% if m.jobs %}
     <details class="s-more"><summary>{{ m.session }} 작업 기록</summary>
-      {% for phase,job in m.jobs.items() %}<p>{{ reason(phase.split(':')[0]) }} · {{ job.time }}{% if job.attempts > 1 %} · {{ job.attempts }}회 시도{% endif %} · {{ reason(job.result.get('status',job.state)) }}{% if job.result.reason %} · {{ reason(job.result.reason) }}{% endif %}</p>{% endfor %}
+      {% for phase,job in m.jobs.items() %}<p>{{ reason(phase.split(':')[0]) }} · {{ job.time }}{% if job.attempts > 1 %} · {{ job.attempts }}회 시도{% endif %} · {{ reason(job.result.get('status',job.state)) }}{% if job.result.reason %} · {{ reason(job.result.reason) }}{% endif %}
+        {% if phase.startswith('filings:') and current_user.role == 'owner' and job.result.available is number %}
+          <small>기업 공시 확인 {{ job.result.available }} / {{ job.result.get('applicable', job.result.total) }}
+          {% if job.result.etf_excluded %} · ETF {{ job.result.etf_excluded }}개는 기업 공시 대상 밖{% endif %}
+          {% for why, count in job.result.get('issues',{}).items() %} · {{ reason(why) }} {{ count }}개{% endfor %}</small>
+        {% endif %}
+      </p>{% endfor %}
     </details>
     {% endif %}
   </section>

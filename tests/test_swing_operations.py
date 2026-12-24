@@ -138,6 +138,64 @@ def test_intraday_requires_fresh_regular_session_timestamp(monkeypatch):
         holdings.live_bar("US", "LMT", "NASDAQ", stamp("2026-12-24T14:30Z"), now)
 
 
+@pytest.mark.parametrize("trade,received,valid", [
+    ("14:40:02", "14:40:03", True), ("14:40:04", "14:40:03", False),
+    ("14:40:02", "15:00:03", False), ("17:59:59", "18:00:00", False),
+])
+def test_intraday_mark_is_bounded_by_receipt_and_early_close(monkeypatch, trade, received, valid):
+    opening = stamp(DAY + "T14:30Z")
+    transaction = stamp(DAY + "T" + trade + "Z")
+    clock = lambda: stamp(DAY + "T" + received + "Z")
+    args = ("US", "LMT", "NASDAQ", opening, stamp(DAY + "T14:40Z"))
+    payload = {"meta": {"symbol": "LMT", "regularMarketTime": int(transaction.timestamp()),
+                        "exchangeTimezoneName": "America/New_York", "regularMarketPrice": 102.,
+                        "regularMarketVolume": 5000},
+               "timestamp": [int(opening.timestamp())],
+               "indicators": {"quote": [{"open": [100.], "low": [99.], "high": [104.]}]}}
+
+    class Response:
+        def json(self):
+            return {"chart": {"result": [payload]}}
+
+    monkeypatch.setattr(holdings, "get", lambda *a, **kw: Response())
+    if not valid:
+        with pytest.raises(ValueError, match="unverified_intraday_price"):
+            holdings.live_bar(*args, clock=clock)
+    else:
+        quote, at = holdings.live_bar(*args, clock=clock)
+        assert quote["Close"] == 102 and at == transaction and at < clock()
+
+
+@pytest.mark.parametrize("state,expected", [
+    ("available", "available"), ("partial", "partial"), ("missing", "missing"),
+])
+def test_company_filing_coverage_keeps_etfs_and_partial_responses_separate(ledger, monkeypatch, state, expected):
+    now = stamp("2026-12-24T14:40Z")
+    with connection.get_db() as db:
+        db.execute("""INSERT INTO swing_listing_history
+            VALUES('US','VOO','2026-11-01T00:00:00.000000+00:00',NULL,'USVOO',?)""",
+            (json.dumps(dict(ticker="VOO", board="NYSE", kind="etf", instrument_id="USVOO")),))
+    seen = []
+
+    def feed(source, market, ticker, clock, **kwargs):
+        seen.append(ticker)
+        return dict(status=state, provider="sec", observed_at=clock().isoformat(),
+                    details={"events": [], "reason": "no_sec_cik" if state == "missing" else None})
+
+    monkeypatch.setattr(swing_disclosures.inputs, "disclosure", feed)
+    monkeypatch.setattr(swing_disclosures.inputs, "watchlist", lambda m: ["LMT", "VOO"])
+    result = swing_disclosures.check("US", DAY, clock=lambda: now)
+    assert seen == ["LMT"] and result["status"] == expected
+    assert result["total"] == 2 and result["etf_excluded"] == result["applicable"] == 1
+    assert result["available"] == (state == "available") and result["partial"] == (state == "partial")
+    assert sum(result["issues"].values()) == (state != "available")
+    monkeypatch.setattr(swing_disclosures.inputs, "watchlist", lambda m: ["VOO", "UNKNOWN"])
+    result = swing_disclosures.check("US", DAY, clock=lambda: now)
+    assert result["issues"] == {"listing_unresolved": 1} and result["status"] == "missing"
+    monkeypatch.setattr(swing_disclosures.inputs, "watchlist", lambda m: ["VOO"])
+    assert swing_disclosures.check("US", DAY, clock=lambda: now)["status"] == "not_applicable"
+
+
 def test_disclosure_first_seen_is_immutable_and_time_precision_is_honest(ledger):
     observed = {"status": "available", "observed_at": "2026-12-24T01:00:00+00:00",
                 "provider": "dart", "details": {"disclosure_type": "B", "events": [
@@ -340,6 +398,27 @@ def test_krx_reports_failed_final_validation_as_error(ledger, monkeypatch):
     swing_clock.tick("KRX", "turnover", clock=lambda: stamp(DAY + "T14:30Z"))
     with connection.get_db() as db:
         assert db.execute("SELECT state FROM swing_jobs WHERE phase='turnover:evening'").fetchone()[0] == "error"
+
+
+@pytest.mark.parametrize("code,retry", [
+    ("HTTPError", True), ("provider_5xx", True), ("provider_connection_failed", True),
+    ("KRX ranking totals mismatch", False), ("provider_http_rejected", False),
+])
+def test_evening_can_recover_after_network_failure_before_midnight_only(ledger, monkeypatch, code, retry):
+    result = dict(status="missing", ranking_sources={
+        b: {"rejected": {"kis_krx_turnover": code}} for b in ("KOSPI", "KOSDAQ")
+    })
+    jobs = iter([result, dict(status="available")])
+    monkeypatch.setattr(swing_clock, "_execute", lambda *args: next(jobs))
+    start = stamp(DAY + "T14:42Z")
+
+    def tick(minutes):
+        return swing_clock.tick("KRX", "turnover", clock=lambda: start + timedelta(minutes=minutes))
+
+    assert tick(0) == result
+    assert tick(6) is None
+    assert tick(7) == ({"status": "available"} if retry else None)
+    assert tick(14) is None and tick(18) is None
 
 
 def test_evening_resumes_at_next_half_hour_after_previous_retry_limit(ledger, monkeypatch):

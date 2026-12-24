@@ -72,6 +72,7 @@ def test_unreliable_or_insufficient_ranges_are_rejected(fault, monkeypatch):
 
 @pytest.mark.parametrize("field", ["Close", "Amount", "Volume", "Date", None])
 def test_kis_daily_bar_must_confirm_all_four_fields(field, monkeypatch):
+    monkeypatch.setattr(kr.time, "sleep", lambda _: None)
     record = {"Close": 12500, "Amount": 525000000, "Volume": 42000}
     date = DAY
     if field == "Date":
@@ -88,6 +89,30 @@ def test_kis_daily_bar_must_confirm_all_four_fields(field, monkeypatch):
             kr._check_bar(observed, DAY, "KOSDAQ")
     else:
         kr._check_bar(observed, DAY, "KOSDAQ")
+
+
+def test_short_requests_are_paced_while_slower_checks_do_not_wait_twice(monkeypatch):
+    observed = iter((1., 1.25, 2., 3.3))
+    waits = []
+    monkeypatch.setattr(kr.time, "monotonic", lambda: next(observed))
+    monkeypatch.setattr(kr.time, "sleep", waits.append)
+    monkeypatch.setattr(kr, "kis_quote", lambda *args: {"output": ["page"]})
+    assert kr._fetch("KOSPI", 0, None) == ["page"]
+    assert kr._paced(lambda x: x, "daily") == "daily"
+    assert waits == pytest.approx([0.8, 0.])
+
+
+@pytest.mark.parametrize("status,delay,code", [(500, False, "provider_5xx"), (503, True, "provider_http_rejected"),
+                                               (429, False, "provider_http_rejected"), (403, False, "provider_http_rejected")])
+def test_upstream_error_exposes_only_retry_class(status, delay, code):
+    import requests
+
+    response = requests.Response()
+    response.status_code = status
+    if delay:
+        response.headers["Retry-After"] = "900"
+    assert ranks._rejection(requests.HTTPError("body", response=response)) == code
+    assert ranks._rejection(requests.Timeout("url")) == "provider_connection_failed"
 
 
 def test_moving_leader_or_wrong_venue_is_never_saved(monkeypatch):

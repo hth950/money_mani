@@ -7,6 +7,8 @@ import re
 from datetime import datetime, timedelta
 from functools import lru_cache
 
+import requests
+
 from market_data import swing_krx_turnover
 from market_data.swing_master import BOARDS, get, stamp, symbol, utc_now
 from market_data.swing_prices import _PROVIDER_ERRORS, kis_quote
@@ -113,8 +115,6 @@ def _krx(day):
 
 
 def get_krx_report(day):
-    import requests
-
     r = requests.post(
         "https://data.krx.co.kr/comm/bldAttendant/getJsonData.cmd",
         timeout=10,
@@ -207,6 +207,14 @@ def _kis_us(board, day):
 
 
 def _rejection(exc):
+    # Classify without copying provider URLs, credentials or response bodies.
+    if isinstance(exc, requests.HTTPError) and exc.response is not None:
+        status = exc.response.status_code
+        if 500 <= status < 600 and "Retry-After" not in exc.response.headers:
+            return "provider_5xx"
+        return "provider_http_rejected"
+    if isinstance(exc, (requests.Timeout, requests.ConnectionError)):
+        return "provider_connection_failed"
     if type(exc) is ValueError and str(exc) in (
         "KRX ranking totals mismatch", "KRX ranking day mismatch",
         "KRX master unavailable", "KRX ranking listing mismatch",
