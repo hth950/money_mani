@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import timezone
 
 import numpy as np
 import pandas as pd
@@ -28,6 +29,16 @@ def utc_timestamp(value):
         return stamp.tz_convert("UTC")
     except (TypeError, ValueError, OverflowError):
         return None
+
+
+def recorded_at(started_at, clock):
+    """Use a post-read clock in production. A replay may supply a fixed observation instant."""
+    if clock is None:
+        return started_at
+    finished = clock()
+    if finished.tzinfo is None:
+        raise ValueError("Timezone required for label observation")
+    return max(started_at, finished.astimezone(timezone.utc))
 
 
 def entry_position(schedule, run):

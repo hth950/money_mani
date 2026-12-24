@@ -120,6 +120,32 @@ def test_no_substitute_for_bad_middle_bar(fault, reason):
     assert labels.History(frame).prices(plan) == (None, reason)
 
 
+def test_live_labels_and_failures_are_not_visible_before_the_response(database, monkeypatch):
+    from datetime import datetime, timedelta
+    from market_data import swing_universe
+
+    with connection.get_db() as db:
+        rid = add_run(db, "US", "2026-07-20", "2026-07-20T13:15Z", "2026-07-20T13:15Z")
+        member(db, rid, "AAA", "NASDAQ", "^GSPC")
+        member(db, rid, "BBB", "NASDAQ", "^GSPC")
+    at = datetime.fromisoformat("2026-08-28T20:45Z")
+    arrivals = {}
+
+    def fetch(market, ticker, start, end, *, board):
+        frame = bars(market, start, end, 1) if ticker != "BBB" else pd.DataFrame()
+        arrivals[ticker] = at + timedelta(seconds=len(arrivals) + 1)
+        return frame
+
+    monkeypatch.setattr(swing_universe, "fetch_history", fetch)
+    monkeypatch.setattr(calendar, "observation_cutoff", lambda value=None: value or max(arrivals.values(), default=at))
+    result = performance.refresh(as_of=at)
+    assert result["inserted"] == result["unavailable"] == 3
+    with connection.get_db() as db:
+        for table, ticker in (("swing_labels", "AAA"), ("swing_label_failures", "BBB")):
+            observed = [datetime.fromisoformat(r[0]) for r in db.execute(f"SELECT observed_at FROM {table}")]
+            assert min(observed) >= max(arrivals[ticker], arrivals["^GSPC"]) > at
+
+
 def test_us_holiday_retry_missing_index_no_future_or_version_leak(database):
     with connection.get_db() as db:
         for day, version, decision in [("2025-11-26", "one", "2025-11-26T21:00:00Z"),

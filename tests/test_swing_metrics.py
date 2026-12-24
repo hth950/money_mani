@@ -136,8 +136,8 @@ def test_gate_frozen_only_after_last_twentieth_close_and_keeps_axis_failure(data
         json.dumps(later, allow_nan=False)
 
 
-@pytest.mark.parametrize("outage_persists", [False, True])
-def test_only_a_repair_inside_fixed_grace_can_change_gate(database, outage_persists):
+@pytest.mark.parametrize("timing", ["in_time", "after_deadline", "crossing_deadline"])
+def test_only_a_repair_inside_fixed_grace_can_change_gate(database, timing):
     schedule = calendar.exchange_schedule("US").loc["2025-01-02":]
     with connection.get_db() as db:
         for i in range(60):
@@ -161,24 +161,36 @@ def test_only_a_repair_inside_fixed_grace_can_change_gate(database, outage_persi
         assert pending["gates"]["B"]["status"] == "awaiting_review"
         assert pending["horizons"]["10"]["B"]["valid_days"] == 53
         assert pending["label_failures"] == {"missing_history": 7}
-    if outage_persists:
-        deadline = schedule["close"].iloc[81] + pd.Timedelta(hours=4)
+    deadline = schedule["close"].iloc[81] + pd.Timedelta(hours=4)
+    if timing == "after_deadline":
         assert performance.refresh(as_of=deadline, fetch=broken)["adjudicated"] == 1
         with connection.get_db() as db:
             frozen = performance.report(db, "US", "one", as_of=deadline)
             assert frozen["gates"]["B"]["status"] == "fail"
     def recovered(market, ticker, start, end, *, board):
         return bars(market, start, end, 1 if ticker.startswith("^") else 4.04)
-    later = schedule["close"].iloc[82 if outage_persists else 80]
-    repair = performance.refresh(as_of=later, fetch=recovered)
-    assert repair["inserted"] == 7 and repair["adjudicated"] == int(not outage_persists)
+    later = schedule["close"].iloc[82 if timing == "after_deadline" else 80]
+    if timing == "crossing_deadline":
+        later = deadline + pd.Timedelta(seconds=2)
+        repair = performance.refresh(as_of=deadline - pd.Timedelta(seconds=1),
+                                     fetch=recovered, clock=lambda: later)
+        with connection.get_db() as db:
+            before = performance.report(db, "US", "one", as_of=deadline)
+            assert not before["gate_as_of"] and before["horizons"]["10"]["B"]["valid_days"] == 53
+    else:
+        repair = performance.refresh(as_of=later, fetch=recovered)
+    assert repair["inserted"] == 7 and repair["adjudicated"] == int(timing != "after_deadline")
     with connection.get_db() as db:
         updated = performance.report(db, "US", "one", as_of=later)
         assert updated["horizons"]["10"]["B"]["valid_days"] == 60
-        assert updated["gate_evidence"]["arms"]["B"]["valid_days"] == (53 if outage_persists else 60)
+        assert updated["gate_evidence"]["arms"]["B"]["valid_days"] == (60 if timing == "in_time" else 53)
         assert updated["label_failures"] == {}
-        if outage_persists:
+        if timing == "after_deadline":
             assert updated["gates"]["B"] == frozen["gates"]["B"]
+        elif timing == "crossing_deadline":
+            assert updated["gates"]["B"]["status"] == "fail"
+            assert updated["gate_evidence"]["evidence_at"] == deadline.isoformat()
+            assert updated["gate_as_of"] == later.isoformat()
         else:
             assert updated["gates"]["B"]["status"] == "pass"
 

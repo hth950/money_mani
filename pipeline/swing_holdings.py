@@ -308,12 +308,14 @@ def refresh(market, session, *, clock=utc_now, fetch=None, live=None, send=None)
             "status": "partial" if counts["UNAVAILABLE"] else "available"}
 
 
-def refresh_exit_labels(market, *, now=None, fetch=None):
+def refresh_exit_labels(market, *, now=None, fetch=None, clock=None):
     """Compare a next-open sale to continuing to hold, with no short exposure.
 
     One first alert per position and session. Both scenarios pay the same
     proportional sell cost, so it cancels in the ratio of terminal values.
     """
+    if clock is None and (fetch is None or now is None):
+        clock = utc_now
     current = now or utc_now()
     cal = schedule(market)
     jobs = defaultdict(list)
@@ -355,6 +357,7 @@ def refresh_exit_labels(market, *, now=None, fetch=None):
         except Exception:
             missing += len(tasks)
             continue
+        received = labels.recorded_at(current, clock)
         with get_db() as db:
             for row, plan in tasks:
                 pair, reason = history.prices(plan)
@@ -364,5 +367,5 @@ def refresh_exit_labels(market, *, now=None, fetch=None):
                 a, b = pair
                 measured += db.execute("""INSERT OR IGNORE INTO swing_exit_labels
                     VALUES(?,?,?,?,?,?,?,?,?)""", (row["id"], row["horizon"], labels.VERSION,
-                    plan.dates[0], plan.dates[-1], a, b, (1 - b / a) * 100, store.iso(current))).rowcount
+                    plan.dates[0], plan.dates[-1], a, b, (1 - b / a) * 100, store.iso(received))).rowcount
     return {"measured": measured, "missing": missing}

@@ -164,7 +164,8 @@ def _execute(market, day, group, clock):
     if group == "settle":
         from pipeline.swing_holdings import refresh_exit_labels
         from web.services.swing_performance import refresh
-        return {"entries": refresh(as_of=clock()), "exits": refresh_exit_labels(market, now=clock())}
+        return {"entries": refresh(as_of=clock(), clock=clock),
+                "exits": refresh_exit_labels(market, now=clock(), clock=clock)}
     raise ValueError("Unknown task")
 
 

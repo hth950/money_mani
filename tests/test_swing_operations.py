@@ -98,12 +98,14 @@ def test_separate_books_get_marks_exit_priority_once_and_avoided_loss(ledger):
         assert db.execute("SELECT count(*) FROM paper_position_marks").fetchone()[0] == 2
         assert db.execute("SELECT status FROM positions").fetchone()[0] == "open"
         assert not db.execute("SELECT 1 FROM paper_trades").fetchone()
-    result = holdings.refresh_exit_labels("US", now=stamp("2027-02-10T20:00Z"), fetch=daily)
+    received = stamp("2027-02-10T20:00:04Z")
+    result = holdings.refresh_exit_labels("US", now=stamp("2027-02-10T20:00Z"), fetch=daily, clock=lambda: received)
     assert result == {"measured": 6, "missing": 0}
     assert holdings.refresh_exit_labels("US", now=stamp("2027-02-10T20:00Z"), fetch=daily)["measured"] == 0
     with connection.get_db() as db:
-        effects = db.execute("SELECT exit_date,avoided_loss_pct FROM swing_exit_labels").fetchall()
+        effects = db.execute("SELECT exit_date,avoided_loss_pct,observed_at FROM swing_exit_labels").fetchall()
         assert all(row[0] == DAY and row[1] > 0 for row in effects)
+        assert all(stamp(r["observed_at"]) == received for r in effects)
 
 
 def test_stale_price_never_becomes_a_fresh_mark_and_sell_still_warns(ledger):

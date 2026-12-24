@@ -99,7 +99,7 @@ def _pending(db, as_of):
         if not reason and not verified[row["id"]]:
             reason = "unverified_issuer_history"
         if reason:
-            bad.append((row["id"], horizon, labels.VERSION, reason, as_of.isoformat()))
+            bad.append((row["id"], horizon, labels.VERSION, reason))
             continue
         # Bound each instrument fetch to a quarter plus at most one holding period.
         quarter = date.fromisoformat(plan.dates[0]).toordinal() // 90
@@ -138,8 +138,12 @@ def _save(measured, failures):
     return inserted
 
 
-def refresh(*, as_of=None, fetch=None):
+def refresh(*, as_of=None, fetch=None, clock=None):
     """Fill only mature, unmeasured member horizons. Provider calls run outside write transactions."""
+    # With an injected history and an explicit replay time the input is
+    # already known at that time. Live calls cannot predate their responses.
+    if clock is None and (fetch is None or as_of is None):
+        clock = calendar.observation_cutoff
     if fetch is None:
         from market_data.swing_universe import fetch_history as fetch
     from web.services import swing_store
@@ -150,6 +154,9 @@ def refresh(*, as_of=None, fetch=None):
         ensure_master_schema(db)
         ensure_schema(db)
         jobs, bad = _pending(db, as_of)
+    if bad:
+        checked_at = labels.recorded_at(as_of, clock).isoformat()
+        bad = [(*row, checked_at) for row in bad]
     measured = _save([], bad)
     reasons = Counter(row[3] for row in bad)
     for (market, _), batch in jobs.items():
@@ -163,26 +170,30 @@ def refresh(*, as_of=None, fetch=None):
             instruments[row["instrument_id"], row["ticker"], row["board"]].append((row, plan))
         for (_, ticker, board), tasks in instruments.items():
             prices = _history(fetch, market, ticker, board, start, end)
+            observed = labels.recorded_at(as_of, clock).isoformat()
             results, failures = [], []
             for row, plan in tasks:
                 benchmark = row["benchmark"]
                 values, reason = labels.measure(plan, prices, benchmarks[benchmark], labels.COST_PCT[market])
                 key = (row["id"], row["horizon"], labels.VERSION)
                 if reason:
-                    failures.append((*key, reason, as_of.isoformat()))
+                    failures.append((*key, reason, observed))
                     reasons[reason] += 1
                 else:
                     results.append((*key, plan.dates[0], plan.dates[-1], plan.entry_at,
-                                    plan.exit_at, benchmark, *values, as_of.isoformat()))
+                                    plan.exit_at, benchmark, *values, observed))
             measured += _save(results, failures)
-    adjudications = _adjudicate_due(as_of)
+    adjudications = _adjudicate_due(as_of, clock=clock)
     return {"label_version": labels.VERSION, "inserted": measured, "adjudicated": adjudications,
             "unavailable": sum(reasons.values()), "reasons": dict(reasons)}
 
 
-def _adjudicate_due(as_of):
+def _adjudicate_due(as_of, *, clock=None):
     from web.services import swing_metrics
 
+    # Only decide cohorts already due when the batch started. Use the last
+    # response time for the evidence, capped by the original repair deadline.
+    completed = labels.recorded_at(as_of, clock)
     with get_db() as db:
         runs = list(db.execute("""
             SELECT r.market,r.version,MIN(r.session_date) start FROM swing_runs r
@@ -203,9 +214,9 @@ def _adjudicate_due(as_of):
             # Only label repairs are allowed in this fixed grace period. No new
             # sessions can enter the cohort, and a later recovery cannot flip a gate.
             deadline = swing_metrics.repair_deadline(schedule, maturity)
-            evidence_at = min(as_of, deadline)
+            evidence_at = min(completed, deadline)
             result = swing_metrics.build_report(db, market, version, evidence_at, adjudicating=True)
-            if result["label_failures"] and as_of < deadline:
+            if result["label_failures"] and completed < deadline:
                 continue
         primary = result["horizons"][str(swing_metrics.PRIMARY)]
         evidence = {"primary_horizon": swing_metrics.PRIMARY, "axis_coverage_pct": result["axis_coverage_pct"],
@@ -214,10 +225,11 @@ def _adjudicate_due(as_of):
                     "arms": primary, "label_failures": result["label_failures"],
                     "conflicting_entries": result["conflicting_entries"]}
         with get_db() as db:
+            decided = labels.recorded_at(completed, clock).isoformat()
             count += db.execute("""
                 INSERT INTO swing_adjudications VALUES(?,?,?,?,?,?,?,?)
                 ON CONFLICT(market,version,label_version) DO NOTHING
-            """, (market, version, labels.VERSION, as_of.isoformat(), result["window"]["start"],
+            """, (market, version, labels.VERSION, decided, result["window"]["start"],
                   result["window"]["end"], json.dumps(result["gates"], allow_nan=False),
                   json.dumps(evidence, allow_nan=False))).rowcount
     return count
