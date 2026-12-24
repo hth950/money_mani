@@ -233,3 +233,15 @@ def test_review_requires_current_rules_even_if_the_name_and_both_historical_repo
         assert not check["ready_for_review"]
         results.append(comparator.policy_digest)
     assert results[0] != results[1]
+
+
+def test_legacy_missing_annual_lookback_is_not_counted_as_a_quiet_vote():
+    rule = replace(_strategy("annual"), indicators=[
+        {"type": "roc", "period": 252, "column": "close", "output_name": "ROC_252"}],
+        rules={"entry": [{"condition": "threshold", "indicator": "ROC_252", "direction": "above", "value": 0}]})
+    model = _comparator([rule, _strategy("ready")], buy_threshold=1)
+    partial = model.evaluate("US", "ABC", _bars().tail(135), as_of=AS_OF, flow=None, news=None)
+    assert partial["details"]["strategy_errors"] == {"annual": "indicator_input_missing"}
+    assert partial["score"] is None and partial["buy_votes"] == 1
+    full = model.evaluate("US", "ABC", _bars(), as_of=AS_OF, flow=None, news=None)
+    assert full["details"]["strategy_errors"] == {} and full["score"] is not None

@@ -10,7 +10,7 @@ from datetime import date, datetime, timedelta
 import numpy as np
 import pandas as pd
 
-from market_data import swing_security
+from market_data import swing_security, swing_us_turnover as us_value
 from market_data.swing_master import (
     BOARDS,
     ensure_master_schema,
@@ -56,6 +56,7 @@ def ensure_schema(db):
         market TEXT NOT NULL, week_start TEXT NOT NULL, cutoff_session TEXT NOT NULL, observed_at TEXT NOT NULL,
         status TEXT NOT NULL, reasons TEXT NOT NULL, members TEXT NOT NULL, screen_evidence TEXT NOT NULL,
         PRIMARY KEY(market,week_start))""")
+    us_value.ensure_schema(db)
 
 
 def _encode(frame):
@@ -377,7 +378,16 @@ KNOWN_EXCLUSIONS = {
 }
 
 
-def _weekly(db, market, week, cutoff):
+def _top_members(rows):
+    qualified = sorted((r for r in rows if not r["reason"]),
+                       key=lambda r: (-r["liquidity"], r["ticker"]))[:30]
+    return [{"ticker": r["ticker"], "instrument_id": r["instrument_id"],
+             "liquidity": r["liquidity"], "liquidity_method": r["liquidity_method"],
+             "evidence_id": r["quote_evidence_id"], "security_proof": r.get("security_proof")}
+            for r in qualified]
+
+
+def _weekly(db, market, week, cutoff, *, revision=None):
     row = db.execute(
         """SELECT cutoff_session,observed_at,status,reasons,members,screen_evidence FROM swing_weekly_universe
         WHERE market=? AND week_start=? AND observed_at<=?""",
@@ -385,9 +395,24 @@ def _weekly(db, market, week, cutoff):
     ).fetchone()
     if row:
         selected, audit = json.loads(row[4]), json.loads(row[5])
+        observed = row[1]
+        if market == "US" and not revision:
+            confirmation = db.execute("""SELECT observed_at,evidence FROM swing_weekly_confirmations
+                WHERE market=? AND week_start=? AND original_at=? AND observed_at<=?""",
+                (market, week, observed, stamp(cutoff))).fetchone()
+            if confirmation:
+                observed, revision = confirmation[0], json.loads(confirmation[1])
+        if revision:
+            if (market != "US" or revision["original_at"] != row[1]
+                    or revision["observed_at"] > stamp(cutoff)):
+                raise ValueError("confirmation_source_changed")
+            selected, audit = revision["members"], revision["audit"]
+            observed = max(observed, revision["observed_at"])
         return {
             "session": row[0],
-            "observed_at": row[1],
+            "observed_at": observed,
+            "amounts": audit.get("amounts", {}),
+            "turnover": audit.get("turnover", {}),
             "status": row[2],
             "reasons": json.loads(row[3]),
             "members": selected, "screen": _screen_summary(market, row[0], audit, selected),
@@ -397,7 +422,7 @@ def _weekly(db, market, week, cutoff):
 
 
 def prepare(market: str, session_date: str, watchlist: list[str], *, now: datetime | None = None,
-            allow_filings: bool = True) -> dict:
+            allow_filings: bool = True, revision=None) -> dict:
     """Build the pre-open input set, or replay only evidence already observed by a historical cutoff."""
     if market not in BOARDS:
         raise ValueError("unsupported market")
@@ -457,7 +482,7 @@ def prepare(market: str, session_date: str, watchlist: list[str], *, now: dateti
     if market == "US" and "nasdaq_current_halts_unavailable" in json.loads(master[1]):
         reasons.append("halt_status_source_unavailable")
     with get_db() as db:
-        weekly = _weekly(db, market, week, evidence_cutoff())
+        weekly = _weekly(db, market, week, evidence_cutoff(), revision=revision)
     ranks, candidates, ranking_sources = {}, [], {}
     if not weekly:
         ranks, rank_problems, ranking_sources = _ranks_for(market, sessions[-1], evidence_cutoff(), live)
@@ -494,27 +519,19 @@ def prepare(market: str, session_date: str, watchlist: list[str], *, now: dateti
                 live and utc_now() < target_open,
                 krx_reports=krx_reports,
             )
+        supplement = (weekly or {}).get("amounts", {}).get(t)
+        if supplement and weekly["session"] == sessions[-1]:
+            us_value.attach(frame, item, supplement)
         stats[t] = _stock_stats(item, frame, sessions, market)
+        if market == "US" and stats[t].get("liquidity_method") == "reported_traded_amount":
+            proof = supplement if weekly and weekly["session"] == sessions[-1] else None
+            stats[t]["turnover_range"] = us_value.sensitivity(frame, proof)
         if problem:
             stats[t]["reason"] = problem
         if not frame.empty:
             frames[t] = frame
     if not weekly and ranks and live:
-        qualified = sorted(
-            (stats[t] for t in set(candidates) if not stats[t]["reason"]),
-            key=lambda r: (-r["liquidity"], r["ticker"]),
-        )[:30]
-        selected = [
-            {
-                "ticker": r["ticker"],
-                "instrument_id": r["instrument_id"],
-                "liquidity": r["liquidity"],
-                "liquidity_method": r["liquidity_method"],
-                "evidence_id": r["quote_evidence_id"],
-                "security_proof": r.get("security_proof"),
-            }
-            for r in qualified
-        ]
+        selected = _top_members(stats[t] for t in set(candidates))
         if any(stats[t]["reason"] and stats[t]["reason"] not in KNOWN_EXCLUSIONS for t in candidates):
             reasons.append("preliminary_candidates_missing_evidence")
         if len(selected) < 30:
@@ -543,11 +560,14 @@ def prepare(market: str, session_date: str, watchlist: list[str], *, now: dateti
                             "liquidity_method",
                             "quote_evidence_id",
                             "security_proof",
+                            "turnover_range",
                         )
                     }
                     for t in candidates
                 ],
             }
+            if market == "US":
+                audit["turnover"] = us_value.boundary(audit["candidates"], selected)
             with get_db() as db:
                 db.execute(
                     "INSERT OR IGNORE INTO swing_weekly_universe VALUES(?,?,?,?,?,?,?,?)",
@@ -638,6 +658,7 @@ def prepare(market: str, session_date: str, watchlist: list[str], *, now: dateti
         "weekly_cutoff_session": (weekly or {}).get("session"),
         "weekly_observed_at": (weekly or {}).get("observed_at"),
         "weekly_screen": (weekly or {}).get("screen"),
+        "weekly_turnover": (weekly or {}).get("turnover", {}),
         "members": members,
         "bars": retained,
     }

@@ -128,7 +128,8 @@ def test_prior_completed_us_rank_requires_dates_exchange_and_usd(monkeypatch):
         ranks._naver_us("NYSE", "2026-12-23")
 
 
-def test_weekly_selection_persists_prior_to_open_and_replays(monkeypatch, tmp_path):
+@pytest.mark.parametrize("amount", ["reported", "proxy", "recovered"])
+def test_weekly_selection_persists_prior_to_open_and_replays(monkeypatch, tmp_path, amount):
     monkeypatch.setattr(connection, "DB_PATH", tmp_path / "research.db")
     monday = datetime(2026, 12, 21, 13, 45, tzinfo=UTC)
     clock = [monday]
@@ -189,6 +190,8 @@ def test_weekly_selection_persists_prior_to_open_and_replays(monkeypatch, tmp_pa
             },
             index=index,
         )
+        if amount == "reported":
+            frame["Amount"] = frame.Volume * 100
         frame.attrs["source"] = "fixture"
         return frame
 
@@ -197,12 +200,52 @@ def test_weekly_selection_persists_prior_to_open_and_replays(monkeypatch, tmp_pa
     assert first["status"] == "available"
     assert first["weekly_screen"]["complete"] and first["weekly_screen"]["resolved"] == 120
     from pipeline.swing_session import price_evidence
-    assert price_evidence(first, first["members"], ["WATCH"], monday)["coverage_pct"] == 100
+    assert price_evidence(first, first["members"], ["WATCH"], monday)["coverage_pct"] == (
+        100 if amount == "reported" else 0)
     tickers = {r["ticker"] for r in first["members"]}
     assert len(tickers) == 31 and "A00" not in tickers and "WATCH" in tickers
     assert all(r["eligible"] and r["as_of_session"] == "2026-12-18" for r in first["members"])
     assert set(first["bars"]) == tickers | {"^GSPC"}
     assert all(r["benchmark_evidence_id"] for r in first["members"])
+    if amount == "recovered":
+        from market_data import swing_us_turnover as us
+        from pipeline import swing_clock as scheduler, swing_inputs as inputs
+        from web.services import swing_store as store
+        day = "2026-12-21"
+        monkeypatch.setattr(inputs, "policy", lambda *args: ("v", {"watchlist": ["WATCH"]}, None))
+        with connection.get_db() as db:
+            store.ensure_schema(db)
+            db.execute("""INSERT INTO swing_jobs(market,session_date,phase,state,claimed_at,finished_at)
+                          VALUES('US',?,'prepare','done',?,?)""",
+                       (day, master.stamp(monday - timedelta(minutes=5)), master.stamp(monday)))
+        prior = {**first, "market": "US", "master": {}, "prices": {}}
+        prior.pop("bars")
+        assert inputs.save_preparation("US", day, "v", prior, monday, monday + timedelta(minutes=30))
+        requests, added = [], []
+        def daily(m, ticker, start, end, board):
+            requests.append(ticker)
+            raw = history(m, ticker, start, end, board=board)
+            raw["Amount"] = raw.Volume * (101 if ticker == "A00" else 100)
+            return raw
+        monkeypatch.setattr(us, "_kis_history", daily)
+        monkeypatch.setattr(inputs, "_enrich", lambda d, rows, *args: added.extend(r["ticker"] for r in rows))
+        tick = lambda: scheduler.tick("US", "prepare", clock=lambda: clock[0])
+        assert tick() is None
+        clock[0] = monday + timedelta(minutes=2)
+        v = tick()
+        assert v["status"] == "available" and v["confirmed"] == len(set(requests)) == 32
+        assert v["added"] == added == ["A00"] and v["removed"] == ["A01"]
+        assert tick() is None
+        with connection.get_db() as db:
+            old = inputs.read_preparation(db, "US", day, "v", monday)
+            after = inputs.read_preparation(db, "US", day, "v", clock[0])
+            assert old["weekly_turnover"]["confirmed"] is False and after["weekly_turnover"]["confirmed"]
+            assert price_evidence(after, after["members"], ["WATCH"], clock[0])["coverage_pct"] == 100
+            assert db.execute("SELECT COUNT(*) FROM swing_weekly_universe").fetchone()[0] == 1
+            assert db.execute("SELECT COUNT(*) FROM swing_weekly_confirmations").fetchone()[0] == 1
+            with pytest.raises(sqlite3.IntegrityError):
+                db.execute("DELETE FROM swing_weekly_confirmations")
+        tickers = (tickers - {"A01"}) | {"A00"}
     n = len(hist_calls)
     clock[0] += timedelta(hours=4)
     replay = universe.prepare("US", "2026-12-21", ["WATCH"], now=monday + timedelta(seconds=1))

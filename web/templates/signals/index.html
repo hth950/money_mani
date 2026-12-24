@@ -126,6 +126,18 @@
     <details class="s-more">
       <summary>공급자별 수집 내역</summary>
       <p>종목 목록 {{ q.master_at or '—' }} · 주간 선정일 {{ q.weekly_session or '—' }} · 가격 수집 {{ q.price_at or '—' }}</p>
+      {% if q.price_evidence and q.price_evidence.get('weekly_turnover') %}
+        {% set value = q.price_evidence.weekly_turnover %}
+        {% set confirmation = q.price_evidence.get('weekly_confirmation') %}
+        {% if confirmation %}
+          <p>미국 거래대금 {{ confirmation.confirmed }}종목을 장전 재확인했습니다.
+          {% if confirmation.added or confirmation.removed %}편입 {{ confirmation.added|join(' · ') or '없음' }} / 제외 {{ confirmation.removed|join(' · ') or '없음' }}{% else %}편입 종목은 그대로입니다.{% endif %}</p>
+        {% endif %}
+        {% if value.get('checked') %}
+          <p>{{ value.checked }}종목을 확인했습니다. 거래대금과 거래량으로 계산한 평균가가 당일 가격 범위를 벗어난 {{ value.outside }}개 일봉의 영향을 검사했습니다.</p>
+        {% endif %}
+        {% if not value.confirmed %}<p class="s-note">거래대금이나 편입 경계를 확인하지 못해 이번 회차는 성과 비교에서 제외합니다.</p>{% endif %}
+      {% endif %}
       {% for warning in q.master_warnings %}<p>{{ reason(warning) }}</p>{% endfor %}
       {% for venue, source in q.rankings.items() %}
         <p>{{ venue }} · {{ reason(source.source) }}

@@ -92,6 +92,33 @@ def legacy_catalog(market: str, *, strategies=None, config=None):
     return config, legacy, retest, digest
 
 
+def _rule_inputs_ready(generator, indicators, strategy):
+    """A missing lookback is unknown, not a completed strategy's quiet day."""
+    for side in ("entry", "exit"):
+        for rule in strategy.rules.get(side, []):
+            kind = rule.get("condition")
+            columns = {"threshold": ("indicator",), "threshold_compare": ("indicator_a", "indicator_b"),
+                       "crossover": ("indicator_a", "indicator_b"), "band": ("indicator", "lower", "upper")}
+            if kind not in columns:
+                return False
+            needed = 2 if kind == "crossover" else 1
+            for key in columns[kind]:
+                name = rule.get(key)
+                col = generator._resolve_col(indicators, name) if isinstance(name, str) else None
+                if col is None:
+                    if (kind == "crossover" and key == "indicator_b") or key in ("lower", "upper"):
+                        try:
+                            if math.isfinite(float(name)):
+                                continue
+                        except (TypeError, ValueError):
+                            pass
+                    return False
+                values = indicators[col].tail(needed)
+                if len(values) != needed or not all(finite_number(v) is not None for v in values):
+                    return False
+    return True
+
+
 class LegacyComparator:
     """Build E once per venue and evaluate only the shared eligible universe.
 
@@ -188,7 +215,11 @@ class LegacyComparator:
                 continue
             try:
                 generator = SignalGenerator(strategy)
-                signals = generator.generate_signals(generator.compute_indicators(bars))
+                indicators = generator.compute_indicators(bars)
+                if not _rule_inputs_ready(generator, indicators, strategy):
+                    details["strategy_errors"][strategy.name] = "indicator_input_missing"
+                    continue
+                signals = generator.generate_signals(indicators)
                 signal = {1: "BUY", -1: "SELL"}.get(signals.iloc[-1])
             except Exception as exc:
                 details["strategy_errors"][strategy.name] = type(exc).__name__

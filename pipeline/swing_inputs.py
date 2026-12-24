@@ -13,7 +13,7 @@ import zlib
 import pandas as pd
 
 from llm.client import openrouter_model
-from market_data import swing_security, swing_universe, swing_valuation
+from market_data import swing_security, swing_universe, swing_us_turnover, swing_valuation
 from market_data.calendar import completed_sessions, session_times
 from market_data.swing_master import get
 from market_data.selection_shadow_sources import ShadowSources
@@ -113,15 +113,24 @@ def decode_bars(payload):
                         columns=COLUMNS, dtype=float)
 
 
-def save_preparation(market, session, version, payload, observed_at, cutoff):
+def save_preparation(market, session, version, payload, observed_at, cutoff, *, revision=None):
     if observed_at > cutoff:
         return False
+    if revision:
+        if market != "US" or revision["observed_at"] > store.iso(observed_at):
+            raise ValueError("late_confirmation")
+        payload.update(weekly_observed_at=store.iso(observed_at), observed_at=store.iso(observed_at))
     data = zlib.compress(store.dumps(plain(payload)).encode())
     with get_db() as db:
         store.ensure_schema(db)
-        db.execute("""INSERT OR IGNORE INTO swing_preparations
+        if revision:
+            db.execute("BEGIN IMMEDIATE")
+            swing_us_turnover.persist(db, session, revision, observed_at)
+        inserted = db.execute("""INSERT OR IGNORE INTO swing_preparations
             (market,session_date,version,observed_at,state,payload) VALUES (?,?,?,?,?,?)""",
                    (market, session, version, store.iso(observed_at), payload["status"], data))
+        if revision and not inserted.rowcount:
+            raise ValueError("duplicate_confirmation")
     return True
 
 
@@ -256,14 +265,25 @@ def _enrich(data, rows, sources, save, deadline, clock):
     save()
 
 
-def prepare(market, session, *, clock=utc_now):
+def prepare(market, session, *, clock=utc_now, confirm=False):
     cutoff, _, _ = clocks(market, session)
     if not cutoff - timedelta(minutes=45) <= clock() < cutoff:
         return {"status": "missing", "reason": "outside_preparation_window"}
     version, spec, _ = policy(market)
-    master = swing_universe.refresh_master(market)
-    data = swing_universe.prepare(market, session, spec["watchlist"], now=clock(),
-                                  allow_filings=not paused("filings"))
+    revision = None
+    if confirm:
+        if market != "US":
+            raise ValueError("unsupported_confirmation")
+        with get_db() as db:
+            prior = read_preparation(db, market, session, version, clock())
+        revision = swing_us_turnover.build(session, prior, clock=clock, deadline=cutoff-timedelta(seconds=60))
+        master = prior["master"]
+        data = swing_universe.prepare(market, session, spec["watchlist"], now=clock(),
+                                      allow_filings=False, revision=revision)
+    else:
+        master = swing_universe.refresh_master(market)
+        data = swing_universe.prepare(market, session, spec["watchlist"], now=clock(),
+                                      allow_filings=not paused("filings"))
     bars = data.pop("bars", {})
     data.update(market=market, session_date=session, policy=spec, master=master)
     rows = [m for m in data["members"] if m["eligible"]]
@@ -275,21 +295,46 @@ def prepare(market, session, *, clock=utc_now):
         except (KeyError, ValueError, TypeError, AttributeError):
             member.update(eligible=False, reason="price_history_missing")
     rows = [m for m in rows if m["eligible"]]
+    enrich = rows
+    delta = {}
+    if revision:
+        if (data["status"] != "available" or not data["weekly_turnover"]["confirmed"]
+                or prior.get("master_observed_at") != data.get("master_observed_at")
+                or any(m.get("reason") == "price_history_missing" for m in data["members"])):
+            raise ValueError("incomplete_confirmation")
+        current = {r["ticker"] for r in rows if r["in_weekly_universe"]}
+        if current != {r["ticker"] for r in revision["members"]}:
+            raise ValueError("incomplete_confirmation")
+        initial = set(revision["initial"])
+        delta = {"confirmed": len(revision["audit"]["amounts"]), "added": sorted(current - initial),
+                 "removed": sorted(initial - current), "original_at": revision["original_at"]}
+        data["weekly_confirmation"] = delta
+        previous = {m["instrument_id"]: m for m in prior["members"] if m["eligible"]}
+        enrich = []
+        for member in rows:
+            old = previous.get(member["instrument_id"])
+            if old and old["ticker"] == member["ticker"] and old["quote_evidence_id"] == member["quote_evidence_id"]:
+                member.update({k: old[k] for k in ("fundamental", "filings", "as_filed") if k in old})
+            else:
+                enrich.append(member)
+        data.update({k: prior[k] for k in ("macro", "holding_sectors") if k in prior})
 
     def save():
         return save_preparation(market, session, version, data, clock(), cutoff)
 
     # Publish complete prices before slower, optional data. Save checkpoints so
     # timeouts cannot remove valid evidence already collected for this date.
-    if not save():
+    received = (save_preparation(market, session, version, data, clock(), cutoff, revision=revision)
+                if revision else save())
+    if not received:
         return {"status": "missing", "reason": "prices_arrived_after_cutoff"}
-    if rows:
+    if enrich:
         sources = ShadowSources()
         try:
-            _enrich(data, rows, sources, save, cutoff - timedelta(seconds=30), clock)
+            _enrich(data, enrich, sources, save, cutoff - timedelta(seconds=30), clock)
         except Exception:
             log.exception("Supplemental inputs incomplete for %s", market)
         finally:
             sources.close()
     return {"status": data["status"], "reason": data.get("reason"), "version": version,
-            "eligible": len(rows), "members": len(data["members"])}
+            "eligible": len(rows), "members": len(data["members"]), **delta}

@@ -68,7 +68,7 @@ def _claim(market, day, phase, now):
                 return False
             # A crashed scheduler must not burn a second news budget or publish
             # a second alert. Only deterministic, idempotent work can resume.
-            if phase not in ("prepare", "freeze", "turnover", "turnover:evening", "settle"):
+            if phase not in ("prepare", "prepare:amounts", "freeze", "turnover", "turnover:evening", "settle"):
                 return False
             if evening:
                 # At most five half-hour slots on a regular day. Count from
@@ -93,6 +93,9 @@ def _claim(market, day, phase, now):
 
 
 def _execute(market, day, group, clock):
+    if group == "prepare:amounts":
+        from pipeline.swing_inputs import prepare
+        return prepare(market, day, clock=clock, confirm=True)
     if group == "prepare":
         from pipeline.swing_inputs import prepare
         return prepare(market, day, clock=clock)
@@ -151,6 +154,20 @@ def _record_missed_freeze(market, now):
                         "unavailable", "missed_premarket_decision", {}, [], [])
 
 
+def _pending_amounts(day, now):
+    from market_data import swing_universe, swing_us_turnover
+    opening = session_times("US", day)[0]
+    if not timedelta(minutes=25) < opening - now <= timedelta(minutes=45):
+        return False
+    with get_db() as db:
+        done = db.execute("""SELECT finished_at FROM swing_jobs WHERE market='US' AND session_date=?
+                          AND phase='prepare' AND state='done'""", (day,)).fetchone()
+        if not done or not done[0] or now - datetime.fromisoformat(done[0]) < timedelta(seconds=90):
+            return False
+        swing_universe.ensure_schema(db)
+        return bool(swing_us_turnover.pending(db, day, now))
+
+
 def tick(market, group, *, clock=utc_now):
     now = clock()
     if paused(group):
@@ -162,9 +179,13 @@ def tick(market, group, *, clock=utc_now):
         return None
     day, phase = slot
     if not _claim(market, day, phase, now):
-        return None
+        if market != "US" or group != "prepare" or not _pending_amounts(day, now):
+            return None
+        phase = "prepare:amounts"
+        if not _claim(market, day, phase, now):
+            return None
     try:
-        result = _execute(market, day, group, clock)
+        result = _execute(market, day, phase if phase == "prepare:amounts" else group, clock)
         payload = store.dumps(result)
         state = "error" if group in ("prepare", "turnover") and result.get("status") == "missing" else "done"
         if market == "KRX" and phase in ("turnover", "turnover:evening") and state == "error" and any(

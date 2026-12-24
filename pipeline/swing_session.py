@@ -229,9 +229,13 @@ def price_evidence(data, members, watchlist, cutoff):
     """Quality before ranking, including missing symbols outside the surviving basket."""
     screen = swing_exposure.mapping(data.get("weekly_screen"))
     weekly = {m["ticker"] for m in members if m.get("in_weekly_universe")}
+    amounts = swing_exposure.mapping(data.get("weekly_turnover"))
+    confirmed = amounts.get("confirmed") is True if amounts else not (
+        data.get("market") == "US" and any(
+            m.get("liquidity_method") == "close_times_shares_proxy" and m["ticker"] in weekly for m in members))
     universe = weekly | set(watchlist)
     present = {m["ticker"] for m in members}
-    ready = (screen.get("complete") is True and len(weekly) == 30
+    ready = (screen.get("complete") is True and confirmed and len(weekly) == 30
              and screen.get("expected") == 120 and type(screen.get("resolved")) is int
              and 0 <= screen["resolved"] <= 120
              and _by_cutoff(data.get("weekly_observed_at"), cutoff)
@@ -240,6 +244,7 @@ def price_evidence(data, members, watchlist, cutoff):
                    for m in members)
     pct = min(screen["resolved"] / 120, resolved / len(members)) * 100 if ready else 0.0
     return {"weekly_complete": ready, "weekly_selected": len(weekly), "screen_resolved": screen.get("resolved", 0),
+            "weekly_turnover": amounts, "weekly_confirmation": data.get("weekly_confirmation"),
             "members": len(members), "resolved": resolved, "coverage_pct": pct}
 
 
