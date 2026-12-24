@@ -6,7 +6,9 @@ import json
 import logging
 from zoneinfo import ZoneInfo
 
-from market_data.calendar import session_times, us_half_day_publication, us_half_day_turnover_retry
+from market_data.calendar import (
+    session_times, us_half_day_publication, us_half_day_settlement_window, us_half_day_turnover_retry,
+)
 from pipeline.swing_controls import paused
 from utils.config_loader import load_config
 from web.db.connection import get_db
@@ -34,6 +36,8 @@ def due(market: str, group: str, now: datetime):
     if market == "US" and group == "turnover" and after >= 180:
         publication = us_half_day_publication(day)
         if publication and timedelta(minutes=30) <= now - publication < timedelta(hours=2):
+            return day, "turnover"
+        if us_half_day_settlement_window(day, now):
             return day, "turnover"
     if market == "KRX" and group == "turnover" and 360 <= after < 510:
         # Publication of the closing revision can slip past 23:00 KST.
@@ -73,24 +77,40 @@ def _retryable_krx_failure(row):
     return bool(reasons) and reasons <= {"HTTPError", "provider_5xx", "provider_connection_failed"}
 
 
+def _provisional_tape(result):
+    """A declared price/volume disagreement can clear when historical quotes replace the live tape."""
+    sources = result.get("ranking_sources") if isinstance(result, dict) else None
+    if not isinstance(sources, dict):
+        return False
+    rejected = [s["rejected"] for board, s in sources.items() if board in ("NYSE", "NASDAQ")
+                and isinstance(s, dict) and not s.get("source") and isinstance(s.get("rejected"), dict)]
+    return (any(s.get("kis_trade_pbmn") == "KIS half-day reference mismatch" for s in rejected)
+            and all("provider_http_rejected" not in s.values() for s in rejected))
+
+
 def _claim(market, day, phase, now):
     with get_db() as db:
         store.ensure_schema(db)
         db.execute("BEGIN IMMEDIATE")
         row = db.execute("""SELECT state,claimed_at,finished_at,attempts,result_json FROM swing_jobs
             WHERE market=? AND session_date=? AND phase=?""", (market, day, phase)).fetchone()
+        late_window = market == "US" and phase == "turnover" and us_half_day_settlement_window(day, now)
+        if late_window and (not row or row["state"] != "deferred"
+                            or not _provisional_tape(json.loads(row["result_json"] or "{}"))):
+            return False
         if row:
             evening = market == "KRX" and phase == "turnover:evening"
             recheck = phase == "prepare" and row["state"] == "deferred"
             late_us = market == "US" and phase == "turnover" and row["state"] == "deferred"
             if late_us:
-                retry = us_half_day_turnover_retry(day, datetime.fromisoformat(row["claimed_at"]))
+                retry = us_half_day_turnover_retry(day, datetime.fromisoformat(row["claimed_at"]),
+                                                  provisional=late_window)
                 if not retry or now < retry:
                     return False
             if (row["state"] not in ("running", "error")
                     and not (late_us or recheck or (evening and row["state"] == "deferred"))):
                 return False
-            if not evening and row["attempts"] >= 3:
+            if not evening and row["attempts"] >= (4 if late_window else 3):
                 return False
             # A crashed scheduler must not burn a second news budget or publish
             # a second alert. Only deterministic, idempotent work can resume.
@@ -243,12 +263,15 @@ def tick(market, group, *, clock=utc_now):
         state = "error"
     with get_db() as db:
         recheck_prices = phase == "prepare" and result.get("recheck_prices")
+        provisional = (market == "US" and phase == "turnover" and _provisional_tape(result)
+                       and us_half_day_turnover_retry(day, now) is None)
         delayed_rank = (market == "US" and phase == "turnover" and result.get("status") in ("missing", "partial")
-                        and us_half_day_turnover_retry(day, now) is not None)
+                        and us_half_day_turnover_retry(day, now, provisional=provisional) is not None)
         if recheck_prices or delayed_rank:
             attempt = db.execute("""SELECT attempts FROM swing_jobs WHERE market=? AND session_date=?
                                     AND phase=? AND claimed_at=?""", (market, day, phase, store.iso(now))).fetchone()
-            if attempt and attempt[0] < (3 if delayed_rank else 2):
+            limit = (4 if provisional else 3) if delayed_rank else 2
+            if attempt and attempt[0] < limit:
                 state = "deferred"
         finished = db.execute("""UPDATE swing_jobs SET state=?,finished_at=?,result_json=?
             WHERE market=? AND session_date=? AND phase=? AND claimed_at=?""",

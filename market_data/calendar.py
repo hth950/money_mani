@@ -6,6 +6,7 @@ import pandas as pd
 
 KST = ZoneInfo("Asia/Seoul")
 EASTERN = ZoneInfo("America/New_York")
+US_HALF_DAY_SETTLEMENT_DELAY = timedelta(hours=4, minutes=45)
 
 
 def schedule(market):
@@ -33,15 +34,24 @@ def us_half_day_publication(day: str | date) -> datetime | None:
     return usual.astimezone(timezone.utc) if close < usual else None
 
 
-def us_half_day_turnover_retry(day: str | date, claimed_at: datetime) -> datetime | None:
-    """Reserve the last check for after the 17:00 ET extended session on early closes."""
+def us_half_day_turnover_retry(day: str | date, claimed_at: datetime, *, provisional=False) -> datetime | None:
+    """One late comparison is reserved for a broker tape still disagreeing after 17:30 ET."""
     publication = us_half_day_publication(day)
     if publication:
         for minutes in (30, 90):
             retry = publication + timedelta(minutes=minutes)
             if claimed_at < retry:
                 return retry
+        late = publication + US_HALF_DAY_SETTLEMENT_DELAY
+        if provisional and claimed_at < late:
+            return late
     return None
+
+
+def us_half_day_settlement_window(day, now):
+    """20:45–21:00 Eastern, after the ordinary extended session's reporting window."""
+    publication = us_half_day_publication(day)
+    return bool(publication and US_HALF_DAY_SETTLEMENT_DELAY <= now - publication < timedelta(hours=5))
 
 
 def completed_sessions(market: str, stamp: datetime, count: int) -> list[str]:

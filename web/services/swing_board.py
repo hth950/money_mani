@@ -340,7 +340,7 @@ def _closing_jobs(db, market, day, now, *, owner=False):
                                 "attempt": row["attempts"], "state": status, "time": item["time"],
                                 "sources": _turnover_sources(boards, result)})
             if market == "US" and status == "deferred":
-                retry = us_half_day_turnover_retry(day, datetime.fromisoformat(row["claimed_at"]))
+                retry = us_half_day_turnover_retry(day, datetime.fromisoformat(row["claimed_at"]), provisional=True)
                 if retry and now < retry:
                     item["retry"] = kst(retry)
         elif status == "done":

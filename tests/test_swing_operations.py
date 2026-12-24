@@ -604,3 +604,57 @@ def test_interrupted_krx_batch_never_restarts_near_freeze(ledger, monkeypatch):
     start = stamp("2026-12-27T23:00:00Z")
     assert swing_clock.tick("KRX", "prepare", clock=lambda: start)
     assert swing_clock.tick("KRX", "prepare", clock=lambda: start+timedelta(minutes=40)) is None
+
+
+@pytest.mark.parametrize("final_status", ["available", "missing"])
+def test_half_day_uses_one_post_settlement_slot_only_for_a_provisional_tape(ledger, monkeypatch, final_status):
+    from market_data.calendar import us_half_day_turnover_retry
+    from web.services.swing_board import _closing_jobs
+
+    assert us_half_day_turnover_retry("2025-07-03", stamp("2025-07-03T21:30Z"), provisional=True) == stamp(
+        "2025-07-04T00:45Z")
+    assert swing_clock.due("US", "turnover", stamp("2025-07-04T00:45Z")) == ("2025-07-03", "turnover")
+    assert swing_clock.due("US", "turnover", stamp("2025-07-04T01:00Z")) is None
+    assert swing_clock.due("US", "turnover", stamp("2026-12-24T01:45Z")) is None  # prior normal day
+    assert swing_clock.due("US", "turnover", stamp("2026-12-26T01:45Z")) is None  # prior holiday
+    calls = []
+
+    def execute(market, day, group, clock):
+        assert (market, day, group) == ("US", DAY, "turnover")
+        calls.append(clock())
+        return {"status": final_status if len(calls) == 4 else "missing", "ranking_sources": {
+            "NASDAQ": {"source": None, "rejected": {"kis_trade_pbmn": "KIS half-day reference mismatch"}}}}
+
+    monkeypatch.setattr(swing_clock, "_execute", execute)
+    late = stamp("2026-12-25T01:45Z")
+    # The post-settlement window by itself can never start a new daily series.
+    assert swing_clock.tick("US", "turnover", clock=lambda: late) is None
+    for at in ("18:30", "21:30", "22:30", "22:31", "22:59", "23:45"):
+        swing_clock.tick("US", "turnover", clock=lambda: stamp(DAY+"T"+at+"Z"))
+    assert len(calls) == 3
+    with connection.get_db() as db:
+        pending = _closing_jobs(db, "US", DAY, late-timedelta(seconds=1), owner=True)["turnover"]
+        assert pending["state"] == "deferred" and pending["retry"] == "12.25 10:45"
+        assert pending["attempts"] == 3
+    for minutes in (-1, 0, 1, 6, 14, 15):
+        swing_clock.tick("US", "turnover", clock=lambda: late+timedelta(minutes=minutes))
+    assert len(calls) == 4 and calls[-1] == late
+    with connection.get_db() as db:
+        ended = _closing_jobs(db, "US", DAY, late+timedelta(minutes=1), owner=True)["turnover"]
+        assert ended["state"] == ("done" if final_status == "available" else "error")
+        assert "retry" not in ended and [r["attempt"] for r in ended["history"]] == [1, 2, 3, 4]
+        assert db.execute("SELECT count(*) FROM swing_jobs").fetchone()[0] == 1
+        assert db.execute("SELECT count(*) FROM swing_notices").fetchone()[0] == 0
+
+
+def test_late_half_day_comparison_does_not_override_provider_rejection():
+    assert not swing_clock._provisional_tape({"ranking_sources": "unknown"})
+    assert not swing_clock._provisional_tape({"ranking_sources": {"NASDAQ": {"rejected": []}}})
+    def rejected(reason):
+        return {"source": None, "rejected": {"kis_trade_pbmn": reason}}
+    one = rejected("KIS half-day reference mismatch")
+    other = rejected("provider_http_rejected")
+    assert not swing_clock._provisional_tape({"ranking_sources": {"NASDAQ": one, "NYSE": other}})
+    assert not swing_clock._provisional_tape({"ranking_sources": {
+        "NASDAQ": {**one, "source": "naver_priceTop_usd"}, "NYSE": rejected("unverified KIS ranking session")
+    }})
