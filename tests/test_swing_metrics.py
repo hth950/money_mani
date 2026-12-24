@@ -227,3 +227,28 @@ def test_reused_ticker_counts_as_new_security_but_verified_rename_does_not(datab
         "ALWAYS", f"GOLD ({dates[0]})", f"GOLD → RENAMED ({dates[1]})"}
     assert all(r["days"]["basket"] == 3 for r in exclusions["rows"])
     assert all("net" in r["mean_pct"] for r in exclusions["rows"])
+
+
+@pytest.mark.parametrize("lost,pct,passes", [(0, 89.9, False), (0, 90, True), (6, 100, True), (7, 100, False),
+                                             (60, 100, False)])
+def test_weekly_screen_loss_cannot_masquerade_as_complete_outcomes(database, lost, pct, passes):
+    """All six survivors have attractive 10-day labels even on a screen outage."""
+    schedule = calendar.exchange_schedule("US").loc["2025-01-02":]
+    with connection.get_db() as db:
+        for i in range(60):
+            stamp = schedule["close"].iloc[i].isoformat()
+            details = {"price_evidence": {"weekly_complete": i >= lost, "coverage_pct": pct}}
+            rid = add_run(db, "US", schedule.index[i].date().isoformat(), stamp, stamp, details=details)
+            for n in range(6):
+                mid = member(db, rid, f"P{n}", "NASDAQ", "^GSPC", news=0)
+                _insert_label(db, mid, schedule, i, 10, 4 if n < 4 else -9)
+                if n < 4:
+                    db.execute("INSERT INTO swing_ranks VALUES(?,?,'B',?,?,?)", (rid, mid, 10-n, n+1, int(n<3)))
+        r = metrics.build_report(db, "US", "one", schedule["close"].iloc[79], adjudicating=True)
+        assert (r["gates"]["B"]["status"] == "pass") == passes
+        assert r["gates"]["B"]["checks"]["price_coverage_90pct"] == passes
+        assert r["price_coverage_pct"] == pytest.approx(pct * (60-lost) / 60)
+        assert r["horizons"]["10"]["B"]["missing_days"] == lost
+        assert r["horizons"]["10"]["B"]["cash_days"] == 0
+        assert r["horizons"]["10"]["A"]["valid_days"] == 60-lost
+        assert db.execute("SELECT COUNT(*) FROM swing_labels").fetchone()[0] == 360

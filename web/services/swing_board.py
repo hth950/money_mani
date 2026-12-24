@@ -90,6 +90,8 @@ def _quality(db, run, details, jobs, *, owner=False):
             SELECT m.ticker,m.name,m.board,m.reason,m.eligible,m.close,m.ret20,m.index_ret20,
                    m.liquidity,m.flow,m.news,m.legacy_score,d.action,d.reason AS explanation,
                    json_extract(m.features_json,'$.price_source') price_source,
+                   json_extract(m.features_json,'$.security_proof.status') security_status,
+                   json_extract(m.features_json,'$.security_proof.url') security_url,
                    json_extract(m.features_json,'$.comparison.status') comparison_status,
                    json_extract(d.risk_json,'$.status') risk_status,
                    json_extract(m.features_json,'$.fundamental.status') fundamental_status,
@@ -104,6 +106,9 @@ def _quality(db, run, details, jobs, *, owner=False):
             FROM swing_members m JOIN swing_decisions d ON m.id=d.member_id
             WHERE m.run_id=? ORDER BY m.eligible DESC,m.liquidity DESC,m.ticker""", (run["id"],)):
             member = dict(row)
+            link = public_url(member["security_url"])
+            member["security_url"] = (link if member["security_status"] == "verified" and link
+                                      and link.startswith("https://www.sec.gov/Archives/edgar/data/") else None)
             if not owner and member["action"] == "WATCH":
                 member["explanation"] = "장전 관찰을 보류합니다."
             rows.append(member)
@@ -135,6 +140,7 @@ def _quality(db, run, details, jobs, *, owner=False):
         "filing_reason": next((r["filing_reason"] for r in rows if r["filing_reason"]), None),
         "providers": dict(Counter(r["price_source"] for r in rows if r["price_source"])),
         "price_status": details.get("status"), "price_reason": details.get("reason"),
+        "price_evidence": details.get("price_evidence"),
         "price_at": kst(details.get("observed_at")), "as_of": details.get("as_of_session"),
         "rankings": details.get("ranking_sources", {}), "weekly_session": details.get("weekly_cutoff_session"),
         "master_at": kst(details.get("master_observed_at")), "master_warnings": details.get("master_warnings", []),

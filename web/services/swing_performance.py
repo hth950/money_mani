@@ -209,6 +209,7 @@ def _adjudicate_due(as_of):
                 continue
         primary = result["horizons"][str(swing_metrics.PRIMARY)]
         evidence = {"primary_horizon": swing_metrics.PRIMARY, "axis_coverage_pct": result["axis_coverage_pct"],
+                    "price_coverage_pct": result["price_coverage_pct"],
                     "evidence_at": evidence_at.isoformat(), "repair_deadline": deadline.isoformat(),
                     "arms": primary, "label_failures": result["label_failures"],
                     "conflicting_entries": result["conflicting_entries"]}

@@ -10,6 +10,7 @@ from datetime import date, datetime, timedelta
 import numpy as np
 import pandas as pd
 
+from market_data import swing_security
 from market_data.swing_master import (
     BOARDS,
     ensure_master_schema,
@@ -225,6 +226,8 @@ def _stock_stats(item, frame, sessions, market):
     }
     if not item.get("instrument_id"):
         out["reason"] = "listing_unresolved"
+    elif item["kind"] == "unclassified":
+        out["reason"] = "security_type_unverified"
     elif item["kind"] != "common":
         out["reason"] = "not_common_stock"
     elif item["halted"]:
@@ -341,6 +344,39 @@ def capture_turnover(market: str, session_date: str, *, now: datetime | None = N
     }
 
 
+def _screen_summary(market, session, audit, selected):
+    """Reconstruct the weekly denominator from both archived venue screens."""
+    rankings, candidates = audit.get("rankings", {}), audit.get("candidates", [])
+    by_board = {}
+    for board in BOARDS[market]:
+        ranking = rankings.get(board, {})
+        rows = ranking.get("rows", []) if ranking.get("session") == session else []
+        tickers = {item["ticker"] for item in rows if item.get("ticker")}
+        by_board[board] = tickers if len(tickers) == len(rows) == 60 else set()
+    ranked = set().union(*by_board.values())
+    # A known exclusion is a resolved screening decision. Unknown symbols,
+    # provider failures and unverifiable volumes cannot count toward coverage.
+    resolved = {r["ticker"] for r in candidates if r.get("instrument_id") and
+                (not r.get("reason") or r["reason"] in KNOWN_EXCLUSIONS)}
+    eligible_ids = {r["ticker"]: r["instrument_id"] for r in candidates
+                    if r.get("instrument_id") and not r.get("reason")}
+    chosen = {item["ticker"] for item in selected}
+    return {
+        "boards": {board: len(v) for board, v in by_board.items()},
+        "expected": 60 * len(by_board), "resolved": len(ranked & resolved),
+        "complete": (len(ranked) == 60 * len(by_board) and len(chosen) == len(selected) == 30
+                     and chosen <= (ranked & resolved)
+                     and all(s.get("instrument_id") and eligible_ids.get(s["ticker"]) == s["instrument_id"]
+                             for s in selected)),
+    }
+
+
+KNOWN_EXCLUSIONS = {
+    "not_common_stock", "halted", "below_price_floor", "below_turnover_floor",
+    "insufficient_price_history", "recent_split", "recent_corporate_action",
+}
+
+
 def _weekly(db, market, week, cutoff):
     row = db.execute(
         """SELECT cutoff_session,observed_at,status,reasons,members,screen_evidence FROM swing_weekly_universe
@@ -348,18 +384,20 @@ def _weekly(db, market, week, cutoff):
         (market, week, stamp(cutoff)),
     ).fetchone()
     if row:
+        selected, audit = json.loads(row[4]), json.loads(row[5])
         return {
             "session": row[0],
             "observed_at": row[1],
             "status": row[2],
             "reasons": json.loads(row[3]),
-            "members": json.loads(row[4]),
-            "ranking_sources": json.loads(row[5]).get("ranking_sources", {}),
+            "members": selected, "screen": _screen_summary(market, row[0], audit, selected),
+            "ranking_sources": audit.get("ranking_sources", {}),
         }
     return None
 
 
-def prepare(market: str, session_date: str, watchlist: list[str], *, now: datetime | None = None) -> dict:
+def prepare(market: str, session_date: str, watchlist: list[str], *, now: datetime | None = None,
+            allow_filings: bool = True) -> dict:
     """Build the pre-open input set, or replay only evidence already observed by a historical cutoff."""
     if market not in BOARDS:
         raise ValueError("unsupported market")
@@ -432,6 +470,7 @@ def prepare(market: str, session_date: str, watchlist: list[str], *, now: dateti
         for t in all_tickers:
             identity[t] = resolve_instrument(db, market, t, evidence_cutoff()) or _unresolved(t)
     rank_meta = {r["ticker"]: (board, r) for board, v in ranks.items() for r in v["rows"]}
+    securities = {m["ticker"]: m.get("security_proof") for m in (weekly or {}).get("members", [])}
     for t, item in identity.items():
         metadata = rank_meta.get(t)
         problem = None
@@ -442,6 +481,10 @@ def prepare(market: str, session_date: str, watchlist: list[str], *, now: dateti
             elif r.get("halted"):
                 item = {**item, "halted": True}
         frame = pd.DataFrame()
+        if market == "US" and not problem and item.get("kind") == "unclassified":
+            deadline = target_open - timedelta(minutes=15)
+            item = swing_security.resolve(item, securities.get(t), deadline if live else min(cutoff, deadline),
+                                          fetch=allow_filings and live)
         if item["kind"] == "common" and not item["halted"] and not problem:
             frame = _frame_for(
                 market,
@@ -468,21 +511,11 @@ def prepare(market: str, session_date: str, watchlist: list[str], *, now: dateti
                 "liquidity": r["liquidity"],
                 "liquidity_method": r["liquidity_method"],
                 "evidence_id": r["quote_evidence_id"],
+                "security_proof": r.get("security_proof"),
             }
             for r in qualified
         ]
-        determinate = {
-            None,
-            "not_common_stock",
-            "halted",
-            "below_price_floor",
-            "below_turnover_floor",
-            "insufficient_price_history",
-            "recent_split",
-            "recent_corporate_action",
-            "halted_or_invalid_volume",
-        }
-        if any(stats[t]["reason"] not in determinate for t in candidates):
+        if any(stats[t]["reason"] and stats[t]["reason"] not in KNOWN_EXCLUSIONS for t in candidates):
             reasons.append("preliminary_candidates_missing_evidence")
         if len(selected) < 30:
             reasons.append("fewer_than_30_eligible")
@@ -509,6 +542,7 @@ def prepare(market: str, session_date: str, watchlist: list[str], *, now: dateti
                             "liquidity",
                             "liquidity_method",
                             "quote_evidence_id",
+                            "security_proof",
                         )
                     }
                     for t in candidates
@@ -571,6 +605,7 @@ def prepare(market: str, session_date: str, watchlist: list[str], *, now: dateti
     missing_codes = {
         "price_history_missing",
         "listing_unresolved",
+        "security_type_unverified",
         "latest_completed_bar_missing",
         "missing_or_unexpected_sessions",
         "corporate_action_status_unknown",
@@ -602,6 +637,7 @@ def prepare(market: str, session_date: str, watchlist: list[str], *, now: dateti
         "ranking_sources": (weekly or {}).get("ranking_sources", ranking_sources),
         "weekly_cutoff_session": (weekly or {}).get("session"),
         "weekly_observed_at": (weekly or {}).get("observed_at"),
+        "weekly_screen": (weekly or {}).get("screen"),
         "members": members,
         "bars": retained,
     }

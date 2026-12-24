@@ -165,3 +165,31 @@ def test_optional_comparator_init_failure_does_not_change_price_policy(book, mon
         raise RuntimeError("local scorer unavailable")
     monkeypatch.setattr(inputs, "LegacyComparator", failed)
     assert inputs.policy("US") == (version, spec, None)
+
+
+@pytest.mark.parametrize("change,expected", [
+    (None, None), ("model", "model_changed"), ("prompt", "prompt_changed"),
+    ("wrong_market", "prompt_changed"), ("article", "news_batch_unverified"),
+])
+def test_all_news_batches_must_match_the_frozen_model_and_prompt(book, change, expected):
+    from tests.test_swing_news import CUTOFF, SESSION, Model, article, collect
+    from llm.client import DEEPSEEK_FLASH
+    first = Model(model="previous" if change == "model" else DEEPSEEK_FLASH)
+    collect([article(f"Topic number {i} improved earnings", f"https://news{i%2}.com/{i}") for i in range(17)], first)
+    last = Model()
+    collect([article(f"Other {i} indicators", f"https://apnews.com/story/{i}", hours=-1) for i in range(3)], last)
+    assert len(first.prompts) == len(last.prompts) == 1
+    spec = {"prompt": inputs.prompt_digest("KRX" if change == "wrong_market" else "US"),
+            "news": session.swing_news.VERSION, "model": DEEPSEEK_FLASH}
+    with connection.get_db() as db:
+        if change == "prompt":
+            db.execute("UPDATE swing_news_analyses SET messages_json='[]' WHERE id=1")
+        if change == "article":
+            db.execute("UPDATE swing_news_analysis_articles SET prompt_ref='A24' WHERE analysis_id=1 AND prompt_ref='A7'")
+        result = session.read_news(db, "US", SESSION, CUTOFF, spec)
+    assert result["model_calls"] == 2 and result["article_count"] == 20
+    if expected:
+        assert result["status"] == "missing" and result["reason"] == expected
+        assert result["by_ticker"] == {}
+    else:
+        assert result["status"] == "available"

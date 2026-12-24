@@ -225,6 +225,24 @@ def assess(data, news, market, cutoff, comparator, positions, scorer):
     return members, ranks
 
 
+def price_evidence(data, members, watchlist, cutoff):
+    """Quality before ranking, including missing symbols outside the surviving basket."""
+    screen = swing_exposure.mapping(data.get("weekly_screen"))
+    weekly = {m["ticker"] for m in members if m.get("in_weekly_universe")}
+    universe = weekly | set(watchlist)
+    present = {m["ticker"] for m in members}
+    ready = (screen.get("complete") is True and len(weekly) == 30
+             and screen.get("expected") == 120 and type(screen.get("resolved")) is int
+             and 0 <= screen["resolved"] <= 120
+             and _by_cutoff(data.get("weekly_observed_at"), cutoff)
+             and universe == present and len(members) == len(present))
+    resolved = sum(bool(m["eligible"] or m.get("reason") in inputs.swing_universe.KNOWN_EXCLUSIONS)
+                   for m in members)
+    pct = min(screen["resolved"] / 120, resolved / len(members)) * 100 if ready else 0.0
+    return {"weekly_complete": ready, "weekly_selected": len(weekly), "screen_resolved": screen.get("resolved", 0),
+            "members": len(members), "resolved": resolved, "coverage_pct": pct}
+
+
 def _save(market, session, version, cutoff, decided, state, reason, details, members, ranks):
     with get_db() as db:
         db.execute("BEGIN IMMEDIATE")
@@ -272,6 +290,30 @@ def _existing(db, market, session):
     return {**dict(row), "replay": True} if row else None
 
 
+def _news_policy_problem(db, market, session, cutoff, spec):
+    """Verify every paid batch in the decision window, including earlier runs."""
+    if spec["prompt"] != inputs.prompt_digest(market):
+        return "prompt_changed"
+    batches = list(db.execute("""SELECT id,model,messages_json FROM swing_news_analyses
+        WHERE market=? AND session_date=? AND completed_at<=? AND version=? AND status='parsed'""",
+        (market, session, store.iso(cutoff), spec["news"])))
+    if not batches:
+        return "news_batch_unverified"
+    for batch in batches:
+        if batch["model"] != spec["model"]:
+            return "model_changed"
+        originals = list(db.execute("""SELECT m.prompt_ref,a.title,a.publisher,a.published_at,a.snippet
+            FROM swing_news_analysis_articles m JOIN swing_news_articles a ON a.article_id=m.article_id
+            WHERE m.analysis_id=? AND a.market=? AND a.session_date=? AND a.available_at<=?
+            ORDER BY CAST(substr(m.prompt_ref,2) AS INTEGER)""",
+            (batch["id"], market, session, store.iso(cutoff))))
+        if not originals or any(a["prompt_ref"] != f"A{i}" for i, a in enumerate(originals, 1)):
+            return "news_batch_unverified"
+        if json.loads(batch["messages_json"]) != swing_news._messages(market, originals):
+            return "prompt_changed"
+    return None
+
+
 def read_news(db, market, session, cutoff, spec):
     if paused("news"):
         return {"status": "missing", "reason": "disabled", "by_ticker": {}}
@@ -279,6 +321,10 @@ def read_news(db, market, session, cutoff, spec):
         news = swing_news.window(db, market, session, cutoff)
         if news.get("model") and news["model"] != spec["model"]:
             return {**news, "status": "missing", "reason": "model_changed", "by_ticker": {}}
+        if news["status"] == "available" and "prompt" in spec:
+            problem = _news_policy_problem(db, market, session, cutoff, spec)
+            if problem:
+                return {**news, "status": "missing", "reason": problem, "by_ticker": {}}
         return news
     except Exception as exc:
         log.warning("News unavailable at freeze (%s)", type(exc).__name__)
@@ -308,6 +354,7 @@ def freeze(market, session, *, clock=inputs.utc_now):
     missing = not data or data.get("status") == "missing"
     members, ranks = assess(data, news, market, cutoff, comparator, positions, scorer)
     details = {k: v for k, v in data.items() if k not in ("members", "prices", "holding_sectors")}
+    details["price_evidence"] = price_evidence(data, members, spec.get("watchlist", []), cutoff)
     details.update(policy=spec, news={k: v for k, v in news.items() if k != "by_ticker"},
                    counts=dict(Counter(m["action"] for m in members)),
                    discovery=[{"ticker": key, "events": result["events"]}

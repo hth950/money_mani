@@ -90,8 +90,9 @@
 <section class="s-panel">
  <h2>최초 검증 판정 <small>10거래일 기준</small></h2>
  <p class="s-caption">60거래일을 모집하고 20거래일을 더 기다립니다. 성과 자료가 누락되면 두 거래일 내 복구를 시도한 뒤 한 번 판정합니다. 이후 데이터가 복구돼도 최초 판정은 그대로 유지합니다. 모든 기준을 통과해도 주문은 잠긴 상태로 유지됩니다.</p>
- <p class="s-caption">보조 정보 확보율 {{ pct(swing.axis_coverage_pct,False) }} · 충돌 종목 오진입 {{ swing.conflicting_entries }}건</p>
- {% set labels={'coverage_90pct':'평가 가능 비율 90% 이상','no_conflicting_entry':'충돌 종목 오진입 0건','basket_pair_coverage_90pct':'비교군 동시 평가 90% 이상','valid_picked_days_30':'평가를 마친 선별일 30일 이상','positive_net':'평균 순수익률 양수','positive_index_spread':'지수 대비 초과수익 양수','basket_ci_lower_positive':'동일 비중 대비 95% 신뢰구간 하단 양수','leave_one_out_positive':'개별 종목 제외 후 개선 방향 유지','price_pair_coverage_90pct':'가격 선별 동시 평가 90% 이상','price_ci_lower_positive':'가격 선별 대비 95% 신뢰구간 하단 양수','axis_coverage_90pct':'보조 정보 확보율 90% 이상'} %}
+ <p class="s-caption">10거래일 평가 대상의 가격 검증률 {{ pct(swing.price_coverage_pct,False) }} · 보조 정보 확보율 {{ pct(swing.axis_coverage_pct,False) }} · 충돌 종목 오진입 {{ swing.conflicting_entries }}건</p>
+ <p class="s-caption">각 거래소 거래대금 상위 60개와 주간 30종목을 확정하지 못한 날은 성과 비교에서 결측입니다. 가격 검증률은 주간 심사와 당일 종목의 확인 비율 중 낮은 값의 일평균입니다. 확인된 제외 사유도 심사에 포함합니다.</p>
+ {% set labels={'price_coverage_90pct':'가격 검증률 90% 이상','coverage_90pct':'성과 평가 가능 비율 90% 이상','no_conflicting_entry':'충돌 종목 오진입 0건','basket_pair_coverage_90pct':'비교군 동시 평가 90% 이상','valid_picked_days_30':'평가를 마친 선별일 30일 이상','positive_net':'평균 순수익률 양수','positive_index_spread':'지수 대비 초과수익 양수','basket_ci_lower_positive':'동일 비중 대비 95% 신뢰구간 하단 양수','leave_one_out_positive':'개별 종목 제외 후 개선 방향 유지','price_pair_coverage_90pct':'가격 선별 동시 평가 90% 이상','price_ci_lower_positive':'가격 선별 대비 95% 신뢰구간 하단 양수','axis_coverage_90pct':'보조 정보 확보율 90% 이상'} %}
  {% for arm,gate in swing.gates.items() if arm not in ('A','E') %}
    <div class="s-row s-gate"><b>{{ arm }} · {{ arm_name(arm) }}</b>{{ state(gate.status) }}</div>
    {% for key,passed in gate.checks.items() %}<p class="s-caption">{{ '통과' if passed else '미달' }} · {{ labels.get(key,key) }}</p>{% endfor %}

@@ -93,6 +93,7 @@ def test_new_board_links_only_active_evidence_and_never_sends_twice(board_db, mo
     owner = TestClient(app_for_test("owner"))
     html = owner.get("/").text
     assert "실적 발표 원문 (테스트)" in html and "https://example.org/release" in html
+    assert "주간 심사 확인" in html and "주간 종목 범위 미확인" in html and "성과 비교 제외" in html
     assert "0.00000" in html and "테스트 보유 종목" in html and "진입 보류" in html
     notices = []
     def sender(**kw):

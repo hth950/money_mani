@@ -137,6 +137,19 @@ def test_weekly_selection_persists_prior_to_open_and_replays(monkeypatch, tmp_pa
         "NASDAQ": [_issuer(f"A{i:02}", str(i)) for i in range(31)],
         "NYSE": [_issuer("WATCH", "100", board="NYSE")],
     }
+    for board, prefix in (("NASDAQ", "X"), ("NYSE", "Y")):
+        boards[board].extend({**_issuer(f"{prefix}{i:02}", str(i+1000), board=board), "kind": "etf"}
+                             for i in range(60 - len(boards[board])))
+    boards["NASDAQ"][30]["kind"] = "unclassified"
+    security_calls = []
+
+    def filing(item, started):
+        security_calls.append(item["ticker"])
+        return {"status": "verified", "title": "Class A Common Stock", "form": "10-Q",
+                "accepted_at": "2026-11-03T21:03:00+00:00"}
+
+    monkeypatch.setattr(universe.swing_security, "utc_now", lambda: clock[0])
+    monkeypatch.setattr(universe.swing_security, "_fetch", filing)
     with connection.get_db() as db:
         universe.ensure_schema(db)
         master._save_master(db, "US", boards, [], master.stamp(monday - timedelta(minutes=1)))
@@ -182,6 +195,9 @@ def test_weekly_selection_persists_prior_to_open_and_replays(monkeypatch, tmp_pa
     monkeypatch.setattr(universe, "fetch_history", history)
     first = universe.prepare("US", "2026-12-21", ["WATCH"], now=monday)
     assert first["status"] == "available"
+    assert first["weekly_screen"]["complete"] and first["weekly_screen"]["resolved"] == 120
+    from pipeline.swing_session import price_evidence
+    assert price_evidence(first, first["members"], ["WATCH"], monday)["coverage_pct"] == 100
     tickers = {r["ticker"] for r in first["members"]}
     assert len(tickers) == 31 and "A00" not in tickers and "WATCH" in tickers
     assert all(r["eligible"] and r["as_of_session"] == "2026-12-18" for r in first["members"])
@@ -198,12 +214,13 @@ def test_weekly_selection_persists_prior_to_open_and_replays(monkeypatch, tmp_pa
     assert {r["ticker"] for r in tuesday["members"]} == tickers
     assert tuesday["weekly_cutoff_session"] == "2026-12-18"
     assert tuesday["as_of_session"] == "2026-12-21"
+    assert security_calls == ["A30"] and tuesday["weekly_screen"] == first["weekly_screen"]
     assert len(screen_calls) == 1
     with connection.get_db() as db:
         audited = json.loads(db.execute("SELECT screen_evidence FROM swing_weekly_universe").fetchone()[0])
-        assert len(audited["candidates"]) == 32 and all(
-            r["quote_evidence_id"] for r in audited["candidates"]
-        )
+        assert len(audited["candidates"]) == 120
+        assert sum(r["quote_evidence_id"] is not None for r in audited["candidates"]) == 32
+        assert [r["ticker"] for r in audited["candidates"] if r["security_proof"]] == ["A30"]
 
 
 def test_capture_turnover_archives_each_board_once_when_other_provider_lags(monkeypatch, tmp_path):
@@ -328,3 +345,45 @@ def test_krx_dated_file_rejects_intraday_revision_and_pins_postclose_version(mon
         assert len(calls) == 4
     finally:
         ranks.krx_daily_amounts.cache_clear()
+
+
+@pytest.mark.parametrize("defect", ["good", "missing_board", "unilateral", "stale", "duplicate",
+                                     "wrong_issuer", "partial", "no_type"])
+def test_weekly_coverage_includes_both_archived_screens_and_the_original_instruments(defect):
+    from pipeline.swing_session import price_evidence
+
+    session = "2026-12-23"
+    cutoff = datetime(2026, 12, 24, 14, 15, tzinfo=UTC)
+    rows = [{"ticker": f"A{i}", "instrument_id": str(i), "reason": None} for i in range(120)]
+    chosen = [dict(r) for r in rows[:30]]
+    audit = {"candidates": rows, "rankings": {
+        "NASDAQ": {"rows": rows[:60], "session": session}, "NYSE": {"rows": rows[60:], "session": session}}}
+    if defect == "wrong_issuer":
+        chosen[-1]["instrument_id"] = "new"
+    elif defect == "missing_board":
+        del audit["rankings"]["NYSE"]
+    elif defect == "unilateral":
+        audit["rankings"]["NYSE"]["rows"] = rows[:60]
+    elif defect == "stale":
+        audit["rankings"]["NYSE"]["session"] = "2026-12-22"
+    elif defect == "duplicate":
+        audit["rankings"]["NYSE"]["rows"][0] = rows[-1]
+    elif defect in ("partial", "no_type"):
+        for r in rows[-12:]:
+            r["reason"] = "price_history_missing" if defect == "partial" else "security_type_unverified"
+    else:
+        for r in rows[-20:]:
+            r["reason"] = "not_common_stock"
+    screen = universe._screen_summary("US", session, audit, chosen)
+    data = {"weekly_screen": screen, "weekly_observed_at": master.stamp(cutoff)}
+    final = [dict(r, in_weekly_universe=True, eligible=True) for r in chosen]
+    proof = price_evidence(data, final, ["A1"], cutoff)
+    ok = defect in ("good", "partial", "no_type")
+    assert proof["weekly_complete"] == ok
+    assert proof["coverage_pct"] == (100 if defect == "good" else 90 if ok else 0)
+    if ok:
+        for r in final[:6]:
+            r.update(reason="benchmark_invalid_price", eligible=False)
+        assert price_evidence(data, final, ["A1"], cutoff)["coverage_pct"] == 80
+        assert price_evidence(data, final, ["ABSENT"], cutoff)["weekly_complete"] is False
+        assert price_evidence(data, final, [], cutoff-timedelta(seconds=1))["weekly_complete"] is False

@@ -25,11 +25,14 @@ def database(tmp_path, monkeypatch):
     return path
 
 
-def add_run(db, market, session, cutoff, decided, *, version="one", state="complete"):
+def add_run(db, market, session, cutoff, decided, *, version="one", state="complete", details=None):
+    if details is None:
+        # Outcomes tests assume the independent universe check succeeded.
+        details = {"price_evidence": {"weekly_complete": True, "coverage_pct": 100}}
     return db.execute("""
-        INSERT INTO swing_runs(market,session_date,version,cutoff_at,decided_at,state)
-        VALUES (?,?,?,?,?,?)
-    """, (market, session, version, cutoff, decided, state)).lastrowid
+        INSERT INTO swing_runs(market,session_date,version,cutoff_at,decided_at,state,details_json)
+        VALUES (?,?,?,?,?,?,?)
+    """, (market, session, version, cutoff, decided, state, json.dumps(details))).lastrowid
 
 
 def member(db, rid, ticker, board, bench, *, eligible=1, news=None):

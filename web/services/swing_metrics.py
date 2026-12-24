@@ -49,6 +49,7 @@ class Day:
     axis_count: int = 0
     comparison_complete: bool = True
     tickers: dict = field(default_factory=dict)
+    price_coverage_pct: float = 0.
 
     def available(self, arm):
         return self.complete and (arm != "E" or self.comparison_complete)
@@ -325,8 +326,18 @@ def _read_days(db, market, version, schedule, dates, as_of):
         if max(labels.utc_timestamp(row[k]) for k in ("cutoff_at", "decided_at")) > as_of:
             continue
         if row["state"] == "complete":
+            proof = json.loads(row["details_json"]).get("price_evidence") or {}
+            if not isinstance(proof, dict):
+                continue
+            coverage = proof.get("coverage_pct")
+            if (proof.get("weekly_complete") is not True or type(coverage) not in (int, float)
+                    or not 0 <= coverage <= 100):
+                # A surviving watchlist is still observable. It cannot stand in
+                # for the weekly cross section, even on a no-candidate day.
+                continue
             day.position = position
             day.complete = True
+            day.price_coverage_pct = coverage
             runs[row["id"]] = day
     if not runs:
         return list(days.values())
@@ -393,7 +404,7 @@ def _conflict_errors(db, schedule, market, version, dates, as_of):
     return errors
 
 
-def _gate(arm, stats, mature, axis_coverage, conflict_errors=0):
+def _gate(arm, stats, mature, axis_coverage, price_coverage, conflict_errors=0):
     if arm in ("A", "E"):
         return {"status": "reference", "checks": {}}
     if not mature:
@@ -401,6 +412,7 @@ def _gate(arm, stats, mature, axis_coverage, conflict_errors=0):
     required = 0.90 * WINDOW
     checks = {
         "no_conflicting_entry": conflict_errors == 0,
+        "price_coverage_90pct": price_coverage is not None and price_coverage >= 90,
         "coverage_90pct": stats["valid_days"] >= required,
         "basket_pair_coverage_90pct": stats["vs_basket"]["days"] >= required,
         "valid_picked_days_30": stats["valid_picked_days"] >= 30,
@@ -475,13 +487,14 @@ def _read_report(db, market, version, as_of, *, adjudicating):
     days = _read_days(db, market, version, schedule, dates, as_of)
     arms = ("A", "B", "C" if market == "KRX" else "D", "E")
     horizons = {}
-    axis_coverage = None
+    axis_coverage = price_coverage = None
     for horizon in labels.HORIZONS:
         due = [day for day in days if day.position + horizon <= len(schedule)
                and schedule["close"].iloc[day.position + horizon - 1] <= as_of][-WINDOW:]
         baskets = [Basket.from_day(day, horizon) for day in due]
         if horizon == PRIMARY:
             axis_coverage = _pct(sum(d.axis_count for d in due), sum(len(d.eligible) for d in due))
+            price_coverage = _mean(d.price_coverage_pct for d in due)
         horizons[str(horizon)] = {arm: _summarize(due, baskets, horizon, arm, mature) for arm in arms}
         for stats in horizons[str(horizon)].values():
             stats.update(from_date=due[0].date if due else None, to_date=due[-1].date if due else None)
@@ -493,7 +506,8 @@ def _read_report(db, market, version, as_of, *, adjudicating):
     if frozen:
         gates = json.loads(frozen["gates_json"])
     elif adjudicating:
-        gates = {arm: _gate(arm, horizons[str(PRIMARY)][arm], mature, axis_coverage, conflict_errors) for arm in arms}
+        gates = {arm: _gate(arm, horizons[str(PRIMARY)][arm], mature, axis_coverage,
+                            price_coverage, conflict_errors) for arm in arms}
     else:
         status = "awaiting_review" if mature else "collecting"
         gates = {arm: {"status": "reference" if arm in ("A", "E") else status, "checks": {}} for arm in arms}
@@ -512,7 +526,7 @@ def _read_report(db, market, version, as_of, *, adjudicating):
         "round_trip_cost_pct": labels.COST_PCT[market], "bootstrap_samples": BOOTSTRAPS,
         "primary_horizon": PRIMARY, "gate_as_of": frozen["observed_at"] if frozen else None,
         "gate_evidence": json.loads(frozen["evidence_json"]) if frozen else None,
-        "conflicting_entries": conflict_errors,
+        "conflicting_entries": conflict_errors, "price_coverage_pct": price_coverage,
         "label_failures": failures, "window": {
             "start": fixed[0] if fixed else None, "end": fixed[-1] if fixed else None,
             "planned_sessions": WINDOW, "matures_at": maturity.isoformat() if maturity is not None else None,

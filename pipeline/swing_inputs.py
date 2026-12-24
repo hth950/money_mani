@@ -13,7 +13,7 @@ import zlib
 import pandas as pd
 
 from llm.client import openrouter_model
-from market_data import swing_universe, swing_valuation
+from market_data import swing_security, swing_universe, swing_valuation
 from market_data.calendar import completed_sessions, session_times
 from market_data.swing_master import get
 from market_data.selection_shadow_sources import ShadowSources
@@ -43,6 +43,11 @@ def watchlist(market):
     return list(dict.fromkeys(str(t).strip().upper() for t in cfg["custom_tickers"]))
 
 
+def prompt_digest(market):
+    """Bind the market, ticker format and model instructions (without the changing articles)."""
+    return hashlib.sha256(store.dumps(swing_news._messages(market, [])).encode()).hexdigest()
+
+
 def policy(market):
     """Bind the decision rules, issuer prompt and model to a prospective cohort."""
     cfg = load_config()["llm"]
@@ -58,10 +63,12 @@ def policy(market):
         "consensus_threshold": CONSENSUS_THRESHOLD, "market": market,
         "comparator": catalog[-1] if catalog else None,
         "portfolio_risk": swing_exposure.VERSION, "risk": load_entry_risk_config(),
+        "price_coverage": "weekly_and_daily_v1",
+        "security_type": swing_security.VERSION if market == "US" else "kis_master",
         "provider": cfg.get("provider", "openrouter"),
         "model": openrouter_model(cfg, "lite"),
         "news": swing_news.VERSION, "valuation": swing_valuation.VERSION,
-        "prompt": hashlib.sha256(swing_news._PROMPT.encode()).hexdigest(),
+        "prompt": prompt_digest(market),
         "watchlist": watchlist(market), "label": VERSION, "horizons": list(HORIZONS),
         "cost_pct": COST_PCT[market],
         "macro": {k: value for k, value in load_config("scoring.yaml").get("macro", {}).items()
@@ -253,7 +260,8 @@ def prepare(market, session, *, clock=utc_now):
         return {"status": "missing", "reason": "outside_preparation_window"}
     version, spec, _ = policy(market)
     master = swing_universe.refresh_master(market)
-    data = swing_universe.prepare(market, session, spec["watchlist"], now=clock())
+    data = swing_universe.prepare(market, session, spec["watchlist"], now=clock(),
+                                  allow_filings=not paused("filings"))
     bars = data.pop("bars", {})
     data.update(market=market, session_date=session, policy=spec, master=master)
     rows = [m for m in data["members"] if m["eligible"]]
