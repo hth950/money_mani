@@ -1,0 +1,297 @@
+"""Venue clocks, real ledger scoping and side-effect safety."""
+from datetime import datetime, timedelta
+import json
+
+import numpy as np
+import pandas as pd
+import pytest
+
+from market_data.calendar import completed_sessions, schedule
+from pipeline import swing_clock, swing_disclosures, swing_holdings as holdings
+from web.db import connection
+from web.services import swing_store as store
+
+DAY = "2026-12-24"
+
+
+def stamp(s):
+    return datetime.fromisoformat(s)
+
+
+@pytest.fixture
+def ledger(tmp_path, monkeypatch):
+    monkeypatch.setattr(connection, "DB_PATH", tmp_path / "holdings.db")
+    connection.init_db()
+    with connection.get_db() as db:
+        store.ensure_schema(db)
+        holdings.universe.ensure_schema(db)
+        db.execute("""INSERT INTO swing_listing_history
+            VALUES('US','LMT','2026-11-01T00:00:00.000000+00:00',NULL,'USLMT',?)""",
+            (json.dumps({"instrument_id": "USLMT", "ticker": "LMT", "board": "NASDAQ"}),))
+
+
+def test_exchange_relative_jobs_adjust_for_dst_early_closes_and_year_end():
+    for market, expected, start in (
+        ("US", DAY, "2026-12-24T13:30Z"),
+        ("US", "2026-06-16", "2026-06-16T12:30Z"),
+        ("KRX", DAY, "2026-12-23T23:00Z"),
+        ("KRX", "2027-01-04", "2027-01-04T00:00Z"),
+    ):
+        for group, offset in [("prepare", 0), ("news", 30), ("freeze", 45)]:
+            at = stamp(start) + timedelta(minutes=offset)
+            assert swing_clock.due(market, group, at - timedelta(seconds=1)) is None
+            assert swing_clock.due(market, group, at) == (expected, group)
+        assert swing_clock.due(market, "freeze", stamp(start) + timedelta(hours=1)) is None
+    assert swing_clock.due("KRX", "prepare", stamp("2026-12-30T23:00Z")) is None
+    assert swing_clock.due("US", "holdings", stamp("2026-12-24T18:10Z")) is None
+    assert swing_clock.due("US", "filings", stamp("2026-12-24T18:40Z")) is None
+    assert swing_clock.due("US", "settle", stamp("2026-12-24T18:45Z")) == (DAY, "settle")
+    assert swing_clock.due("US", "news", stamp("2026-12-25T14:00Z")) is None
+
+
+def test_scheduler_claims_once_and_manual_call_cannot_change_decision(ledger, monkeypatch):
+    calls = []
+    monkeypatch.setattr(swing_clock, "_execute",
+                        lambda *args: calls.append(args[:3]) or {"status": "complete"})
+    for _ in range(2):
+        for group in swing_clock.GROUPS:
+            swing_clock.tick("US", group, clock=lambda: stamp("2026-12-24T14:15:10Z"))
+    assert calls == [("US", DAY, "freeze")]
+    monkeypatch.setenv("MONEY_MANI_SWING_PAUSED", "1")
+    for group in swing_clock.GROUPS:
+        swing_clock.tick("US", group, clock=lambda: stamp("2026-12-24T14:40:10Z"))
+    assert calls[-1] == ("US", DAY, "holdings")
+    assert len(calls) == 2
+
+
+def seed():
+    with connection.get_db() as db:
+        db.execute("""INSERT INTO positions
+            (ticker,market,strategy_name,entry_price,entry_date)
+            VALUES ('LMT','US','demo',100,'2026-12-14')""")
+        db.execute("""INSERT INTO paper_positions
+            (ticker,ticker_name,market,quantity,avg_price,remaining_cost,opened_at)
+            VALUES ('LMT','LMT','US',2,100,200,'2026-12-14 15:50:00')""")
+
+
+def daily(market, ticker, start, end, **kwargs):
+    sessions = schedule(market).loc[start:end].index
+    pct = np.linspace(100., 90., len(sessions))
+    return pd.DataFrame({"Open": pct, "Close": pct, "High": pct+2., "Low": pct-1.,
+                         "Volume": 500000, "Stock Splits": 0.}, index=sessions)
+
+
+def test_separate_books_get_marks_exit_priority_once_and_avoided_loss(ledger):
+    seed()
+    notifications = []
+    def send(**kwargs):
+        notifications.append(kwargs["content"])
+        return True
+    for minute in (16, 17):
+        result = holdings.refresh("US", DAY, clock=lambda: stamp(f"2026-12-24T14:{minute}Z"),
+                                  fetch=daily, send=send)
+        assert result["actions"] == {"EXIT_REVIEW": 2}
+    assert len(notifications) == 2 and all("청산 검토" in msg for msg in notifications)
+    with connection.get_db() as db:
+        assert db.execute("SELECT count(*) FROM swing_holding_events").fetchone()[0] == 4
+        assert db.execute("SELECT count(*) FROM paper_position_marks").fetchone()[0] == 2
+        assert db.execute("SELECT status FROM positions").fetchone()[0] == "open"
+        assert not db.execute("SELECT 1 FROM paper_trades").fetchone()
+    result = holdings.refresh_exit_labels("US", now=stamp("2027-02-10T20:00Z"), fetch=daily)
+    assert result == {"measured": 6, "missing": 0}
+    assert holdings.refresh_exit_labels("US", now=stamp("2027-02-10T20:00Z"), fetch=daily)["measured"] == 0
+    with connection.get_db() as db:
+        effects = db.execute("SELECT exit_date,avoided_loss_pct FROM swing_exit_labels").fetchall()
+        assert all(row[0] == DAY and row[1] > 0 for row in effects)
+
+
+def test_stale_price_never_becomes_a_fresh_mark_and_sell_still_warns(ledger):
+    seed()
+    when = stamp("2026-12-24T14:16Z")
+    def stale(*args, **kwargs):
+        return daily(*args, **kwargs).iloc[:-1]
+    with connection.get_db() as db:
+        rid = db.execute("""INSERT INTO swing_runs
+            (market,session_date,version,cutoff_at,decided_at,state)
+            VALUES ('US',?,'v1',?,?,'complete')""", (DAY, store.iso(when), store.iso(when))).lastrowid
+        db.execute("""INSERT INTO swing_members(run_id,ticker,instrument_id,eligible,features_json)
+            VALUES (?,'LMT','USLMT',1,?)""", (rid, json.dumps({"sell_consensus": True})))
+    r = holdings.refresh("US", DAY, clock=lambda: when, fetch=stale, send=lambda **k: True)
+    assert r["actions"] == {"EXIT_REVIEW": 2}
+    with connection.get_db() as db:
+        assert not db.execute("SELECT 1 FROM paper_position_marks").fetchone()
+        assert db.execute("SELECT last_refresh_error FROM paper_positions").fetchone()[0]
+    r = holdings.refresh("US", "2026-12-28", clock=lambda: stamp("2026-12-28T14:15Z"),
+                         fetch=stale, send=lambda **k: True)
+    assert r["actions"] == {"UNAVAILABLE": 2}
+
+
+def test_intraday_requires_fresh_regular_session_timestamp(monkeypatch):
+    now = stamp("2026-12-24T16:45Z")
+    payload = {"meta": {"symbol": "LMT", "regularMarketTime": int((now - timedelta(days=1)).timestamp()),
+                        "exchangeTimezoneName": "America/New_York"}}
+    class Response:
+        def json(self):
+            return {"chart": {"result": [payload]}}
+    monkeypatch.setattr(holdings, "get", lambda *a, **kw: Response())
+    with pytest.raises(ValueError, match="unverified_intraday_price"):
+        holdings.live_bar("US", "LMT", "NASDAQ", stamp("2026-12-24T14:30Z"), now)
+
+
+def test_disclosure_first_seen_is_immutable_and_time_precision_is_honest(ledger):
+    observed = {"status": "available", "observed_at": "2026-12-24T01:00:00+00:00",
+                "provider": "dart", "details": {"disclosure_type": "B", "events": [
+                    {"id": "20261224000123", "receipt_date": "20261224", "title": "주요사항 보고서"},
+                    {"id": "20261225000123", "receipt_date": "20261225", "title": "미래 공시"}]}}
+    row, = swing_disclosures.record("KRX", "0126Z0", "KR123", observed)
+    assert row[1:3] == ("2026-12-24", "date")
+    assert not swing_disclosures.record("KRX", "0126Z0", "KR123", observed)
+    with connection.get_db() as db:
+        assert db.execute("SELECT count(*) FROM swing_disclosures").fetchone()[0] == 1
+
+
+def test_strategy_entry_time_normalized_and_malformed_position_isolated(ledger):
+    seed()
+    with connection.get_db() as db:
+        db.execute("UPDATE positions SET entry_date='2026-12-15T02:10:15Z',max_holding_days=1")
+        db.execute("UPDATE paper_positions SET opened_at='bad clock'")
+        rows = {r['ledger']: r for r in holdings.open_rows(db, "US")}
+        assert rows["strategy"]["entry_date"] == "2026-12-14"
+        assert rows["paper"]["entry_date"] is None
+    result = holdings.refresh("US", DAY, clock=lambda: stamp("2026-12-24T14:16Z"),
+                              fetch=daily, send=lambda **kw: True)
+    assert result["actions"] == {"EXIT_REVIEW": 1, "UNAVAILABLE": 1}
+    with connection.get_db() as db:
+        assert db.execute("SELECT json_extract(details_json,'$.expired') FROM swing_holding_events "
+                          "WHERE ledger='strategy'").fetchone()[0] == 1
+
+
+def test_identity_reuse_cannot_revalue_positions_or_fill_sale(ledger, monkeypatch):
+    from web.services.paper_quote_service import PaperQuoteService, PaperQuoteUnavailable
+
+    seed()
+    now = stamp("2026-12-24T14:16Z")
+    monkeypatch.setattr(holdings, "utc_now", lambda: now)
+    monkeypatch.setattr(holdings.universe, "fetch_history", daily)
+    holdings.refresh("US", DAY, clock=lambda: now - timedelta(minutes=1), fetch=daily, send=lambda **kw: True)
+    with connection.get_db() as db:
+        db.execute("UPDATE swing_listing_history SET valid_to='2026-12-24T14:15:30.000000+00:00'")
+        db.execute("""INSERT INTO swing_listing_history
+            VALUES('US','LMT','2026-12-24T14:15:30.000000+00:00',NULL,'NEW',?)""",
+            (json.dumps({"instrument_id": "NEW", "ticker": "LMT", "board": "NASDAQ"}),))
+    with pytest.raises(PaperQuoteUnavailable):
+        PaperQuoteService().get_quote("US", "LMT")
+    result = holdings.refresh("US", DAY, clock=lambda: now, fetch=daily, send=lambda **kw: True)
+    assert result["actions"] == {"UNAVAILABLE": 2}
+    assert holdings.refresh_exit_labels("US", now=stamp("2027-02-10T20:00Z"), fetch=daily) == {
+        "measured": 0, "missing": 6}
+
+
+def test_only_verified_delayed_close_can_value_and_sell_paper_on_holiday(ledger, monkeypatch):
+    from web.services.paper_trading_service import PaperTradingService
+    from web.services.paper_quote_service import PaperQuoteUnavailable
+
+    seed()
+    now = stamp("2026-12-25T16:00Z")
+    monkeypatch.setattr(holdings, "utc_now", lambda: now)
+    monkeypatch.setattr(holdings.universe, "fetch_history", daily)
+    service = PaperTradingService()
+    sell = dict(market="US", ticker="LMT", side="SELL", quantity=1, idempotency_key="holiday-close")
+    quote = service.preview_order(sell)
+    assert quote["is_delayed"] and quote["estimated_price"] == 90
+    assert stamp(quote["price_at"]) == stamp("2026-12-24T18:00Z")
+    assert "_bars" not in quote
+    assert holdings.mark_paper_positions(service, "manual", clock=lambda: now)["succeeded"] == 1
+    with connection.get_db() as db:
+        assert db.execute("SELECT ledger FROM swing_holding_events").fetchone()[0] == "paper"
+        assert db.execute("SELECT score_decision FROM paper_position_marks").fetchone()[0] == "WATCH"
+    assert service.place_order(sell)["position"]["quantity"] == 1
+    monkeypatch.setattr(holdings.universe, "fetch_history", lambda *a, **k: daily(*a, **k).iloc[:-1])
+    with pytest.raises(PaperQuoteUnavailable):
+        service.preview_order(sell)
+    with pytest.raises(PaperQuoteUnavailable):
+        service.place_order({**sell, "idempotency_key": "stale-close"})
+    assert len(service.list_trades()["items"]) == 1
+
+
+def test_flag_cannot_restart_legacy_monitor_during_observation():
+    from web.services.monitor_service import get_realtime_policy
+    assert not get_realtime_policy({"realtime": {"enabled": True}})["enabled"]
+
+
+def test_transient_recovery_bounded_and_paid_news_not_repeated(ledger, monkeypatch):
+    attempts = []
+    def fail(*args):
+        attempts.append(args[2])
+        raise TimeoutError()
+    monkeypatch.setattr(swing_clock, "_execute", fail)
+    for step in [0, 1, 5, 10, 12]:
+        now = stamp("2026-12-24T14:00Z") + timedelta(minutes=step)
+        swing_clock.tick("US", "prepare", clock=lambda: now)
+        swing_clock.tick("US", "news", clock=lambda: now)
+    assert attempts.count("prepare") == 3 and attempts.count("news") == 1
+    for when in ["14:30", "14:40"]:
+        now = stamp("2026-12-24T" + when + "Z")
+        assert swing_clock.tick("US", "freeze", clock=lambda: now) is None
+    with connection.get_db() as db:
+        assert db.execute("SELECT count(*) FROM swing_runs").fetchone()[0] == 1
+        run = store.latest_run(db, "US")
+        assert run["state"] == "unavailable" and run["reason"] == "missed_premarket_decision"
+        assert stamp(run["decided_at"]) == stamp("2026-12-24T14:30Z")
+        assert not db.execute("SELECT 1 FROM swing_decisions").fetchone()
+
+
+def test_no_phantom_first_day_or_off_clock_manual_news(ledger, monkeypatch):
+    from web.services.market_intel_service import MarketIntelService
+    from pipeline import swing_news
+    when = stamp("2026-12-24T14:40Z")
+    swing_clock.tick("US", "freeze", clock=lambda: when)
+    with connection.get_db() as db:
+        assert store.latest_run(db, "US") is None
+    monkeypatch.setenv("MONEY_MANI_SWING_PAUSED", "1")
+    monkeypatch.setattr(swing_news, "collect", lambda *a, **kw: pytest.fail("unexpected manual cost"))
+    assert MarketIntelService().run_scan_now("us_midday")["status"] == "skipped"
+
+
+def test_dated_vix_checks_exact_session_and_valid_prices(monkeypatch):
+    from pipeline import swing_inputs as inputs
+    class Response:
+        text = "DATE,OPEN,HIGH,LOW,CLOSE\n12/22/2026,18,19,16,17\n"
+    c = inputs.MacroCollector()
+    c._config["enabled"] = True
+    monkeypatch.setattr(inputs, "MacroCollector", lambda: c)
+    monkeypatch.setattr(inputs, "get", lambda *args: Response)
+    def at():
+        return stamp("2026-12-24T14:00Z")
+    assert inputs.dated_vix(at)["status"] == "missing"
+    Response.text += "12/23/2026,17,18,15,15.68\n"
+    result = inputs.dated_vix(at)
+    assert result["details"]["session"] == "2026-12-23"
+    assert result["details"]["vix"] == 15.68
+    Response.text = Response.text.replace("15.68", "100")
+    assert inputs.dated_vix(at)["status"] == "invalid"
+
+
+def test_sec_mapping_must_match_the_issuer_at_preparation():
+    from pipeline.swing_inputs import disclosure
+    class SEC:
+        def sec(self, ticker, at):
+            return {"status": "available", "details": {"cik": 4000, "events": []}}
+    now = lambda: stamp("2026-12-24T14:15Z")
+    assert disclosure(SEC(), "US", "GOLD", now, issuer_id="004000")["status"] == "available"
+    assert disclosure(SEC(), "US", "GOLD", now, issuer_id="5000")["status"] == "invalid"
+    assert disclosure(SEC(), "US", "GOLD", now)["status"] == "invalid"
+
+
+def test_stage_pauses_never_disable_holding_checks_or_unlock_entry(ledger):
+    from pipeline.swing_controls import paused
+    from web.services.paper_trading_service import PaperTradingConflict, PaperTradingService
+    directory = connection.DB_PATH.parent
+    (directory / ".pause-swing-news").touch()
+    assert paused("news") and not paused("freeze") and not paused("settle")
+    (directory / ".pause-swing").touch()
+    assert paused("freeze") and paused("prepare") and not paused("settle")
+    (directory / ".pause-swing-performance").touch()
+    assert paused("settle") and not paused("holdings")
+    with pytest.raises(PaperTradingConflict):
+        PaperTradingService().preview_order({"market": "US", "ticker": "LMT", "quantity": 1, "side": "BUY"})

@@ -319,6 +319,16 @@ def _title_key(title: str) -> str:
     return "".join(c for c in unicodedata.normalize("NFKC", title).casefold() if c.isalnum())
 
 
+# Filter calls to participate in a poll, not reporting about survey results.
+_NON_EDITORIAL = re.compile(
+    r"^\s*(?:[\[(【]?\s*(?:광고|유료\s*광고|협찬|설문(?:조사)?|투표|공지|이벤트|"
+    r"sponsored(?:\s+(?:content|post|article))?|advertorial|advertisement|paid post|poll|survey)"
+    r"\s*(?:[\])】]|:|：|\s+-\s+)|(?:take|join|answer|vote in)\s+(?:our|the|a)\s+(?:poll|survey)\b)",
+    re.I,
+)
+_NON_ARTICLE_PATH = re.compile(r"/(?:archives?|polls?|surveys?|sponsored|advertorial|board|galleries|forum)(?:[/?]|$)", re.I)
+
+
 def _examine(market: str, item: dict, seen_at: datetime, win: Window) -> dict:
     """Describe one search result and give the reason when it cannot be used."""
     title = item.get("title") if isinstance(item.get("title"), str) else ""
@@ -357,6 +367,9 @@ def _examine(market: str, item: dict, seen_at: datetime, win: Window) -> dict:
         article["reason"] = "after_cutoff"
     elif published <= win.start:
         article["reason"] = "stale"
+    elif (_NON_EDITORIAL.match(title) or _NON_ARTICLE_PATH.search(link[0])
+          or link[1] == "gall.dcinside.com"):
+        article["reason"] = "non_editorial"
     if link:
         # Snippets vary with the query, so they do not make an article new.
         article["article_id"] = _hash([market, link[0], title_key])[:20]

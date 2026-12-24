@@ -49,9 +49,12 @@ def cmd_scan(args):
     from web.services.scan_service import ScanService
     result = ScanService().run_scan(include_signals=True)
     n = len(result.get("signals", []))
-    print(f"\nScan complete: {n} signal(s) found on {result['date']}")
-    for s in result.get("signals", []):
-        print(f"  {s['signal_type']} {s['ticker_name']}({s['ticker']}) @ {s['price']:,.0f} [{s['strategy_name']}]")
+    print(f"\n{result['date']} · 유효한 관찰·보류 기록 {n}건 · 신규 진입 잠금")
+    if result.get("skipped"):
+        print("새로 실행할 장전 작업이 없습니다.")
+    for item in result.get("signals", []):
+        print(f"  {item['market']} {item['ticker_name']} ({item['ticker']}) "
+              f"{item['action']} · {item['session_date']} · {item['reason']}")
 
 
 def cmd_schedule(args):

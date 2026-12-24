@@ -61,6 +61,8 @@ class DiscordNotifier:
             logger.warning("Nothing to send (no content or embed provided).")
             return False
 
+        # Article titles, issuer names and report text are external input.
+        payload["allowed_mentions"] = {"parse": []}
         for attempt in range(1, self.MAX_RETRIES + 1):
             try:
                 response = requests.post(self.webhook_url, json=payload, timeout=10)

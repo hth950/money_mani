@@ -43,6 +43,7 @@ class ExitScorer:
         entry_price: float,
         entry_date: str,
         ohlcv_df: pd.DataFrame,
+        *, session_date: str | None = None,
     ) -> dict:
         """Evaluate whether to hold or sell a position.
 
@@ -83,7 +84,8 @@ class ExitScorer:
         min_days = self.config.get("min_holding_days", 2)
         try:
             entry_dt = datetime.strptime(entry_date, "%Y-%m-%d")
-            today = datetime.now(KST).replace(tzinfo=None)
+            today = (datetime.strptime(session_date, "%Y-%m-%d") if session_date
+                     else datetime.now(KST).replace(tzinfo=None))
             holding_days = (today - entry_dt).days
             if holding_days < min_days:
                 return self._hold_result(f"Min holding period ({min_days}d)", ticker)

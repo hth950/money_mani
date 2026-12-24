@@ -19,10 +19,11 @@ def get_realtime_policy(config: dict | None = None) -> dict:
     try:
         settings = config if config is not None else load_config()
         realtime = settings.get("realtime", {})
-        enabled = realtime.get("enabled") is True
         configured_reason = str(realtime.get("disabled_reason") or "").strip()
-        reason = None if enabled else (configured_reason or DEFAULT_DISABLED_REASON)
-        return {"enabled": enabled, "disabled_reason": reason}
+        reason = configured_reason or DEFAULT_DISABLED_REASON
+        if realtime.get("enabled") is True:
+            reason = "스윙 검증 중에는 종전 실시간 매매 모니터를 시작할 수 없습니다."
+        return {"enabled": False, "disabled_reason": reason}
     except Exception as exc:
         logger.error("Failed to load realtime monitor policy: %s", exc)
         return {

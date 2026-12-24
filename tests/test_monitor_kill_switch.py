@@ -220,7 +220,6 @@ def test_disabled_scheduler_registers_stops_but_not_start_jobs(
             **DISABLED_CONFIG,
         },
     )
-    monkeypatch.setattr(scheduler_module, "_preload_sent_signals", lambda: None)
 
     scheduler_module.start_scheduler()
 
@@ -231,7 +230,7 @@ def test_disabled_scheduler_registers_stops_but_not_start_jobs(
     assert {"monitor_krx_stop", "monitor_us_stop"} <= ids
 
 
-def test_scheduler_registers_fixed_intraday_full_rescore(
+def test_scheduler_registers_independent_venue_clocks(
     scheduler_module, monkeypatch
 ):
     monkeypatch.setattr(
@@ -243,40 +242,29 @@ def test_scheduler_registers_fixed_intraday_full_rescore(
             **DISABLED_CONFIG,
         },
     )
-    monkeypatch.setattr(scheduler_module, "_preload_sent_signals", lambda: None)
 
     scheduler_module.start_scheduler()
 
     scheduler = scheduler_module._dummy_scheduler_class.instances[-1]
     jobs = {job["id"]: job for job in scheduler.jobs}
     assert "rescore_10min" not in jobs
-    assert "full_rescore_intraday" in jobs
-    full_rescore = jobs["full_rescore_intraday"]
-    assert full_rescore["name"] == "Full Rescore Intraday"
-    assert full_rescore["func"] is scheduler_module._run_rescore
-    assert full_rescore["trigger"].kwargs == {
-        "minute": "30",
-        "hour": "9,11,13,15",
-        "day_of_week": "mon-fri",
-        "timezone": "Asia/Seoul",
-    }
-    assert jobs["flow_rescore"]["func"] is scheduler_module._run_flow_and_rescore
+    for legacy in ("full_rescore_intraday", "daily_scan", "evening_report", "flow_rescore"):
+        assert legacy not in jobs
+    for market in ("KRX", "US"):
+        for group in ("prepare", "news", "freeze", "holdings", "filings", "turnover", "settle"):
+            job = jobs[f"swing_{market.lower()}_{group}"]
+            assert job["func"] is scheduler_module._swing_tick
+            assert job["kwargs"] == {"market": market, "group": group}
+            assert job["trigger"].kwargs == {"minute": "*", "second": 0, "timezone": "UTC"}
 
 
-def test_intel_scan_still_triggers_immediate_rescore(
-    scheduler_module, monkeypatch
-):
+def test_swing_tick_never_triggers_legacy_rescoring(scheduler_module, monkeypatch):
+    from pipeline import swing_clock
     calls = []
-    monkeypatch.setattr(
-        scheduler_module,
-        "MarketIntelScanner",
-        lambda: types.SimpleNamespace(scan=lambda scan_type: {"type": scan_type}),
-    )
-    monkeypatch.setattr(scheduler_module, "_run_rescore", lambda: calls.append(True))
-
-    scheduler_module._run_intel_scan("midday")
-
-    assert calls == [True]
+    monkeypatch.setattr(swing_clock, "tick", lambda *args: calls.append(args))
+    monkeypatch.setattr(scheduler_module, "_run_rescore", lambda: pytest.fail("legacy rescore"))
+    scheduler_module._swing_tick("US", "news")
+    assert calls == [("US", "news")]
 
 
 def test_monitor_page_contains_disabled_reason_and_start_guard():

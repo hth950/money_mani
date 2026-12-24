@@ -668,6 +668,10 @@ class MacroCollector:
         if vix is None or vix <= 0:
             return {"score": 0.5, "details": {"source": "yfinance", "data_status": "unavailable", "reason": "vix_unavailable"}}
 
+        return self.score_vix(vix, "yfinance")
+
+    def score_vix(self, vix: float, source: str) -> dict:
+        """Apply the same regime mapping to a dated, verified closing value."""
         # Piecewise-linear interpolation (preferred) or step function fallback
         anchors = self._config.get("vix_anchors")
         if anchors:
@@ -691,7 +695,7 @@ class MacroCollector:
         return {
             "score": round(vix_score, 4),
             "details": {
-                "source": "yfinance", "data_status": "available", "vix": round(vix, 2), "regime": regime,
+                "source": source, "data_status": "available", "vix": round(vix, 2), "regime": regime,
                 "observed_at": datetime.now(timezone.utc).isoformat(),
             },
         }

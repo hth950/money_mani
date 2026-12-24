@@ -7,12 +7,7 @@ import os
 from apscheduler.schedulers.blocking import BlockingScheduler
 from apscheduler.triggers.cron import CronTrigger
 
-from pipeline.evening_report import EveningReport
-from pipeline.nightly import NightlyOrchestrator
 from pipeline.runner import PipelineRunner
-from pipeline.market_intel import MarketIntelScanner
-from pipeline.intel_price_tracker import IntelPriceTracker
-from pipeline.correlation_logger import CorrelationLogger
 from utils.config_loader import load_config
 from web.services.monitor_service import get_realtime_policy
 from web.services.scan_service import ScanService
@@ -49,13 +44,6 @@ def _run_daily_scan():
         gc.collect()
 
 
-
-def _collect_selection_shadow():
-    from pipeline.selection_shadow import collect_pending
-
-    logger.info("Selection shadow collection: %s", collect_pending(load_config()))
-
-
 def _refresh_selection_labels():
     from web.services.decision_label_service import DecisionLabelService
 
@@ -67,31 +55,9 @@ def _refresh_selection_labels():
             logger.exception("Selection label refresh failed for %s", update.__name__)
 
 
-def _run_evening_report():
-    """Job: nightly orchestrator (19:00 KST) - P&L, positions, analytics, knowledge."""
-    try:
-        logger.info("=== Nightly Orchestrator Job Started ===")
-        orchestrator = NightlyOrchestrator()
-        result = orchestrator.run()
-        logger.info(f"Nightly orchestrator result: {result}")
-    except Exception as e:
-        logger.error(f"Nightly orchestrator job failed: {e}", exc_info=True)
-    finally:
-        gc.collect()
-
-
-def _run_intel_scan(scan_type: str = "pre_market"):
-    """Job: market intelligence scan."""
-    try:
-        logger.info(f"=== Intel Scan Job Started ({scan_type}) ===")
-        scanner = MarketIntelScanner()
-        result = scanner.scan(scan_type)
-        logger.info(f"Intel scan result: {result}")
-        _run_rescore()  # 인텔 스캔 직후 전 종목 재스코어링
-    except Exception as e:
-        logger.error(f"Intel scan job failed: {e}", exc_info=True)
-    finally:
-        gc.collect()
+def _swing_tick(market, group):
+    from pipeline.swing_clock import tick
+    return tick(market, group)
 
 
 def _run_rescore():
@@ -126,43 +92,6 @@ def _refresh_paper_positions_after_rescore():
         # completion behavior.
         logger.error("Paper position refresh after rescore failed: %s", e)
         return None
-
-
-def _run_flow_and_rescore():
-    """장 마감 후 flow_cache 무효화 → 전 종목 재스코어링."""
-    try:
-        from scoring.data_collectors import _flow_cache
-        _flow_cache._store.clear()  # 강제 만료
-        logger.info("Flow cache cleared for post-market rescore")
-        _run_rescore()
-    except Exception as e:
-        logger.error(f"Flow rescore failed: {e}")
-
-
-def _run_intel_price_tracker():
-    """Job: update intel issue price tracking."""
-    try:
-        logger.info("=== Intel Price Tracker Job Started ===")
-        tracker = IntelPriceTracker()
-        result = tracker.run()
-        logger.info(f"Price tracker result: {result}")
-    except Exception as e:
-        logger.error(f"Intel price tracker job failed: {e}", exc_info=True)
-    finally:
-        gc.collect()
-
-
-def _run_correlation_logger():
-    """Job: log intel-signal correlations."""
-    try:
-        logger.info("=== Correlation Logger Job Started ===")
-        cl = CorrelationLogger()
-        result = cl.run()
-        logger.info(f"Correlation logger result: {result}")
-    except Exception as e:
-        logger.error(f"Correlation logger job failed: {e}", exc_info=True)
-    finally:
-        gc.collect()
 
 
 def _start_monitor(market_filter: str = None):
@@ -216,7 +145,10 @@ def _stop_monitor():
 
 
 def _run_research_refresh():
-    """Job: weekly research refresh."""
+    """Existing weekly research stays separate from prospective observations."""
+    from pipeline.swing_controls import paused
+    if paused("research"):
+        return
     try:
         logger.info("=== Research Refresh Job Started ===")
         runner = PipelineRunner()
@@ -238,19 +170,6 @@ def _reset_dart_counter():
         logger.error(f"DART counter reset failed: {e}")
 
 
-def _run_correlation_report():
-    """Job: weekly score-return correlation report."""
-    try:
-        logger.info("=== Weekly Correlation Report Job Started ===")
-        from pipeline.correlation_report import CorrelationReport
-        result = CorrelationReport().run()
-        logger.info(f"Correlation report result: {result}")
-    except Exception as e:
-        logger.error(f"Correlation report job failed: {e}", exc_info=True)
-    finally:
-        import gc; gc.collect()
-
-
 def start_scheduler():
     """Start the APScheduler with configured jobs."""
     config = load_config()
@@ -260,28 +179,19 @@ def start_scheduler():
     job_defaults = {"coalesce": True, "max_instances": 1, "misfire_grace_time": 300}
     scheduler = BlockingScheduler(job_defaults=job_defaults)
 
-    # Daily scan job (8:00 KST, weekdays)
-    daily_cfg = sched_cfg.get("daily_scan", {})
-    if daily_cfg.get("cron"):
-        parts = daily_cfg["cron"].split()
-        tz = daily_cfg.get("timezone", tz)
-        trigger = CronTrigger(
-            minute=parts[0], hour=parts[1], day=parts[2],
-            month=parts[3], day_of_week=parts[4], timezone=tz
-        )
-        scheduler.add_job(_run_daily_scan, trigger, id="daily_scan", name="Daily Scan")
-        logger.info(f"Scheduled daily scan: {daily_cfg['cron']} ({tz})")
-
-        scheduler.add_job(
-            _collect_selection_shadow,
-            CronTrigger(day_of_week="mon-fri", hour="8-10", minute="5,15,25,35,45,55", timezone=tz),
-            id="selection_shadow", name="Collect prospective selection inputs",
-        )
-        scheduler.add_job(
-            _refresh_selection_labels,
-            CronTrigger(hour=7, minute=10, timezone=tz),
-            id="selection_labels", name="Refresh executable-price outcomes",
-        )
+    # Independent workers ensure slow optional feeds cannot delay the freeze
+    # or the open-position checks. SQLite leases survive scheduler restarts.
+    from pipeline.swing_clock import GROUPS
+    for market in ("KRX", "US"):
+        for group in GROUPS:
+            scheduler.add_job(
+                _swing_tick, CronTrigger(minute="*", second=0, timezone="UTC"),
+                id=f"swing_{market.lower()}_{group}", name=f"Swing {market} {group}",
+                kwargs={"market": market, "group": group},
+            )
+    # Complete older label cohorts in their original ledger only.
+    scheduler.add_job(_refresh_selection_labels, CronTrigger(hour=7, minute=10, timezone=tz),
+                      id="selection_labels", name="Finish archived decision labels")
 
     # Realtime monitor auto-start/stop. Start jobs are not registered while
     # the fail-closed switch is active; stop jobs remain available so an
@@ -325,15 +235,6 @@ def start_scheduler():
     )
     logger.info("Scheduled monitor auto-stop: 06:05 KST (US hours)")
 
-    # Evening performance report (19:00 KST, weekdays)
-    scheduler.add_job(
-        _run_evening_report,
-        CronTrigger(minute="0", hour="19", day_of_week="mon-fri", timezone=tz),
-        id="evening_report",
-        name="Evening Performance Report",
-    )
-    logger.info("Scheduled evening report: 19:00 KST (weekdays)")
-
     # Research refresh job (weekly)
     research_cfg = sched_cfg.get("research_refresh", {})
     if research_cfg.get("cron") and research_cfg.get("enabled", True) is not False:
@@ -346,64 +247,6 @@ def start_scheduler():
         scheduler.add_job(_run_research_refresh, trigger, id="research_refresh", name="Research Refresh")
         logger.info(f"Scheduled research refresh: {research_cfg['cron']} ({tz_r})")
 
-    # Market intelligence scans (4 times daily)
-    intel_cfg = config.get("market_intel", {})
-    if intel_cfg.get("enabled", True) is not False:
-        # KRX intel: hourly 09:00-15:00 KST
-        krx_scan_hours = {
-            9: "pre_market", 10: "midday", 11: "midday",
-            12: "midday", 13: "midday", 14: "post_market", 15: "post_market",
-        }
-        for hour, scan_type in krx_scan_hours.items():
-            scheduler.add_job(
-                _run_intel_scan,
-                CronTrigger(minute="0", hour=str(hour), day_of_week="mon-fri", timezone=tz),
-                id=f"intel_krx_{hour:02d}",
-                name=f"KRX Intel ({hour:02d}:00)",
-                kwargs={"scan_type": scan_type},
-            )
-        logger.info("Scheduled KRX intel scans: hourly 09:00-15:00 KST (weekdays)")
-
-        # US intel: hourly during US market hours (KST)
-        # US regular session: 23:30~06:00 KST -> hourly 23,0,1,2,3,4,5,6
-        us_scan_hours = {
-            23: ("mon-fri", "us_pre_market"),
-            0: ("tue-sat", "us_midday"),
-            1: ("tue-sat", "us_midday"),
-            2: ("tue-sat", "us_midday"),
-            3: ("tue-sat", "us_midday"),
-            4: ("tue-sat", "us_midday"),
-            5: ("tue-sat", "us_post_market"),
-            6: ("tue-sat", "us_post_market"),
-        }
-        for hour, (dow, scan_type) in us_scan_hours.items():
-            scheduler.add_job(
-                _run_intel_scan,
-                CronTrigger(minute="0", hour=str(hour), day_of_week=dow, timezone=tz),
-                id=f"intel_us_{hour:02d}",
-                name=f"US Intel ({hour:02d}:00)",
-                kwargs={"scan_type": scan_type},
-            )
-        logger.info("Scheduled US intel scans: hourly 23:00-06:00 KST (US market hours)")
-
-        # Price tracker (16:00 KST weekdays, after market close)
-        scheduler.add_job(
-            _run_intel_price_tracker,
-            CronTrigger(minute="0", hour="16", day_of_week="mon-fri", timezone=tz),
-            id="intel_price_tracker",
-            name="Intel Price Tracker",
-        )
-        logger.info("Scheduled intel price tracker: 16:00 KST (weekdays)")
-
-        # Correlation logger (18:00 KST weekdays)
-        scheduler.add_job(
-            _run_correlation_logger,
-            CronTrigger(minute="0", hour="18", day_of_week="mon-fri", timezone=tz),
-            id="correlation_logger",
-            name="Intel-Signal Correlation Logger",
-        )
-        logger.info("Scheduled correlation logger: 18:00 KST (weekdays)")
-
     # DART counter reset (매일 00:05 KST)
     scheduler.add_job(
         _reset_dart_counter,
@@ -413,45 +256,8 @@ def start_scheduler():
     )
     logger.info("Scheduled DART counter reset: 00:05 KST (daily)")
 
-    # Weekly correlation report (매주 일요일 09:00 KST)
-    scheduler.add_job(
-        _run_correlation_report,
-        CronTrigger(day_of_week="sun", hour="9", minute="0", timezone=tz),
-        id="weekly_correlation_report",
-        name="Weekly Score-Return Correlation Report",
-    )
-    logger.info("Scheduled weekly correlation report: Sunday 09:00 KST")
-
-    # 전 종목 재스코어링 (장중 고정 4회)
-    scheduler.add_job(
-        _run_rescore,
-        CronTrigger(
-            minute="30",
-            hour="9,11,13,15",
-            day_of_week="mon-fri",
-            timezone=tz,
-        ),
-        id="full_rescore_intraday",
-        name="Full Rescore Intraday",
-    )
-    logger.info(
-        "Scheduled full rescore: 09:30/11:30/13:30/15:30 KST (weekdays)"
-    )
-
-    # 수급 장 마감 재스코어링 (16:10 KST, flow_cache 무효화 후)
-    scheduler.add_job(
-        _run_flow_and_rescore,
-        CronTrigger(hour="16", minute="10", day_of_week="mon-fri", timezone=tz),
-        id="flow_rescore",
-        name="Post-Market Flow Rescore",
-    )
-    logger.info("Scheduled flow rescore: 16:10 KST (weekdays)")
-
     # On startup: if currently within market hours, auto-start monitor
     _auto_start_monitor_if_market_open()
-
-    # On startup: pre-load today's sent signals to avoid re-sending after restart
-    _preload_sent_signals()
 
     logger.info("Starting scheduler... (Ctrl+C to stop)")
     try:
@@ -499,31 +305,3 @@ def _auto_start_monitor_if_market_open():
         return {"status": "scheduled", "enabled": True, "disabled_reason": None}
 
     return {"status": "outside_market_hours", "enabled": True, "disabled_reason": None}
-
-
-def _preload_sent_signals():
-    """On restart, load today's signals from DB to prevent re-sending."""
-    from datetime import datetime, timedelta, timezone
-    from pipeline.daily_scan import _sent_signals_today
-    from web.db.connection import get_db
-
-    KST = timezone(timedelta(hours=9))
-    today = datetime.now(KST).strftime("%Y-%m-%d")
-    try:
-        with get_db() as conn:
-            rows = conn.execute(
-                "SELECT strategy_name, ticker, signal_type FROM signals WHERE DATE(detected_at) = ?",
-                (today,),
-            ).fetchall()
-        _sent_signals_today[today] = set()
-        for row in rows:
-            key = f"{row['strategy_name']}|{row['ticker']}|{row['signal_type']}"
-            _sent_signals_today[today].add(key)
-        count = len(_sent_signals_today[today])
-        logger.info(f"Pre-loaded {count} sent signals for {today}")
-        from alerts.discord_webhook import DiscordNotifier
-        DiscordNotifier().send(
-            content=f"🔄 Money Mani 스케줄러 재시작 ({today}) - 오늘 신호 {count}건 중복 발송 차단"
-        )
-    except Exception as e:
-        logger.warning(f"Failed to preload sent signals: {e}")

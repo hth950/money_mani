@@ -547,6 +547,12 @@ def run_schema_migrations():
             logger.info("Repaired broken signal foreign keys in %d table(s).", repaired)
         if _ensure_decision_event_foreign_keys(db):
             logger.info("Added nullable foreign keys to decision_events.")
+        # Additive research ledgers. No previous decision or outcome is rewritten.
+        from market_data import swing_universe
+        from pipeline import swing_news
+        from web.services import swing_performance, swing_store
+        for module in (swing_store, swing_universe, swing_news, swing_performance):
+            module.ensure_schema(db)
         _assert_foreign_key_integrity(db)
 
 def migrate_yaml_strategies():

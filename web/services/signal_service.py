@@ -603,24 +603,20 @@ class SignalService:
         return conditions
 
     def get_exit_scores_for_holdings(self) -> list[dict]:
-        """Return exit score info for all open positions from scoring_results."""
+        """Last risk observation per still-open strategy position."""
+        from web.services.swing_store import ensure_schema
         with get_db() as db:
-            rows = db.execute(
-                """
-                SELECT sr.ticker, sr.ticker_name, sr.market,
-                       sr.exit_score, sr.exit_decision,
-                       sr.composite_score, sr.scan_date,
-                       p.entry_price, p.entry_date, p.pnl_pct
-                FROM scoring_results sr
-                JOIN positions p ON sr.ticker=p.ticker AND sr.market=p.market AND p.status = 'open'
-                WHERE sr.exit_score IS NOT NULL
-                  AND sr.scan_date = (
-                      SELECT MAX(scan_date) FROM scoring_results WHERE ticker=sr.ticker AND market=sr.market
-                  )
-                ORDER BY sr.exit_score ASC
-                """
-            ).fetchall()
-        return [dict(r) for r in rows]
+            ensure_schema(db)
+            return [dict(row) for row in db.execute("""
+                SELECT p.market,p.ticker,p.ticker_name,h.action,h.reason,h.observed_at,
+                       json_extract(h.details_json,'$.exit.exit_score') AS exit_score,
+                       json_extract(h.details_json,'$.exit.decision') AS exit_decision
+                FROM positions p JOIN swing_holding_events h ON h.id=(
+                    SELECT e.id FROM swing_holding_events e WHERE e.ledger='strategy'
+                     AND e.position_id=p.id AND e.market=p.market AND e.ticker=p.ticker
+                    ORDER BY e.observed_at DESC LIMIT 1)
+                WHERE p.status='open' ORDER BY h.observed_at DESC
+            """)]
 
     def get_signal_summary(self, ticker: str, market: str) -> dict:
         """Only describe the last in-session snapshot, without an extra model call."""

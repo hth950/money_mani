@@ -173,7 +173,7 @@ def test_daily_scan_result_reports_actual_open_market(daily_scan_module):
     scanner._get_top_strategies = lambda: []
     scanner.registry = SimpleNamespace(get_validated=lambda: [])
 
-    result = scanner.run()
+    result = scanner._legacy_research()
 
     assert result["skipped"] is False
     assert result["markets_open"] == ["US"]
@@ -372,7 +372,7 @@ def test_run_audits_skip_without_signal_alert_or_position_execution(
     scanner._send_alerts = lambda *_args: pytest.fail("SKIP reached signal alerts")
     scanner._send_exit_alerts = lambda *_args: None
 
-    result = scanner.run()
+    result = scanner._legacy_research()
 
     # Risk snapshots are also kept for excluded scores; they still must never
     # reach alerting or position execution.

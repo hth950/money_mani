@@ -38,7 +38,7 @@ def _signal_key(sig: dict) -> str:
 
 
 class DailyScan:
-    """Run validated strategies against latest data and send alerts."""
+    """Join the scheduled observation window. Historical methods are offline adapters."""
 
     def __init__(self, config: dict = None):
         self.config = config or load_config()
@@ -167,7 +167,12 @@ class DailyScan:
         return strategies
 
     def run(self) -> dict:
-        """Execute daily scan."""
+        """Manual scans use the same pre-open claim as the scheduler."""
+        from pipeline.swing_clock import manual
+        return manual()
+
+    def _legacy_research(self) -> dict:
+        """Historical audit adapter. Never scheduled or invoked by web requests."""
         today = datetime.now(KST).date()
         is_krx_day = self.krx_cal.is_trading_day(today)
         is_nyse_day = self.nyse_cal.is_trading_day(today)

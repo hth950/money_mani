@@ -79,44 +79,17 @@ def test_actions_expose_two_axis_contract_and_upgrade_conditions(isolated_db):
     assert actions["NOQUOTE"]["upgrade_conditions"] == ["판단 불가 사유 해소: 시세 없음"]
 
 
-def test_signal_template_requires_conditional_risk_acknowledgement():
-    template = (
-        __import__("pathlib").Path(__file__).parents[1]
-        / "web" / "templates" / "signals" / "index.html"
-    ).read_text(encoding="utf-8")
-
-    assert "조건부 매수 후보" in template
-    assert "매수 매력도" in template
-    assert "진입 위험도" in template
-    assert "위 위험을 이해했습니다" in template
-    assert "risk_snapshot_hash" in template
-    assert "risk_acknowledged" in template
-
-    paper_template = (
-        __import__("pathlib").Path(__file__).parents[1]
-        / "web" / "templates" / "paper_trading" / "index.html"
-    ).read_text(encoding="utf-8")
-    assert "paper-order-risk-ack" in paper_template
-    assert "위 위험을 이해했습니다" in paper_template
-    assert "function canPreviewCurrentOrder()" in paper_template
-    assert "state.order.recommendation_tier = 'UNAVAILABLE'" in paper_template
-    assert "조건부 후보가 최신 추천에서 사라졌습니다" in paper_template
-    assert "button.disabled = !state.preview" in paper_template
-    assert "} finally {\n      syncPreviewButtonState();" in paper_template
-
-
-def test_signal_template_separates_display_recommendation_from_order_risk():
-    template = (
-        __import__("pathlib").Path(__file__).parents[1]
-        / "web" / "templates" / "signals" / "index.html"
-    ).read_text(encoding="utf-8")
-
-    assert "let _paperOrderRecommendations = new Map();" in template
-    assert "overview.buy_recommendations" in template
-    assert "_paperOrderRecommendations.get(key) || _signalActions.get(key)" in template
-    assert "const orderTier = orderRecommendation.recommendation_tier || tier;" in template
-    assert "조건부 추가 모의매수" in template
-    assert "const buy = data.filter(d => d.recommendation_tier === 'BUY_READY');" in template
+def test_operational_templates_only_offer_exits():
+    root = __import__("pathlib").Path(__file__).parents[1] / "web" / "templates"
+    signal = (root / "signals" / "index.html").read_text(encoding="utf-8")
+    assert "오늘의 관찰 후보" in signal and "신규 진입 잠금" in signal
+    assert "BUY_READY" not in signal and "BUY_CONDITIONAL" not in signal
+    assert "paper-order" not in signal and "risk_snapshot_hash" not in signal
+    assert "/api/paper-trading/orders" not in signal
+    paper = (root / "paper_trading" / "index.html").read_text(encoding="utf-8")
+    assert "신규·추가 매수가 잠겨" in paper
+    assert "button.disabled = !state.preview" in paper
+    assert "SELL" in paper
 
 
 def test_legacy_watch_at_55_to_64_is_promoted_to_early_watch(isolated_db):

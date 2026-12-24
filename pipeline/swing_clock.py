@@ -1,0 +1,179 @@
+"""Small exchange-local scheduler. All deadlines and SQLite claims use UTC."""
+from __future__ import annotations
+
+from datetime import datetime, timedelta, timezone
+import json
+import logging
+from zoneinfo import ZoneInfo
+
+from market_data.calendar import session_times
+from pipeline.swing_controls import paused
+from utils.config_loader import load_config
+from web.db.connection import get_db
+from web.services import swing_store as store
+
+log = logging.getLogger(__name__)
+ZONES = {"KRX": ZoneInfo("Asia/Seoul"), "US": ZoneInfo("America/New_York")}
+GROUPS = ("prepare", "news", "freeze", "holdings", "filings", "turnover", "settle")
+
+
+def utc_now():
+    return datetime.now(timezone.utc)
+
+
+def due(market: str, group: str, now: datetime):
+    if not now.tzinfo or group not in GROUPS:
+        raise ValueError("Expected a timezone-aware time and a known task")
+    day = now.astimezone(ZONES[market]).date().isoformat()
+    times = session_times(market, day)
+    if not times:
+        return None
+    opening, closing = times
+    minute = int((now - opening).total_seconds() // 60)
+    after = int((now - closing).total_seconds() // 60)
+    if ((group == "prepare" and -60 <= minute < -15)
+            or (group == "news" and -30 <= minute < -15)
+            or (group == "freeze" and -15 <= minute < 0)
+            or (group == "turnover" and 30 <= after < 180)
+            or (group == "settle" and 45 <= after < 240)):
+        return day, group
+    if group == "holdings":
+        if -12 <= minute < 0:
+            return day, "holdings:pre"
+        if 30 <= after < 150:
+            return day, "holdings:close"
+    if group in ("holdings", "filings") and minute >= 10 and after < 0:
+        interval = 30 if group == "holdings" else 60
+        slot = 10 + (minute - 10) // interval * interval
+        if minute - slot < 10:
+            return day, f"{group}:{slot}"
+    return None
+
+
+def _claim(market, day, phase, now):
+    with get_db() as db:
+        store.ensure_schema(db)
+        db.execute("BEGIN IMMEDIATE")
+        row = db.execute("""SELECT state,claimed_at,finished_at,attempts FROM swing_jobs
+            WHERE market=? AND session_date=? AND phase=?""", (market, day, phase)).fetchone()
+        if row:
+            if row["state"] not in ("running", "error") or row["attempts"] >= 3:
+                return False
+            # A crashed scheduler must not burn a second news budget or publish
+            # a second alert. Only deterministic, idempotent work can resume.
+            if phase not in ("prepare", "freeze", "turnover", "settle"):
+                return False
+            if row["state"] == "error":
+                ttl = 1 if phase == "freeze" else 5
+            else:
+                ttl = 5 if phase == "freeze" else 25
+            since = datetime.fromisoformat(row["finished_at"] or row["claimed_at"])
+            if now - since < timedelta(minutes=ttl):
+                return False
+            db.execute("""UPDATE swing_jobs SET claimed_at=?,attempts=attempts+1,
+                state='running',finished_at=NULL,result_json=NULL
+                WHERE market=? AND session_date=? AND phase=?""", (store.iso(now), market, day, phase))
+        else:
+            db.execute("""INSERT INTO swing_jobs (market,session_date,phase,claimed_at,state)
+                VALUES (?,?,?,?,'running')""", (market, day, phase, store.iso(now)))
+    return True
+
+
+def _execute(market, day, group, clock):
+    if group == "prepare":
+        from pipeline.swing_inputs import prepare
+        return prepare(market, day, clock=clock)
+    if group == "news":
+        if not load_config().get("market_intel", {}).get("enabled", True):
+            return {"status": "missing", "reason": "disabled"}
+        from pipeline.swing_news import collect
+        result = collect(market, clock=clock)
+        window = result.pop("window", {})
+        return {**result, **{k: window.get(k) for k in (
+            "article_count", "domain_count", "parse_rate", "model", "cost_usd", "sources",
+            "llm_parse_rate", "fresh_24h_ratio", "model_calls", "usage_reported_calls",
+            "discarded_results", "result_count", "rejected_events", "usable_article_count")}}
+    if group == "freeze":
+        from pipeline.swing_session import freeze
+        from pipeline.swing_alerts import observations
+        result = freeze(market, day, clock=clock)
+        if result["status"] == "complete":
+            result["notice"] = observations(result["run_id"], now=clock())
+        return result
+    if group == "holdings":
+        from pipeline.swing_holdings import refresh
+        return refresh(market, day, clock=clock)
+    if group == "filings":
+        from pipeline.swing_disclosures import check
+        return check(market, day, clock=clock)
+    if group == "turnover":
+        from market_data.swing_universe import capture_turnover
+        return capture_turnover(market, day)
+    if group == "settle":
+        from pipeline.swing_holdings import refresh_exit_labels
+        from web.services.swing_performance import refresh
+        return {"entries": refresh(as_of=clock()), "exits": refresh_exit_labels(market, now=clock())}
+    raise ValueError("Unknown task")
+
+
+def _record_missed_freeze(market, now):
+    """A scheduler restart after the open may record a failure, never backdate a pick."""
+    day = now.astimezone(ZONES[market]).date().isoformat()
+    times = session_times(market, day)
+    if not times or not times[0] <= now <= times[1] + timedelta(hours=4):
+        return
+    with get_db() as db:
+        store.ensure_schema(db)
+        if db.execute("SELECT 1 FROM swing_runs WHERE market=? AND session_date=?", (market, day)).fetchone():
+            return
+        if not db.execute("""SELECT 1 FROM swing_jobs WHERE market=? AND session_date=?
+                              AND phase IN ('prepare','news','freeze')""", (market, day)).fetchone():
+            # Do not manufacture an observation on launch or a paused day.
+            return
+        prior = db.execute("""SELECT version FROM swing_preparations WHERE market=? AND session_date=?
+                             ORDER BY observed_at DESC LIMIT 1""", (market, day)).fetchone()
+    from pipeline import swing_inputs, swing_session
+    version = prior["version"] if prior else swing_inputs.policy(market)[0]
+    swing_session._save(market, day, version, times[0] - timedelta(minutes=15), now,
+                        "unavailable", "missed_premarket_decision", {}, [], [])
+
+
+def tick(market, group, *, clock=utc_now):
+    now = clock()
+    if paused(group):
+        return None
+    slot = due(market, group, now)
+    if not slot:
+        if group == "freeze" and now.minute % 10 == 0:
+            _record_missed_freeze(market, now)
+        return None
+    day, phase = slot
+    if not _claim(market, day, phase, now):
+        return None
+    try:
+        result = _execute(market, day, group, clock)
+        payload = store.dumps(result)
+        state = "error" if group in ("prepare", "turnover") and result.get("status") == "missing" else "done"
+        log.info("Swing %s %s %s %s", market, day, phase, payload[:900])
+    except Exception as exc:
+        log.exception("Swing %s %s %s failed", market, day, phase)
+        result = {"status": "error", "reason": type(exc).__name__}
+        payload = json.dumps(result)
+        state = "error"
+    with get_db() as db:
+        db.execute("""UPDATE swing_jobs SET state=?,finished_at=?,result_json=?
+            WHERE market=? AND session_date=? AND phase=? AND claimed_at=?""",
+                   (state, store.iso(clock()), payload, market, day, phase, store.iso(now)))
+    return result
+
+
+def manual():
+    """User refreshes may join a scheduled pre-open job, never invent another cohort."""
+    active = []
+    for market in ZONES:
+        for group in ("prepare", "news", "freeze"):
+            if tick(market, group) is not None and market not in active:
+                active.append(market)
+    rows = store.latest_actions()
+    return {"date": utc_now().astimezone(ZONES["KRX"]).date().isoformat(), "markets_open": active,
+            "signals": rows, "skipped": not active, "entry_allowed": False}

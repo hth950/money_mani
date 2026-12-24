@@ -503,6 +503,8 @@ class PaperTradingService:
         order = self._normalize_order(payload)
         if order["side"] == "BUY":
             self._require_entry_allowed()
+        else:
+            position = self._require_sellable(order["market"], order["ticker"], order["quantity"])
         quote = self.quote_service.get_quote(order["market"], order["ticker"])
         if order["side"] == "BUY":
             snapshot = self._require_buy_recommendation(
@@ -514,9 +516,6 @@ class PaperTradingService:
             )
             ticker_name = snapshot["ticker_name"]
         else:
-            position = self._require_sellable(
-                order["market"], order["ticker"], order["quantity"]
-            )
             ticker_name = position["ticker_name"]
             snapshot = None
 
@@ -553,6 +552,8 @@ class PaperTradingService:
         # fresh request must fail before any quote, scoring or ledger work.
         if order["side"] == "BUY":
             self._require_entry_allowed()
+        else:
+            self._require_sellable(order["market"], order["ticker"], order["quantity"])
 
         # All market/sector work stays outside the write transaction. The
         # transaction only performs pure compare-and-swap checks against the
@@ -566,8 +567,6 @@ class PaperTradingService:
                 order=order,
                 quote=quote,
             )
-        else:
-            self._require_sellable(order["market"], order["ticker"], order["quantity"])
         gross = _round_money(quote["price"] * order["quantity"])
         fee = self._fee(order["market"], order["side"], gross)
         order_exit = self._best_effort_order_exit(order, quote)
@@ -688,7 +687,7 @@ class PaperTradingService:
                      status, position["id"]),
                 )
                 snapshot = {
-                    **previous_scoring, "recommendation": "EXIT_REVIEW",
+                    **previous_scoring, "decision": "WATCH", "recommendation": "EXIT_REVIEW",
                     "recommendation_tier": "EXIT_REVIEW", "entry_allowed": False,
                 }
                 snapshot.setdefault("ticker_name", position["ticker_name"])
@@ -762,17 +761,20 @@ class PaperTradingService:
                     return None
                 entry_price = float(position["avg_price"])
                 entry_date = self._entry_date(position["opened_at"])
-            frame = self.quote_service.get_ohlcv(order["market"], order["ticker"])
-            if frame is None or frame.empty:
-                return None
-            frame = self._with_live_quote(frame, quote["price"])
+            frame = quote.get("_bars")
+            if frame is None:
+                frame = self.quote_service.get_ohlcv(order["market"], order["ticker"])
+                if frame is None or frame.empty:
+                    return None
+                frame = self._with_live_quote(frame, quote["price"])
             if self._exit_scorer is None:
                 from scoring.exit_scorer import ExitScorer
 
                 self._exit_scorer = ExitScorer()
             return self._exit_scorer.evaluate(
                 ticker=order["ticker"], market=order["market"],
-                entry_price=entry_price, entry_date=entry_date, ohlcv_df=frame,
+                entry_price=entry_price, entry_date=quote.get("_entry_date", entry_date), ohlcv_df=frame,
+                **({"session_date": quote["_session"]} if "_session" in quote else {}),
             )
         except Exception as exc:
             logger.info(
@@ -1146,6 +1148,11 @@ class PaperTradingService:
         """
         if refresh_source not in {"manual", "scheduled"}:
             raise ValueError("refresh_source must be manual or scheduled")
+        if self._scorer is None:
+            from pipeline.swing_holdings import mark_paper_positions
+            return mark_paper_positions(self, refresh_source)
+
+        # Explicitly injected scorers support offline replay of past ledger calculations.
         with get_db() as db:
             rows = db.execute(
                 "SELECT * FROM paper_positions WHERE status='open' ORDER BY id"
@@ -1163,10 +1170,6 @@ class PaperTradingService:
                 # not only yesterday's close.
                 frame = self._with_live_quote(frame, quote["price"])
 
-                if self._scorer is None:
-                    from scoring.multi_layer_scorer import MultiLayerScorer
-
-                    self._scorer = MultiLayerScorer()
                 if self._exit_scorer is None:
                     from scoring.exit_scorer import ExitScorer
 

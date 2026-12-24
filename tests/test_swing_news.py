@@ -565,3 +565,18 @@ def test_preview_needs_no_model_and_leaves_the_database_untouched(monkeypatch):
     json.dumps(shown)
     short = swing_news.preview("US", searcher=Searcher("rate_limited"), clock=lambda: NOW)
     assert not short["input_sufficient"] and short["input_problem"] == "rate_limited"
+
+
+@pytest.mark.parametrize("title,url", [
+    ("[광고] 최고 수익률 달성 기회", "https://example.org/story"),
+    ("[설문조사] 오늘의 급등주는?", "https://example.org/p1"),
+    ("Sponsored content: Apple outlook", "https://example.org/ad"),
+    ("Take our survey today", "https://example.org/win"),
+    ("An archived posting", "https://example.org/archive/2011/05"),
+    ("오래된 국내 게시판", "https://gall.dcinside.com/board/view/122"),
+])
+def test_dated_ad_or_archived_board_never_reaches_model(title, url):
+    model = Model()
+    result = collect([article(title, url)], model)
+    assert result["new_articles"] == 0 and not model.prompts
+    assert reasons() == ["non_editorial"]

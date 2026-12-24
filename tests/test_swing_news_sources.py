@@ -345,10 +345,10 @@ def test_issue_market_comes_from_the_scan_and_foreign_symbols_are_dropped(db_pat
     assert picks["KRX"] == [] and [row["ticker"] for row in picks["US"]] == ["AMD"]
 
 
-def test_manual_scan_adds_to_the_swing_window(monkeypatch):
-    from pipeline import swing_news
+def test_manual_scan_only_joins_the_scheduled_swing_window(monkeypatch):
+    from pipeline import swing_clock
     asked = []
-    monkeypatch.setattr(swing_news, "collect", lambda market: asked.append(market) or {"status": "missing"})
+    monkeypatch.setattr(swing_clock, "tick", lambda m, group: asked.append((m, group)))
     MarketIntelService().run_scan_now("us_midday")
     MarketIntelService().run_scan_now("pre_market")
-    assert asked == ["US", "KRX"]
+    assert asked == [("US", "news"), ("KRX", "news")]

@@ -53,6 +53,11 @@ async def accuracy_stats():
 
 @router.post("/scan")
 async def trigger_scan(req: ScanRequest, background_tasks: BackgroundTasks):
-    """Trigger a manual scan (runs in background)."""
+    """Join the single active pre-open collection. Never enqueue a second market window."""
+    from pipeline.swing_clock import due, utc_now
+    from pipeline.swing_controls import paused
+    from web.services.market_intel_service import scan_market
+    if paused("news") or not due(scan_market(req.scan_type), "news", utc_now()):
+        return {"status": "skipped", "message": "장전 뉴스 수집 시간이 아니거나 수집이 일시 중지됐습니다."}
     background_tasks.add_task(service.run_scan_now, req.scan_type)
-    return {"message": f"Scan '{req.scan_type}' started in background"}
+    return {"status": "queued", "message": "장전 수집을 요청했습니다. 이미 진행한 회차는 중복 실행하지 않습니다."}

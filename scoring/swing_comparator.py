@@ -221,6 +221,43 @@ class StrategyRetestEvidence:
         }
 
 
+def legacy_catalog(market: str, *, strategies=None, config=None):
+    """Identify the predeclared rules separately from runtime scoring or DB availability."""
+    if market not in MARKETS:
+        raise ValueError("market must be KRX or US")
+    config = load_config("scoring.yaml") if config is None else config
+    if strategies is None:
+        registry = StrategyRegistry()
+        strategies = []
+        for name in registry.list_strategies():
+            try:
+                strategies.append(registry.load(name))
+            except (OSError, TypeError, ValueError, yaml.YAMLError) as exc:
+                logger.warning("Could not read legacy strategy %s: %s", name, exc)
+    legacy = []
+    retest = []
+    for strategy in sorted({strategy.name: strategy for strategy in strategies}.values(), key=lambda row: row.name):
+        if strategy.market not in ("ALL", market) or strategy.timeframe != "1d":
+            continue
+        if strategy.status in LEGACY_STATUSES and strategy.strategy_type == "indicator":
+            try:
+                legacy.append((strategy, _rule_key(strategy)))
+            except (AttributeError, KeyError, TypeError, ValueError) as exc:
+                logger.warning("Legacy strategy %s has incomplete rules: %s", strategy.name, exc)
+                legacy.append((strategy, None))
+        elif strategy.status in RETEST_STATUSES:
+            retest.append(strategy.name)
+    policy_identity = {
+        "weights": config["weights"][market], "ensemble": config.get("ensemble", {}), "consensus": config.get("consensus", {}),
+        "strategies": [
+            [strategy.name, strategy.category, strategy.allowed_signal_types, group]
+            for strategy, group in legacy
+        ],
+    }
+    digest = hashlib.sha256(_json(policy_identity).encode()).hexdigest()
+    return config, legacy, retest, digest
+
+
 class LegacyComparator:
     """Build E once per venue and evaluate only the shared eligible universe.
 
@@ -231,11 +268,13 @@ class LegacyComparator:
     """
 
     def __init__(self, market: str, *, strategies=None, config: dict | None = None,
-                 evidence: StrategyRetestEvidence | None = None):
+                 evidence: StrategyRetestEvidence | None = None, catalog=None):
         if market not in MARKETS:
             raise ValueError("market must be KRX or US")
         self.market = market
-        self.config = load_config("scoring.yaml") if config is None else config
+        self.config, self.legacy, self.retest, self.policy_digest = (
+            catalog if catalog is not None else legacy_catalog(market, strategies=strategies, config=config)
+        )
         self.ensemble = self.config.get("ensemble", {})
         self.consensus = self.config.get("consensus", {})
         self.diversity = DiversityScorer(self.ensemble.get("min_category_diversity", 3))
@@ -245,41 +284,12 @@ class LegacyComparator:
                 or any(not math.isfinite(weight) or weight < 0 for weight in self.weights.values())
                 or not math.isclose(sum(self.weights.values()), 1.0)):
             raise ValueError("comparator weights must cover all five axes and sum to one")
-        if strategies is None:
-            registry = StrategyRegistry()
-            strategies = []
-            for name in registry.list_strategies():
-                try:
-                    strategies.append(registry.load(name))
-                except (OSError, TypeError, ValueError, yaml.YAMLError) as exc:
-                    logger.warning("Could not read legacy strategy %s: %s", name, exc)
-        self.legacy = []
-        self.retest = []
-        for strategy in sorted({strategy.name: strategy for strategy in strategies}.values(), key=lambda row: row.name):
-            if strategy.market not in ("ALL", market) or strategy.timeframe != "1d":
-                continue
-            if strategy.status in LEGACY_STATUSES and strategy.strategy_type == "indicator":
-                try:
-                    self.legacy.append((strategy, _rule_key(strategy)))
-                except (AttributeError, KeyError, TypeError, ValueError) as exc:
-                    logger.warning("Legacy strategy %s has incomplete rules: %s", strategy.name, exc)
-                    self.legacy.append((strategy, None))
-            elif strategy.status in RETEST_STATUSES:
-                self.retest.append(strategy.name)
         if evidence is None:
             validation = load_config("validation.yaml").get("evidence", {})
             evidence = StrategyRetestEvidence.from_database(
                 market, self.retest, min_windows=validation.get("min_walk_forward_windows", 3),
             )
         self.evidence = evidence
-        policy_identity = {
-            "weights": self.weights, "ensemble": self.ensemble, "consensus": self.consensus,
-            "strategies": [
-                [strategy.name, strategy.category, strategy.allowed_signal_types, group]
-                for strategy, group in self.legacy
-            ],
-        }
-        self.policy_digest = hashlib.sha256(_json(policy_identity).encode()).hexdigest()
 
     def evaluate(self, market: str, ticker: str, bars: pd.DataFrame, *, flow: float | None,
                  news: float | None, as_of: datetime, fundamental: float | None = None,

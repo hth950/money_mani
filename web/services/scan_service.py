@@ -22,9 +22,8 @@ class ScanService:
         scanner = DailyScan()
         result = scanner.run()
 
-        # DailyScan owns signal persistence.  This wrapper records only the
-        # execution summary so manual and scheduled scans cannot save the same
-        # consensus signal a second time.
+        # A manual refresh only records execution metadata. It can never
+        # create a second frozen decision or place an order.
         signals = result.get("signals", [])
         scan_id = self._store_scan_history(result)
 
@@ -33,6 +32,7 @@ class ScanService:
             "date": result.get("date", _today_kst()),
             "signals_count": len(signals),
             "skipped": result.get("skipped", False),
+            "entry_allowed": False,
         }
         if include_signals:
             summary["signals"] = signals

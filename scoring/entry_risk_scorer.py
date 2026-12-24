@@ -320,7 +320,7 @@ class EntryRiskScorer:
         return _component(sum(risks) / len(risks), weight, reasons, {"axis_scores": values, "strategy_agreement": agreement})
 
     def _data_quality(self, quality: Mapping[str, Any], weight: float) -> dict[str, Any]:
-        unavailable = [key for key in ("price_available", "fundamentals_available", "flow_available", "intel_available") if quality.get(key) is False]
+        unavailable = [key for key in ("price_available", "fundamentals_available", "flow_available", "intel_available", "macro_available") if quality.get(key) is False]
         delayed = bool(quality.get("price_delayed", False) or quality.get("data_delayed", False))
         age = _number(quality.get("data_age_minutes", quality.get("price_age_minutes")))
         score = min(80.0, len(unavailable) * 25.0)

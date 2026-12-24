@@ -8,7 +8,7 @@ from web.db.connection import get_db
 
 logger = logging.getLogger("money_mani.web.services.market_intel")
 
-_SYMBOLS = {"KRX": re.compile(r"[0-9]{6}"), "US": re.compile(r"[A-Z][A-Z0-9.\-]{0,9}")}
+_SYMBOLS = {"KRX": re.compile(r"[0-9][0-9A-Z]{5}"), "US": re.compile(r"[A-Z][A-Z0-9.\-]{0,9}")}
 
 
 def scan_market(scan_type: str | None) -> str:
@@ -173,14 +173,14 @@ class MarketIntelService:
 
     def get_high_confidence_tickers(self, days: int = 7,
                                        min_confidence: float = 0.7) -> dict[str, list[dict]]:
-        """Get high-confidence tickers from recent intel for auto-watchlist.
+        """Read the legacy auto-watchlist for archive compatibility only.
 
         Returns dict keyed by market ("KRX"/"US") with list of ticker info dicts.
         Each dict: {"ticker", "name", "direction", "confidence", "title"}.
         """
         issues = self.get_issues(days=days)
         result: dict[str, list[dict]] = {"KRX": [], "US": []}
-        seen: set[str] = set()
+        seen: set[tuple[str, str]] = set()
 
         for issue in issues:
             if (issue.get("confidence") or 0) < min_confidence:
@@ -195,10 +195,16 @@ class MarketIntelService:
                 code = value.strip()
                 # A numeric fragment from a headline is not a US ticker, and a
                 # symbol never belongs to an exchange that the scan did not cover.
-                market = next((name for name, symbol in _SYMBOLS.items() if symbol.fullmatch(code)), None)
-                if market is None or issue.get("market", market) != market or code in seen:
+                market = issue.get("market")
+                if "market" not in issue:
+                    # Some pre-migration archives have no scan. This compatibility
+                    # read is isolated from the live issuer directory and research pool.
+                    matches = [m for m, pattern in _SYMBOLS.items() if pattern.fullmatch(code)]
+                    market = matches[0] if len(matches) == 1 else None
+                if (market not in _SYMBOLS or not _SYMBOLS[market].fullmatch(code)
+                        or (market, code) in seen):
                     continue
-                seen.add(code)
+                seen.add((market, code))
 
                 result[market].append({
                     "ticker": code,
@@ -211,9 +217,9 @@ class MarketIntelService:
         return result
 
     def run_scan_now(self, scan_type: str = "pre_market") -> dict:
-        """Add validated news to the next session's observation for the scan's market."""
-        from pipeline.swing_news import collect
-        return collect(scan_market(scan_type))
+        """Manual requests share the scheduled market slot, budget and pause control."""
+        from pipeline.swing_clock import tick
+        return tick(scan_market(scan_type), "news") or {"status": "skipped", "reason": "no_open_news_slot"}
 
     def _parse_issue(self, issue: dict) -> dict:
         """Parse JSON fields in an issue dict and name its market when the scan is known."""
