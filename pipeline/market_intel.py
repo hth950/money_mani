@@ -3,8 +3,12 @@
 import hashlib
 import json
 import logging
+import re
 import sqlite3
+from collections import defaultdict
 from datetime import datetime, timedelta, timezone
+
+from pandas import RangeIndex
 
 from llm.client import DEEPSEEK_FLASH, create_llm_client
 from llm.prompts import MARKET_INTEL_PROMPT, MARKET_INTEL_US_PROMPT
@@ -80,6 +84,36 @@ SCAN_TYPE_CONFIG = {
         ],
     },
 }
+
+
+def _krx_listing_codes(listings) -> tuple[set[str], dict[str, set[str]]]:
+    """Index the six-digit KRX codes supported by the price tracker, never row positions."""
+    codes = set()
+    names = defaultdict(set)
+    if listings is None or listings.empty:
+        return codes, names
+    code_fields = ("Code", "Symbol", "종목코드")
+    code_col = next((field for field in code_fields if field in listings.columns), None)
+    name_col = next((field for field in ("Name", "종목명") if field in listings.columns), None)
+    if code_col is None and isinstance(listings.index, RangeIndex):
+        return codes, names
+    explicit_codes = code_col is not None or listings.index.name in code_fields
+    values = listings[code_col] if code_col else listings.index
+    labels = listings[name_col] if name_col else [""] * len(listings)
+    for value, label in zip(values, labels):
+        # A legacy unnamed index is usable only for already formatted code strings.
+        if not explicit_codes and (not isinstance(value, str) or len(value) != 6):
+            continue
+        match = re.fullmatch(r"([0-9]{1,6})(?:\.0)?", str(value).strip())
+        if not match:
+            continue
+        code = match[1].zfill(6)
+        if code == "000000":
+            continue
+        codes.add(code)
+        if isinstance(label, str) and label.strip():
+            names[label.strip()].add(code)
+    return codes, names
 
 
 class MarketIntelScanner:
@@ -218,16 +252,9 @@ class MarketIntelScanner:
 
     def _validate_tickers(self, issues: list[dict]) -> list[dict]:
         """Validate and fix ticker codes against KRX listings."""
-        listings = self._get_krx_listings()
-        if listings is None or listings.empty:
-            logger.warning("No KRX listings available, skipping ticker validation")
-            return issues
-
-        code_set = set(listings.index.astype(str))
-        name_col = "Name" if "Name" in listings.columns else listings.columns[0]
-        name_to_code = {}
-        for code, row in listings.iterrows():
-            name_to_code[row[name_col]] = str(code)
+        code_set, name_to_codes = _krx_listing_codes(self._get_krx_listings())
+        if not code_set:
+            logger.warning("No KRX listing codes available, keeping only explicit six-digit symbols")
 
         for issue in issues:
             tickers = issue.get("affected_tickers", [])
@@ -236,25 +263,23 @@ class MarketIntelScanner:
                 ticker = str(t.get("ticker", "")).strip()
                 name = t.get("name", "").strip()
 
-                if ticker and len(ticker) < 6:
+                if not code_set:
+                    if re.fullmatch(r"[0-9]{6}", ticker) and ticker != "000000":
+                        validated.append({**t, "ticker": ticker})
+                    continue
+                if re.fullmatch(r"[0-9]{1,5}", ticker):
                     ticker = ticker.zfill(6)
 
-                if ticker in code_set:
-                    t["ticker"] = ticker
-                    validated.append(t)
-                elif name in name_to_code:
-                    old_code = ticker
-                    t["ticker"] = name_to_code[name]
-                    logger.info(f"Ticker fix: {name} {old_code} -> {t['ticker']}")
-                    validated.append(t)
-                else:
-                    matches = [c for n, c in name_to_code.items() if name and name in n]
-                    if len(matches) == 1:
-                        t["ticker"] = matches[0]
-                        logger.info(f"Ticker partial match: {name} -> {t['ticker']}")
-                        validated.append(t)
-                    else:
-                        logger.warning(f"Ticker validation failed: {ticker} ({name})")
+                exact = name_to_codes.get(name)
+                if exact and len(exact) == 1:
+                    ticker = next(iter(exact))
+                elif ticker not in code_set:
+                    matches = {code for n, codes in name_to_codes.items() if name and name in n for code in codes}
+                    if len(matches) != 1:
+                        logger.warning("Ticker validation failed: %s (%s)", ticker, name)
+                        continue
+                    ticker = next(iter(matches))
+                validated.append({**t, "ticker": ticker})
 
             issue["affected_tickers"] = validated
         return issues

@@ -3,6 +3,7 @@
 import json
 from types import SimpleNamespace
 
+import pandas as pd
 import pytest
 
 import llm.client as api
@@ -137,10 +138,17 @@ def test_news_model_through_scan_and_database(router, monkeypatch, tmp_path, sca
     scanner.llm = api.create_llm_client()
     scanner.searcher = SimpleNamespace(multi_search=lambda *args, **kwargs: [{"title": "실적"}])
     monkeypatch.setattr(scanner, "_send_discord_alert", lambda *args: None)
-    monkeypatch.setattr(scanner, "_validate_tickers", lambda items: items)
-    monkeypatch.setattr(scanner, "_fetch_detection_prices", lambda items: items)
+    scanner._krx_listings = pd.DataFrame({"Code": ["005930"], "Name": ["test"]})
+    looked_up = []
+
+    def prices(symbol, start, end):
+        looked_up.append(symbol)
+        return pd.DataFrame({"Close": [12345]})
+
+    scanner.krx = SimpleNamespace(get_ohlcv=prices)
     result = scanner.scan(scan_type)
     assert result["status"] == "success" and result["tickers_count"] == 1
+    assert looked_up == ([ticker] if scan_type == "midday" else [])
     assert router.calls[0]["reasoning"]["effort"] == "low"
     with connection.get_db() as db:
         row = db.execute("""SELECT model_used, packet_json FROM market_intel_scans s
@@ -148,6 +156,10 @@ def test_news_model_through_scan_and_database(router, monkeypatch, tmp_path, sca
         packet = json.loads(row["packet_json"])
         assert row["model_used"] == packet["production_model"] == router.calls[0]["model"] == api.DEEPSEEK_FLASH
         assert packet["max_tokens"] == router.calls[0]["max_tokens"] == 6144
+        issue_row = db.execute("SELECT affected_tickers_json, price_at_detection_json FROM market_intel_issues").fetchone()
+        assert json.loads(issue_row["affected_tickers_json"])[0]["ticker"] == ticker
+        if scan_type == "midday":
+            assert json.loads(issue_row["price_at_detection_json"]) == {ticker: 12345}
 
 
 @pytest.mark.parametrize("data", [
