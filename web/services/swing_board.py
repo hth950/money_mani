@@ -8,7 +8,7 @@ import logging
 import sqlite3
 from urllib.parse import urlsplit
 
-from market_data.calendar import KST, schedule, session_times, us_half_day_publication
+from market_data.calendar import KST, schedule, session_times, us_half_day_turnover_retry
 from scoring.swing_policy import ENTRY_LOCK_REASON
 from pipeline.swing_controls import STAGES, paused
 from web.db.connection import get_db
@@ -289,9 +289,9 @@ def _closing_jobs(db, market, day, now):
             boards = ("KOSPI", "KOSDAQ") if market == "KRX" else ("NYSE", "NASDAQ")
             item["counts"] = {b: counts[b] for b in boards if isinstance(counts.get(b), int)}
             if market == "US" and status == "deferred":
-                publication = us_half_day_publication(day)
-                if publication and now < publication + timedelta(minutes=30):
-                    item["retry"] = kst(publication + timedelta(minutes=30))
+                retry = us_half_day_turnover_retry(day, datetime.fromisoformat(row["claimed_at"]))
+                if retry and now < retry:
+                    item["retry"] = kst(retry)
         elif status == "done":
             events = result.get("entries") or {}
             item["inserted"] = events.get("inserted")

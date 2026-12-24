@@ -33,6 +33,17 @@ def us_half_day_publication(day: str | date) -> datetime | None:
     return usual.astimezone(timezone.utc) if close < usual else None
 
 
+def us_half_day_turnover_retry(day: str | date, claimed_at: datetime) -> datetime | None:
+    """Reserve the last check for after the 17:00 ET extended session on early closes."""
+    publication = us_half_day_publication(day)
+    if publication:
+        for minutes in (30, 90):
+            retry = publication + timedelta(minutes=minutes)
+            if claimed_at < retry:
+                return retry
+    return None
+
+
 def completed_sessions(market: str, stamp: datetime, count: int) -> list[str]:
     if stamp.tzinfo is None or count <= 0:
         raise ValueError("Use an aware timestamp and a positive session count")

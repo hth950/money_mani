@@ -378,6 +378,47 @@ def test_half_day_pending_rank_retries_once_at_the_usual_publication_time(ledger
         assert tuple(db.execute("SELECT phase,state,attempts FROM swing_jobs").fetchone()) == ("turnover", "done", 2)
 
 
+def test_half_day_publication_respects_daylight_time_and_never_schedules_a_holiday():
+    from market_data.calendar import us_half_day_turnover_retry
+
+    assert us_half_day_turnover_retry("2025-07-03", stamp("2025-07-03T17:30Z")) == stamp("2025-07-03T20:30Z")
+    assert us_half_day_turnover_retry("2025-07-03", stamp("2025-07-03T20:30Z")) == stamp("2025-07-03T21:30Z")
+    assert us_half_day_turnover_retry("2025-07-03", stamp("2025-07-03T21:30Z")) is None
+    assert us_half_day_turnover_retry("2025-07-04", stamp("2025-07-04T17:30Z")) is None
+    assert us_half_day_turnover_retry("2025-07-07", stamp("2025-07-07T20:30Z")) is None
+
+
+@pytest.mark.parametrize("last_status", ["available", "partial"])
+def test_half_day_reserves_last_turnover_check_until_after_extended_trading(ledger, monkeypatch, last_status):
+    from web.services.swing_board import _closing_jobs
+
+    calls = []
+
+    def execute(market, day, group, clock):
+        calls.append(clock().isoformat())
+        return {"status": last_status if len(calls) == 3 else "partial",
+                "counts": {"NYSE": 60}, "ranking_sources": {
+                    "NASDAQ": {"rejected": {"kis_trade_pbmn": "unverified KIS ranking session"}}}}
+
+    monkeypatch.setattr(swing_clock, "_execute", execute)
+    for time in ("18:30", "21:30", "21:35", "21:56", "22:00", "22:29"):
+        now = stamp(DAY + "T" + time + "Z")
+        swing_clock.tick("US", "turnover", clock=lambda: now)
+    assert len(calls) == 2
+    with connection.get_db() as db:
+        item = _closing_jobs(db, "US", DAY, now)["turnover"]
+        assert item["state"] == "deferred" and item["retry"] == "12.25 07:30"
+        assert item["attempts"] == 2 and item["counts"] == {"NYSE": 60}
+    for time in ("22:30", "22:35", "22:59", "23:00"):
+        now = stamp(DAY + "T" + time + "Z")
+        swing_clock.tick("US", "turnover", clock=lambda: now)
+    assert len(calls) == 3 and calls[-1] == DAY + "T22:30:00+00:00"
+    with connection.get_db() as db:
+        item = _closing_jobs(db, "US", DAY, now)["turnover"]
+        assert item["state"] == ("done" if last_status == "available" else "error")
+        assert item["attempts"] == 3 and "retry" not in item
+
+
 def test_us_partial_board_retries_missing_side_without_changing_the_successful_venue(ledger, monkeypatch):
     from market_data import swing_universe as universe
 

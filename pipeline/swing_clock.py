@@ -6,7 +6,7 @@ import json
 import logging
 from zoneinfo import ZoneInfo
 
-from market_data.calendar import session_times, us_half_day_publication
+from market_data.calendar import session_times, us_half_day_publication, us_half_day_turnover_retry
 from pipeline.swing_controls import paused
 from utils.config_loader import load_config
 from web.db.connection import get_db
@@ -84,8 +84,8 @@ def _claim(market, day, phase, now):
             recheck = market == "KRX" and phase == "prepare" and row["state"] == "deferred"
             late_us = market == "US" and phase == "turnover" and row["state"] == "deferred"
             if late_us:
-                publication = us_half_day_publication(day)
-                if not publication or now < publication + timedelta(minutes=30):
+                retry = us_half_day_turnover_retry(day, datetime.fromisoformat(row["claimed_at"]))
+                if not retry or now < retry:
                     return False
             if (row["state"] not in ("running", "error")
                     and not (late_us or recheck or (evening and row["state"] == "deferred"))):
@@ -109,7 +109,7 @@ def _claim(market, day, phase, now):
                 if row["attempts"] != 1 or now >= session_times(market, day)[0] - timedelta(minutes=20):
                     return False
                 since, ttl = datetime.fromisoformat(row["finished_at"]), 10
-            elif row["state"] == "error":
+            elif row["state"] == "error" or late_us:
                 since = datetime.fromisoformat(row["finished_at"] or row["claimed_at"])
                 ttl = 1 if phase == "freeze" else 5
             else:
@@ -226,10 +226,6 @@ def tick(market, group, *, clock=utc_now):
             group == "turnover" and result.get("status") in ("missing", "partial")
         )
         state = "error" if incomplete else "done"
-        if market == "US" and phase == "turnover" and incomplete:
-            publication = us_half_day_publication(day)
-            if publication and now < publication:
-                state = "deferred"
         if market == "KRX" and phase in ("turnover", "turnover:evening") and state == "error" and any(
             src.get("rejected", {}).get("dated_krx_report") == "KRX report not published after close"
             and "kis_krx_turnover" not in src.get("rejected", {})
@@ -243,10 +239,13 @@ def tick(market, group, *, clock=utc_now):
         payload = json.dumps(result)
         state = "error"
     with get_db() as db:
-        if market == "KRX" and phase == "prepare" and result.get("recheck_prices"):
+        recheck_prices = market == "KRX" and phase == "prepare" and result.get("recheck_prices")
+        delayed_rank = (market == "US" and phase == "turnover" and result.get("status") in ("missing", "partial")
+                        and us_half_day_turnover_retry(day, now) is not None)
+        if recheck_prices or delayed_rank:
             attempt = db.execute("""SELECT attempts FROM swing_jobs WHERE market=? AND session_date=?
                                     AND phase=? AND claimed_at=?""", (market, day, phase, store.iso(now))).fetchone()
-            if attempt and attempt[0] == 1:
+            if attempt and attempt[0] < (3 if delayed_rank else 2):
                 state = "deferred"
         db.execute("""UPDATE swing_jobs SET state=?,finished_at=?,result_json=?
             WHERE market=? AND session_date=? AND phase=? AND claimed_at=?""",
