@@ -32,7 +32,7 @@ class PaperQuoteService:
                     raise ValueError("no_paper_position")
                 item = holdings.holding_instrument(db, row, now)
             frame, quote = holdings._bars(market, session, row, item, now,
-                                           holdings.universe.fetch_history, clock=holdings.utc_now)
+                                           holdings._mark_history, clock=holdings.utc_now)
             # Keep the exact validated frame private to order-time exit evaluation.
             return {**quote, "_bars": frame, "_session": session, "_entry_date": row["entry_date"]}
         except Exception as exc:

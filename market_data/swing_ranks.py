@@ -10,6 +10,7 @@ from functools import lru_cache
 import requests
 
 from market_data import swing_krx_turnover
+from market_data.calendar import us_half_day_publication
 from market_data.swing_master import BOARDS, get, stamp, symbol, utc_now
 from market_data.swing_prices import _PROVIDER_ERRORS, kis_quote, transport_failure
 
@@ -174,6 +175,12 @@ def _naver_us(board, day):
 
 
 def _kis_us(board, day):
+    # The ranking has no exchange timestamp. On a half day even the dated
+    # daily totals can still move after the bell. A timestamped fallback
+    # must pass the actual early-close window independently.
+    publication = us_half_day_publication(day)
+    if publication and utc_now() < publication:
+        raise ValueError("provisional KIS half-day totals")
     exch = {"NASDAQ": "NAS", "NYSE": "NYS"}[board]
     payload = kis_quote(
         "/uapi/overseas-stock/v1/ranking/trade-pbmn",
@@ -188,7 +195,11 @@ def _kis_us(board, day):
         date8 = day.replace("-", "")
         # HHDFS76320010 normally omits session dates. Verify its regular-session
         # totals against a dated KIS daily bar. Premarket and stale rows fail.
-        if r.get("xymd") != date8:
+        if r.get("xymd") and r["xymd"] != date8:
+            raise ValueError("unverified KIS ranking session")
+        if rows and amount > rows[-1]["amount"]:
+            raise ValueError("unexpected KIS rank or exchange")
+        if not r.get("xymd") or publication:
             bars = kis_quote(
                 "/uapi/overseas-price/v1/quotations/dailyprice",
                 "HHDFS76240000",
@@ -217,6 +228,7 @@ def _rejection(exc):
         "invalid KRX turnover quantity", "duplicate KRX ranking row", "overlapping KRX price ranges",
         "insufficient KRX ranking depth", "ambiguous KRX listing",
         "unverified KIS ranking session",
+        "provisional KIS half-day totals",
         "unexpected KIS rank or exchange",
         "incomplete or duplicate turnover ranking",
         "KIS quotes unavailable",

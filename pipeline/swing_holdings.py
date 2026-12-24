@@ -120,6 +120,10 @@ def live_bar(market, ticker, board, opening, now, *, clock=None):
     return values, observed
 
 
+def _mark_history(*args, **kwargs):
+    return universe.fetch_history(*args, **kwargs, holding_mark=True)
+
+
 def _bars(market, session, row, item, now, fetch, live=None, *, clock=None):
     if not item or item.get("halted"):
         raise ValueError("instrument_unavailable")
@@ -169,6 +173,8 @@ def _bars(market, session, row, item, now, fetch, live=None, *, clock=None):
         source = "yahoo_regular"
     quote = {"price": float(df.Close.iloc[-1]), "source": source, "price_at": store.iso(price_at),
              "is_delayed": source != "yahoo_regular" or now - price_at > timedelta(minutes=1)}
+    if source != "yahoo_regular" and frame.attrs.get("last_close_source") == "yahoo_us_regular_close":
+        quote.update(source="yahoo_us_regular_close", regular_print=frame.attrs["us_regular_print"])
     if basis["splits"] or basis["trimmed"]:
         quote["indicator_history"] = basis
     return df, quote
@@ -256,7 +262,7 @@ def mark_paper_positions(paper, source, *, clock=utc_now):
     for row, item, session, sell in jobs:
         try:
             action, details = _evaluate(row, item, session, sell, clock(), scorer,
-                                         universe.fetch_history, clock=clock)
+                                         _mark_history, clock=clock)
             current = _record(row, item, session, clock(), action, details, paper, source)
             if not current or not details.get("error"):
                 continue
@@ -284,7 +290,7 @@ def refresh(market, session, *, clock=utc_now, fetch=None, live=None, send=None)
         key = (item or {}).get("instrument_id")
         try:
             decision, details = _evaluate(row, item, session, key in sells, clock(), scorer,
-                                          fetch or universe.fetch_history, live, clock=clock)
+                                          fetch or _mark_history, live, clock=clock)
             stamp = clock()
             if not _record(row, item, session, stamp, decision, details, paper):
                 continue

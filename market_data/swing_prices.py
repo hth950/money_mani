@@ -222,6 +222,36 @@ def _regular_quote(frame, meta, board, quote_at, close):
     frame.attrs["regular_quote"] = {"price": value, "at": quote_at.isoformat(), "daily_close": None}
 
 
+def _us_regular_print(frame, meta, board, quote_at, session, bar_at):
+    """Validate the exchange's regular bar, independently of a broker's changing daily total."""
+    opened, closed = session
+    venues = {"NASDAQ": ("NMS", "NCM", "NGM"), "NYSE": ("NYQ",), "NYSE_ARCA": ("PCX",)}
+    if (meta.get("exchangeName") not in venues.get(board, ()) or meta.get("currency") != "USD"
+            or meta.get("instrumentType") != ("ETF" if board == "NYSE_ARCA" else "EQUITY")
+            or meta.get("dataGranularity") != "1d" or bar_at not in (opened.timestamp(), quote_at.timestamp())
+            or not closed - timedelta(minutes=1) <= quote_at <= closed + timedelta(minutes=5)):
+        return
+    try:
+        period = meta["currentTradingPeriod"]["regular"]
+        if period["start"] != opened.timestamp() or period["end"] != closed.timestamp():
+            return
+        last = frame.iloc[-1]
+        reported = np.array([_numeric(meta[k]) for k in (
+            "regularMarketDayHigh", "regularMarketDayLow", "regularMarketPrice", "regularMarketVolume"
+        )])
+        bar = last[FIELDS].to_numpy(dtype=float)
+    except (KeyError, TypeError, ValueError, OverflowError):
+        return
+    if (not np.isfinite(bar).all() or not np.isfinite(reported).all() or np.any(bar <= 0)
+            or not bar[2] <= min(bar[0], bar[3]) <= max(bar[0], bar[3]) <= bar[1]
+            or not np.allclose(bar[1:4], reported[:3], rtol=0, atol=.005) or bar[4] != reported[3]):
+        return
+    frame.attrs["us_regular_print"] = {
+        "session": frame.index[-1].date().isoformat(), "at": quote_at.isoformat(),
+        "close_at": closed.isoformat(), "price": float(reported[2]),
+    }
+
+
 def _yahoo(market, ticker, start, end, board):
     if market == "KRX" and not ticker.startswith("^"):
         if board not in ("KOSPI", "KOSDAQ"):
@@ -291,6 +321,8 @@ def _yahoo(market, ticker, start, end, board):
             frame.attrs["withheld_unfinalized_session"] = day.isoformat()
         elif market == "KRX" and not ticker.startswith("^"):
             _regular_quote(frame, payload["meta"], board, quote_at, session[1])
+        elif market == "US" and not ticker.startswith("^"):
+            _us_regular_print(frame, payload["meta"], board, quote_at, session, payload["timestamp"][-1])
         if not pd.isna(quote_at):
             frame.attrs["last_regular_quote_at"] = quote_at.isoformat()
     frame.attrs.update(
@@ -517,7 +549,8 @@ def _safe(call, *args):
 
 
 def fetch_history(
-    market: str, ticker: str, start: str, end: str, *, board: str | None = None, krx_batch=None
+    market: str, ticker: str, start: str, end: str, *, board: str | None = None, krx_batch=None,
+    holding_mark: bool = False,
 ) -> pd.DataFrame:
     """Inclusive exchange-local session dates, as-traded OHLCV. Unknown actions stay unknown."""
     if market not in ZONES or date.fromisoformat(end) < date.fromisoformat(start):
@@ -532,9 +565,51 @@ def fetch_history(
     if market == "KRX" and ticker.startswith("^"):
         frame = _safe(_naver_index, market, ticker, start, end)
         return frame if not frame.empty else _safe(_yahoo, market, ticker, start, end, board)
+    day = pd.Timestamp(utc_now()).tz_convert(ZONES[market]).date().isoformat()
     args = (krx_batch,) if market == "KRX" and krx_batch is not None else ()
     kis = _safe(_kis_history, market, ticker, start, end, board, *args)
     yahoo = _safe(_yahoo, market, ticker, start, end, board)
+    result = _combine(market, ticker, start, end, board, kis, yahoo)
+    if market == "US" and not is_index and end >= day:
+        return _us_same_day(result, yahoo, day, holding_mark)
+    return result
+
+
+def _us_same_day(frame, yahoo, day, holding_mark):
+    """Only holdings may use a verified regular print before the second feed confirms it.
+
+    On half days a dated KIS candle can keep changing well past the regular close.
+    Do not permanently settle on a provisional price or lose older due labels.
+    """
+    if frame.empty or frame.index[-1].date().isoformat() != day:
+        return frame
+    proof = yahoo.attrs.get("us_regular_print", {})
+    primary = frame.attrs.get("source") == "kis_daily_raw"
+    verified = (not yahoo.empty and proof.get("session") == day
+                and frame.index[-1] == yahoo.index[-1] and not frame.index.has_duplicates)
+    confirmed = bool(verified and primary and np.isclose(frame.Close.iloc[-1], proof["price"],
+                                                        rtol=0, atol=.005 + 1e-9))
+    if not verified or not (holding_mark or confirmed):
+        history = frame.iloc[:-1].copy()
+        history.attrs["withheld_unfinalized_session"] = day
+        return history
+    if not holding_mark:
+        return frame
+    marked = frame.copy()
+    report = {**proof, "kis_confirmed": confirmed}
+    if primary:
+        report["kis_close"] = float(frame.Close.iloc[-1])
+        # Preserve split and provider mismatch flags. Never combine a regular
+        # volume with a provisional turnover amount from a different tape.
+        marked.loc[marked.index[-1], FIELDS] = yahoo.iloc[-1][FIELDS].to_numpy()
+        if "Amount" in marked:
+            marked.loc[marked.index[-1], "Amount"] = np.nan
+    # Keep the precision of the OHLC candle, including a close at its high or low.
+    marked.attrs.update(us_regular_print=report, last_close_source="yahoo_us_regular_close")
+    return marked
+
+
+def _combine(market, ticker, start, end, board, kis, yahoo):
     if kis.empty:
         if not yahoo.empty:
             if market == "KRX":

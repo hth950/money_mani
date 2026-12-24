@@ -23,6 +23,16 @@ def session_times(market: str, day: str | date) -> tuple[datetime, datetime] | N
     return row["open"].to_pydatetime(), row["close"].to_pydatetime()
 
 
+def us_half_day_publication(day: str | date) -> datetime | None:
+    """A second chance for feeds that publish on their usual 16:00 ET clock."""
+    times = session_times("US", day)
+    if not times:
+        return None
+    close = times[1].astimezone(EASTERN)
+    usual = close.replace(hour=16, minute=0, second=0, microsecond=0)
+    return usual.astimezone(timezone.utc) if close < usual else None
+
+
 def completed_sessions(market: str, stamp: datetime, count: int) -> list[str]:
     if stamp.tzinfo is None or count <= 0:
         raise ValueError("Use an aware timestamp and a positive session count")

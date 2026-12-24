@@ -6,7 +6,7 @@ import json
 import logging
 from zoneinfo import ZoneInfo
 
-from market_data.calendar import session_times
+from market_data.calendar import session_times, us_half_day_publication
 from pipeline.swing_controls import paused
 from utils.config_loader import load_config
 from web.db.connection import get_db
@@ -31,6 +31,10 @@ def due(market: str, group: str, now: datetime):
     opening, closing = times
     minute = int((now - opening).total_seconds() // 60)
     after = int((now - closing).total_seconds() // 60)
+    if market == "US" and group == "turnover" and after >= 180:
+        publication = us_half_day_publication(day)
+        if publication and timedelta(minutes=30) <= now - publication < timedelta(hours=2):
+            return day, "turnover"
     if market == "KRX" and group == "turnover" and 360 <= after < 510:
         # Publication of the closing revision can slip past 23:00 KST.
         # The lease backs off on delays and stops immediately on success.
@@ -78,7 +82,13 @@ def _claim(market, day, phase, now):
         if row:
             evening = market == "KRX" and phase == "turnover:evening"
             recheck = market == "KRX" and phase == "prepare" and row["state"] == "deferred"
-            if row["state"] not in ("running", "error") and not (recheck or (evening and row["state"] == "deferred")):
+            late_us = market == "US" and phase == "turnover" and row["state"] == "deferred"
+            if late_us:
+                publication = us_half_day_publication(day)
+                if not publication or now < publication + timedelta(minutes=30):
+                    return False
+            if (row["state"] not in ("running", "error")
+                    and not (late_us or recheck or (evening and row["state"] == "deferred"))):
                 return False
             if not evening and row["attempts"] >= 3:
                 return False
@@ -211,7 +221,15 @@ def tick(market, group, *, clock=utc_now):
     try:
         result = _execute(market, day, phase if phase == "prepare:amounts" else group, clock)
         payload = store.dumps(result)
-        state = "error" if group in ("prepare", "turnover") and result.get("status") == "missing" else "done"
+        # A successful venue is already archived. Retry the missing venue only.
+        incomplete = (group == "prepare" and result.get("status") == "missing") or (
+            group == "turnover" and result.get("status") in ("missing", "partial")
+        )
+        state = "error" if incomplete else "done"
+        if market == "US" and phase == "turnover" and incomplete:
+            publication = us_half_day_publication(day)
+            if publication and now < publication:
+                state = "deferred"
         if market == "KRX" and phase in ("turnover", "turnover:evening") and state == "error" and any(
             src.get("rejected", {}).get("dated_krx_report") == "KRX report not published after close"
             and "kis_krx_turnover" not in src.get("rejected", {})

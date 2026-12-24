@@ -355,6 +355,53 @@ def test_stage_pauses_never_disable_holding_checks_or_unlock_entry(ledger):
         PaperTradingService().preview_order({"market": "US", "ticker": "LMT", "quantity": 1, "side": "BUY"})
 
 
+def test_half_day_pending_rank_retries_once_at_the_usual_publication_time(ledger, monkeypatch):
+    calls = []
+
+    def execute(market, day, group, clock):
+        calls.append((market, day, group, clock()))
+        return {"status": "partial" if len(calls) == 1 else "available"}
+
+    monkeypatch.setattr(swing_clock, "_execute", execute)
+    for time in ("18:30", "18:31", "18:36", "19:29", "20:59", "21:00", "21:29"):
+        swing_clock.tick("US", "turnover", clock=lambda: stamp(DAY + "T" + time + "Z"))
+    assert len(calls) == 1
+    with connection.get_db() as db:
+        assert tuple(db.execute("SELECT state,attempts FROM swing_jobs").fetchone()) == ("deferred", 1)
+    for time in ("21:30", "21:31", "21:45", "22:30", "23:00"):
+        now = stamp(DAY + "T" + time + "Z")
+        swing_clock.tick("US", "turnover", clock=lambda: now)
+        assert swing_clock.due("US", "holdings", now) is None
+    assert calls == [("US", DAY, "turnover", stamp(DAY + "T" + t + "Z")) for t in ("18:30", "21:30")]
+    assert swing_clock.due("US", "turnover", stamp(DAY + "T23:00Z")) is None
+    with connection.get_db() as db:
+        assert tuple(db.execute("SELECT phase,state,attempts FROM swing_jobs").fetchone()) == ("turnover", "done", 2)
+
+
+def test_us_partial_board_retries_missing_side_without_changing_the_successful_venue(ledger, monkeypatch):
+    from market_data import swing_universe as universe
+
+    calls = []
+    start = stamp("2026-12-23T21:30Z")
+    now = start
+
+    def fake_rank(market, session, boards):
+        calls.append(boards)
+        board = "NASDAQ" if len(calls) == 1 else "NYSE"
+        data = {"board": board, "session": session, "observed_at": store.iso(now), "rows": []}
+        return {board: data}, ["delayed"] if len(calls) == 1 else [], {board: {"source": "example"}}
+
+    monkeypatch.setattr(universe, "utc_now", lambda: now)
+    monkeypatch.setattr(universe, "fetch_ranks", fake_rank)
+    for minute in (0, 1, 4, 5, 15):
+        now = start + timedelta(minutes=minute)
+        swing_clock.tick("US", "turnover", clock=lambda: now)
+    assert calls == [["NASDAQ", "NYSE"], ["NYSE"]]
+    with connection.get_db() as db:
+        assert tuple(db.execute("SELECT state,attempts FROM swing_jobs").fetchone()) == ("done", 2)
+        assert db.execute("SELECT COUNT(*) FROM swing_turnover_screens").fetchone()[0] == 2
+
+
 def test_delayed_report_defers_without_consuming_another_session_or_budget(ledger, monkeypatch):
     missing = {"status": "missing", "ranking_sources": {"KOSPI": {
         "rejected": {"dated_krx_report": "KRX report not published after close"}}}}

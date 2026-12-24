@@ -101,6 +101,57 @@ File Creation Time: 1223202611:00|||||||
     assert rows["EEE"]["kind"] != "common"
 
 
+def test_half_day_turnover_keeps_real_exchange_close_and_publication_time_separate(monkeypatch):
+    from market_data.calendar import us_half_day_publication
+
+    day = "2026-12-24"
+    at = datetime.fromisoformat(day + "T18:30Z")
+    assert us_half_day_publication(day) == datetime.fromisoformat(day + "T21:00Z")
+    assert us_half_day_publication("2026-12-23") is None
+    assert us_half_day_publication("2026-12-25") is None
+    assert us_half_day_publication("2025-07-03") == datetime.fromisoformat("2025-07-03T20:00Z")
+    monkeypatch.setattr(ranks, "utc_now", lambda: at)
+    monkeypatch.setattr(ranks, "kis_quote", lambda *a: pytest.fail("premature undated ranking"))
+    rows = [dict(stockExchangeType={"name": "NYSE"}, symbolCode=f"A{i}", marketStatus="CLOSE",
+                 localTradedAt=day+"T13:00:00-05:00", currencyType={"code": "USD"},
+                 accumulatedTradingValueRaw=1000-i) for i in range(60)]
+    monkeypatch.setattr(ranks, "get", lambda *a, **kw: SimpleNamespace(json=lambda: {"stocks": rows}))
+    screens, reasons, details = ranks.fetch_ranks("US", day, ["NYSE"])
+    assert screens["NYSE"]["source"] == "naver_priceTop_usd" and not reasons
+    assert details["NYSE"]["rejected"]["kis_trade_pbmn"] == "provisional KIS half-day totals"
+    rows[-1]["marketStatus"] = "OPEN"
+    assert not ranks.fetch_ranks("US", day, ["NYSE"])[0]
+    rows[-1].update(marketStatus="CLOSE", localTradedAt=day+"T16:00:00-05:00")
+    assert not ranks.fetch_ranks("US", day, ["NYSE"])[0]
+
+
+@pytest.mark.parametrize("wrong", ["date", "order", "volume", "amount", None])
+def test_late_half_day_kis_rank_requires_the_dated_values_even_if_day_is_set(monkeypatch, wrong):
+    monkeypatch.setattr(ranks, "utc_now", lambda: datetime.fromisoformat("2026-12-24T21:30Z"))
+    rows = [dict(rank=i+1, symb=f"A{i}", excd="NYS", xymd="20261224", tamt=1000-i, tvol=50)
+            for i in range(60)]
+    if wrong == "date":
+        rows[0]["xymd"] = "20261223"
+    if wrong == "order":
+        rows[1]["tamt"] = 1001
+
+    def request(path, code, params):
+        if code == "HHDFS76320010":
+            return {"output2": rows}
+        row = rows[int(params["SYMB"][1:])]
+        assert code == "HHDFS76240000" and params["BYMD"] == "20261224"
+        return {"output2": [dict(xymd="20261224", tvol=50 + (wrong == "volume"),
+                                 tamt=row["tamt"] + (wrong == "amount"))]}
+
+    monkeypatch.setattr(ranks, "kis_quote", request)
+    if wrong:
+        with pytest.raises(ValueError):
+            ranks._kis_us("NYSE", "2026-12-24")
+    else:
+        result = ranks._kis_us("NYSE", "2026-12-24")
+        assert len(result["rows"]) == 60 and result["session"] == "2026-12-24"
+
+
 def test_prior_completed_us_rank_requires_dates_exchange_and_usd(monkeypatch):
     rows = [
         {
