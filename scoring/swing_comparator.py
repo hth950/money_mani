@@ -11,6 +11,7 @@ from collections import defaultdict
 from contextlib import closing
 from datetime import date, datetime
 from pathlib import Path
+from statistics import fmean
 
 import pandas as pd
 import yaml
@@ -167,14 +168,16 @@ class StrategyRetestEvidence:
         wf_available = _last_completed(market, wf_stamp) if wf_stamp is not None else None
         period = str(backtest.get("period") or "").split("~")
         start, end = map(_date, period) if len(period) == 2 else (None, None)
+        bt_policy = _execution_payload(backtest.get("validation_policy_json"), market).get("execution")
+        walk_policy = _execution_payload(walk.get("windows_json"), market)
         backtest_ready = bool(
             last_completed and bt_available and start and end and start < end <= min(last_completed, bt_available)
             and backtest.get("is_valid") == 1 and (_finite(backtest.get("num_trades")) or 0) > 0
-            and _execution_payload(backtest.get("validation_policy_json"), market)
+            and bt_policy
         )
 
-        windows = _execution_payload(walk.get("windows_json"), market).get("windows")
-        window_periods = []
+        windows = walk_policy.get("windows")
+        window_periods, returns, sharpes = [], [], []
         all_windows_as_of = isinstance(windows, list)
         if all_windows_as_of:
             for window in windows:
@@ -196,18 +199,27 @@ class StrategyRetestEvidence:
                             "train_return", "train_sharpe", "test_return", "test_sharpe",
                         ))):
                     window_periods.append((test_start, test_end))
+                    returns.append(float(window["test_return"]))
+                    sharpes.append(float(window["test_sharpe"]))
         window_periods.sort()
         non_overlapping = all(
             previous[1] < current[0] for previous, current in zip(window_periods, window_periods[1:])
         )
-        walk_ready = bool(
+        mean_return = fmean(returns) if returns else None
+        mean_sharpe = fmean(sharpes) if sharpes else None
+        matching_execution = bool(bt_policy and bt_policy == walk_policy.get("execution"))
+        # A negative training Sharpe skips the old relative degradation test.
+        # Require positive results on the actual held-out windows as well.
+        qualified = bool(
             all_windows_as_of and walk.get("total_windows") == len(windows)
             and walk.get("valid_windows") == len(window_periods)
             and len(window_periods) >= max(self.min_windows, _finite(walk.get("min_windows")) or 0)
             and non_overlapping and walk.get("is_overfit") == 0
         )
+        walk_ready = qualified and mean_return > 0 and mean_sharpe > 0
         return {
-            "ready_for_review": backtest_ready and walk_ready,
+            "ready_for_review": backtest_ready and walk_ready and matching_execution,
+            "matching_execution": matching_execution,
             "source": self.source,
             "backtest": {
                 "ready": backtest_ready, "id": backtest.get("id"), "period": backtest.get("period"),
@@ -216,6 +228,8 @@ class StrategyRetestEvidence:
             "walk_forward": {
                 "ready": walk_ready, "id": walk.get("id"), "created_at": walk.get("created_at"),
                 "qualified_windows": len(window_periods), "non_overlapping": non_overlapping if window_periods else None,
+                "window_checks_passed": qualified,
+                "mean_test_return": mean_return, "mean_test_sharpe": mean_sharpe,
                 "as_of": all_windows_as_of, "overfit": walk.get("is_overfit"),
             },
         }
@@ -240,6 +254,7 @@ def legacy_catalog(market: str, *, strategies=None, config=None):
         if strategy.market not in ("ALL", market) or strategy.timeframe != "1d":
             continue
         if strategy.status in LEGACY_STATUSES and strategy.strategy_type == "indicator":
+            retest.append(strategy.name)
             try:
                 legacy.append((strategy, _rule_key(strategy)))
             except (AttributeError, KeyError, TypeError, ValueError) as exc:
@@ -333,7 +348,7 @@ class LegacyComparator:
             "passes_historical_threshold": False,
             "evidence": {
                 "legacy_policy": "legacy_indicator_strategies_research_only",
-                "retest_policy": "same_symbol_published_backtest_and_non_overlapping_walk_forward",
+                "retest_policy": "same_symbol_execution_positive_nonoverlapping_tests_v2",
                 "retest": {
                     name: self.evidence.report(market, ticker, name, as_of=cutoff, last_completed=last_completed)
                     for name in self.retest

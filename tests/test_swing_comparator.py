@@ -166,3 +166,30 @@ def test_reads_persisted_retest_evidence_from_a_read_only_database(monkeypatch, 
     result = evidence.report("US", "ABC", "New", as_of=pd.Timestamp(AS_OF), last_completed=AS_OF.date())
     assert result["source"] == "persisted_as_of"
     assert result["ready_for_review"]
+
+
+@pytest.mark.parametrize("metric,value", [
+    ("test_sharpe", -1.0), ("test_sharpe", 0), ("test_return", -.07), ("test_return", 0),
+])
+def test_legacy_approval_and_no_overfit_flag_cannot_mask_losing_forward_legs(metric, value):
+    bt, wf, windows, execution = _evidence()
+    for w in windows:
+        w.update(train_sharpe=-1, **{metric: value})
+    wf["windows_json"] = json.dumps({"execution": execution, "windows": windows})
+    evidence = StrategyRetestEvidence([bt], [wf])
+    c = _comparator([_strategy("New")], evidence=evidence)
+    result = c.evaluate("US", "ABC", _bars(), as_of=AS_OF, flow=None, news=None)
+    check = result["details"]["evidence"]["retest"]["New"]
+    assert check["backtest"]["ready"] and check["walk_forward"]["window_checks_passed"]
+    assert not check["ready_for_review"] and not check["walk_forward"]["ready"]
+    assert result["buy_votes"] == 1  # reference E still measures the predeclared rules
+
+
+def test_incompatible_execution_costs_cannot_qualify_a_rule():
+    bt, wf, windows, execution = _evidence()
+    bt["validation_policy_json"] = json.dumps({"execution": {**execution, "commission": .002}})
+    wf["windows_json"] = json.dumps({"execution": {**execution, "commission": .001}, "windows": windows})
+    result = StrategyRetestEvidence([bt], [wf]).report(
+        "US", "ABC", "New", as_of=pd.Timestamp(AS_OF), last_completed=AS_OF.date())
+    assert result["walk_forward"]["ready"] and result["backtest"]["ready"]
+    assert not result["matching_execution"] and not result["ready_for_review"]
