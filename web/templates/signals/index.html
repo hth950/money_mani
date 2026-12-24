@@ -1,5 +1,5 @@
 {% extends "base.html" %}
-{% from "signals/_format.html" import state, pct, ratio, reason %}
+{% from "signals/_format.html" import state, pct, ratio, reason, ranking %}
 {% block title %}관찰 보드 · Money Mani{% endblock %}
 {% block page_class %}swing{% endblock %}
 {% block content %}
@@ -155,15 +155,7 @@
         {% if not value.confirmed %}<p class="s-note">거래대금이나 편입 경계를 확인하지 못해 이번 회차는 성과 비교에서 제외합니다.</p>{% endif %}
       {% endif %}
       {% for warning in q.master_warnings %}<p>{{ reason(warning) }}</p>{% endfor %}
-      {% for venue, source in q.rankings.items() %}
-        <p>{{ venue }} · {{ reason(source.source) }}
-          {% if source.get('verified') %}<small>{{ source.verified }}종목 확인 · {{ source.currency }}</small>{% endif %}
-          {% if source.get('recovered_request') %}
-            <small>{{ '일봉' if source.recovered_request.stage == 'daily' else '순위' }} 재조회 성공 · {{ reason(source.recovered_request.reason) }}</small>
-          {% endif %}
-          {% for provider, error in source.get('rejected',{}).items() %}<small>{{ provider }} 제외 · {{ reason(error) }}</small>{% endfor %}
-        </p>
-      {% endfor %}
+      {% for venue, source in q.rankings.items() %}{{ ranking(venue, source) }}{% endfor %}
       <dl class="s-list">
         {% for provider, count in q.providers.items() %}<div><dt>{{ provider }}</dt><dd>{{ count }}종목</dd></div>{% endfor %}
         <div><dt>종가 × 거래량으로 거래대금 추정</dt><dd>{{ q.coverage.get('proxy', 0) }}종목</dd></div>
@@ -211,6 +203,17 @@
           {% for venue, count in c.turnover.counts.items() %} · {{ venue }} {{ count }}개{% endfor %}
           {% if c.turnover.retry %}<small>조기 폐장 자료를 {{ c.turnover.retry }}부터 다시 확인합니다.</small>{% endif %}
         </p>
+        {% if current_user.role == 'owner' and c.turnover.history %}
+        <details class="s-more">
+          <summary>거래소별 확인 이력 · 기록 {{ c.turnover.history|length }}건</summary>
+          {% for check in c.turnover.history|reverse %}
+            <div>
+              <b>{{ check.time }} · {% if check.evening %}저녁 {% endif %}{{ check.attempt }}차 · {{ reason(check.state) }}</b>
+              {% for venue, source in check.sources.items() %}{{ ranking(venue, source) }}{% endfor %}
+            </div>
+          {% endfor %}
+        </details>
+        {% endif %}
       {% endif %}
       {% if c.settle %}
         <p>만기 성과 갱신 · {{ reason(c.settle.state) }} · {{ c.settle.time }}

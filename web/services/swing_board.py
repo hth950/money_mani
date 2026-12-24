@@ -268,14 +268,58 @@ def _jobs(db, market, session):
                                   (market, session))}
 
 
-def _closing_jobs(db, market, day, now):
+def _turnover_sources(boards, result):
+    """Expose known diagnostics only. Never echo an exception or a provider response."""
+    from market_data.swing_ranks import RANK_REJECTIONS
+
+    providers = ("dated_krx_report", "kis_krx_turnover", "kis_trade_pbmn", "naver_priceTop_usd")
+    accepted = ("kis_krx_dated_turnover", "fdr_dated_krx", "krx_dated_market_report",
+                "kis_dated_trade_pbmn_usd", "naver_priceTop_usd")
+    sources = result.get("ranking_sources")
+    details = {}
+    for board in boards:
+        source = sources.get(board) if isinstance(sources, dict) else None
+        if not isinstance(source, dict):
+            continue
+        item = {"rejected": {}}
+        if source.get("source") in accepted:
+            item["source"] = source["source"]
+            checked = source.get("daily_checks")
+            if type(checked) is int and 0 < checked <= 60:
+                item["daily_checks"] = checked
+            recovered = source.get("recovered_request")
+            if (isinstance(recovered, dict) and recovered.get("stage") in ("daily", "rank")
+                    and recovered.get("reason") in ("provider_5xx", "provider_connection_failed")):
+                item["recovered_request"] = {k: recovered[k] for k in ("stage", "reason")}
+        errors = source.get("rejected")
+        if isinstance(errors, dict):
+            for provider in providers:
+                if provider in errors:
+                    code = errors[provider]
+                    item["rejected"][provider] = code if code in RANK_REJECTIONS else "invalid ranking payload"
+        if item.get("source") or item["rejected"]:
+            details[board] = item
+    return details
+
+
+def _closing_jobs(db, market, day, now, *, owner=False):
     """Keep the previous close visible when the board has moved to the next opening."""
     if not day:
         return None
     summary = {}
-    rows = db.execute("""SELECT phase,claimed_at,finished_at,attempts,state,result_json FROM swing_jobs
-        WHERE market=? AND session_date=? AND phase IN ('turnover','turnover:evening','settle')
-        AND julianday(claimed_at)<=julianday(?) ORDER BY claimed_at""", (market, day, store.iso(now)))
+    history = []
+    # The current attempt may still be running or predate the archive. Include
+    # it once and preserve the public summary as it looked before each retry.
+    rows = db.execute("""SELECT * FROM (
+        SELECT phase,claimed_at,finished_at,attempts,state,result_json FROM swing_turnover_checks
+        WHERE market=?1 AND session_date=?2
+        UNION ALL
+        SELECT phase,claimed_at,finished_at,attempts,state,result_json FROM swing_jobs j
+        WHERE market=?1 AND session_date=?2 AND phase IN ('turnover','turnover:evening','settle')
+        AND NOT EXISTS (SELECT 1 FROM swing_turnover_checks c WHERE c.market=j.market
+          AND c.session_date=j.session_date AND c.phase=j.phase AND c.attempts=j.attempts)
+        ) WHERE julianday(claimed_at)<=julianday(?3) ORDER BY julianday(claimed_at), attempts""",
+        (market, day, store.iso(now)))
     for row in rows:
         phase = row["phase"].partition(":")[0]
         finished = row["finished_at"]
@@ -287,7 +331,11 @@ def _closing_jobs(db, market, day, now):
         if phase == "turnover":
             counts = result.get("counts") or {}
             boards = ("KOSPI", "KOSDAQ") if market == "KRX" else ("NYSE", "NASDAQ")
-            item["counts"] = {b: counts[b] for b in boards if isinstance(counts.get(b), int)}
+            item["counts"] = {b: counts[b] for b in boards if isinstance(counts, dict) and type(counts.get(b)) is int}
+            if owner and visible:
+                history.append({"evening": row["phase"] == "turnover:evening",
+                                "attempt": row["attempts"], "state": status, "time": item["time"],
+                                "sources": _turnover_sources(boards, result)})
             if market == "US" and status == "deferred":
                 retry = us_half_day_turnover_retry(day, datetime.fromisoformat(row["claimed_at"]))
                 if retry and now < retry:
@@ -297,6 +345,8 @@ def _closing_jobs(db, market, day, now):
             item["inserted"] = events.get("inserted")
             item["unavailable"] = events.get("unavailable")
         summary[phase] = item
+    if history:
+        summary["turnover"]["history"] = history
     return {"session": day, **summary} if summary else None
 
 
@@ -412,7 +462,7 @@ def board(*, now=None, owner=False):
                 holdings.extend(_latest_holdings(db, market, now, clock))
             venues.append({
                 "market": market, "label": "한국" if market == "KRX" else "미국",
-                "closing_jobs": _closing_jobs(db, market, clock["completed_session"], now),
+                "closing_jobs": _closing_jobs(db, market, clock["completed_session"], now, owner=owner),
                 "configured_version": configured[market],
                 "previous_version": bool(configured[market] and version and configured[market] != version),
                 **clock, "active": is_current, "latest_session": run["session_date"] if run else None,

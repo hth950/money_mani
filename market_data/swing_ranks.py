@@ -13,6 +13,7 @@ from market_data import swing_krx_turnover
 from market_data.calendar import us_half_day_publication
 from market_data.swing_master import BOARDS, get, stamp, symbol, utc_now
 from market_data.swing_prices import _PROVIDER_ERRORS, kis_quote, transport_failure
+from market_data.swing_rank_requests import BoardRequests, paced
 
 
 def _positive(value):
@@ -140,8 +141,12 @@ def _naver_us(board, day):
     payload = get(
         f"https://api.stock.naver.com/stock/exchange/{board}/priceTop", params={"page": 1, "pageSize": 60}
     ).json()
+    if not isinstance(payload, dict) or not isinstance(payload.get("stocks"), list):
+        raise ValueError("invalid ranking payload")
     rows = []
     for r in payload["stocks"]:
+        if not isinstance(r, dict) or not isinstance(r.get("tradeStopType") or {}, dict):
+            raise ValueError("invalid ranking payload")
         trade_time = r["localTradedAt"]
         ticker = symbol("US", r["symbolCode"])
         if (
@@ -174,72 +179,117 @@ def _naver_us(board, day):
     return _top(rows, board, "naver_priceTop_usd", day)
 
 
-def _kis_us(board, day):
-    # The ranking has no exchange timestamp. On a half day even the dated
-    # daily totals can still move after the bell. A timestamped fallback
-    # must pass the actual early-close window independently.
-    publication = us_half_day_publication(day)
-    if publication and utc_now() < publication:
-        raise ValueError("provisional KIS half-day totals")
-    exch = {"NASDAQ": "NAS", "NYSE": "NYS"}[board]
-    payload = kis_quote(
-        "/uapi/overseas-stock/v1/ranking/trade-pbmn",
+def _kis_rows(payload):
+    rows = payload.get("output2") if isinstance(payload, dict) else None
+    if not isinstance(rows, list) or not all(isinstance(r, dict) for r in rows):
+        raise ValueError("invalid ranking payload")
+    return rows
+
+
+def _kis_us_page(exch, date8):
+    result = paced(
+        kis_quote, "/uapi/overseas-stock/v1/ranking/trade-pbmn",
         "HHDFS76320010",
         {"EXCD": exch, "NDAY": "0", "VOL_RANG": "0", "AUTH": "", "KEYB": "", "PRC1": "", "PRC2": ""},
     )
     rows = []
-    for rank, r in enumerate(payload["output2"][:60], start=1):
-        if r.get("excd") != exch or int(r["rank"]) != rank:
+    for rank, r in enumerate(_kis_rows(result)[:60], start=1):
+        if r.get("excd") != exch or str(r["rank"]) != str(rank):
             raise ValueError("unexpected KIS rank or exchange")
         amount, volume = _positive(r["tamt"]), _positive(r["tvol"])
-        date8 = day.replace("-", "")
-        # HHDFS76320010 normally omits session dates. Verify its regular-session
-        # totals against a dated KIS daily bar. Premarket and stale rows fail.
+        if not volume.is_integer() or (rows and amount > rows[-1]["amount"]):
+            raise ValueError("unexpected KIS rank or exchange")
         if r.get("xymd") and r["xymd"] != date8:
             raise ValueError("unverified KIS ranking session")
-        if rows and amount > rows[-1]["amount"]:
-            raise ValueError("unexpected KIS rank or exchange")
-        if not r.get("xymd") or publication:
-            bars = kis_quote(
-                "/uapi/overseas-price/v1/quotations/dailyprice",
-                "HHDFS76240000",
-                {"EXCD": exch, "SYMB": r["symb"], "AUTH": "", "GUBN": "0", "BYMD": date8, "MODP": "0"},
-            )
-            daily = next((b for b in bars["output2"] if b.get("xymd") == date8), {})
-            if _positive(daily.get("tvol")) != volume or not math.isclose(
-                _positive(daily.get("tamt")), amount, rel_tol=0.0001
-            ):
-                raise ValueError("unverified KIS ranking session")
-        ticker = symbol("US", r["symb"])
-        if not ticker:
+        if not isinstance(r["symb"], str) or not (ticker := symbol("US", r["symb"])):
             raise ValueError("unrecognized KIS ticker")
-        rows.append({"ticker": ticker, "amount": amount, "volume": volume, "halted": False})
-    return _top(rows, board, "kis_dated_trade_pbmn_usd", day)
+        rows.append({"ticker": ticker, "symbol": r["symb"], "amount": amount,
+                     "volume": int(volume), "dated": bool(r.get("xymd"))})
+    if len(rows) != 60 or len({r["ticker"] for r in rows}) != 60:
+        raise ValueError("incomplete or duplicate turnover ranking")
+    return rows
+
+
+def _kis_us_check(exch, date8, row):
+    bars = paced(
+        kis_quote, "/uapi/overseas-price/v1/quotations/dailyprice",
+        "HHDFS76240000",
+        {"EXCD": exch, "SYMB": row["symbol"], "AUTH": "", "GUBN": "0", "BYMD": date8, "MODP": "0"},
+    )
+    matched = [b for b in _kis_rows(bars) if b.get("xymd") == date8]
+    if len(matched) != 1:
+        raise ValueError("unverified KIS ranking session")
+    daily = matched[0]
+    volume, amount = _positive(daily["tvol"]), _positive(daily["tamt"])
+    if volume != row["volume"] or not math.isclose(amount, row["amount"], rel_tol=.0001):
+        raise ValueError("unverified KIS ranking session")
+    proof = {"daily_volume": int(volume), "daily_amount": amount, "daily_date": date8,
+             "checked_at": stamp(utc_now())}
+    # Keep the broker's last price for audit. It can be an extended-hours
+    # print and must never be used as the official close for a label.
+    if daily.get("clos") not in (None, ""):
+        proof["daily_last"] = _positive(daily["clos"])
+    return proof
+
+
+def _kis_us(board, day):
+    # Even a date-labelled KIS candle may still change after an early close.
+    started = utc_now()
+    publication = us_half_day_publication(day)
+    if publication and started < publication:
+        raise ValueError("provisional KIS half-day totals")
+    exch = {"NASDAQ": "NAS", "NYSE": "NYS"}[board]
+    date8 = day.replace("-", "")
+    query = BoardRequests()
+    first = query(_kis_us_page, exch, date8)
+    rows = []
+    for record in first:
+        row = {k: record[k] for k in ("ticker", "amount", "volume")}
+        row["halted"] = False
+        if publication or not record["dated"]:
+            row.update(query(_kis_us_check, exch, date8, record, stage="daily"))
+        rows.append(row)
+
+    # Comparing early rows with their daily bars is insufficient if they move
+    # while we check the rest of the board. Discard the entire changing page.
+    checked = sum("daily_date" in r for r in rows)
+    if checked and query(_kis_us_page, exch, date8) != first:
+        raise ValueError("KIS ranking changed during verification")
+    screen = _top(rows, board, "kis_dated_trade_pbmn_usd", day)
+    screen.update(requested_at=stamp(started), verified=len(rows), currency="USD",
+                  daily_checks=checked, recovered_request=query.recovered)
+    return screen
+
+
+RANK_REJECTIONS = (
+    "provider_5xx", "provider_connection_failed", "provider_http_rejected",
+    "unrecognized KIS ticker", "invalid ranking payload",
+    "KRX ranking totals mismatch", "KRX ranking day mismatch",
+    "KRX master unavailable", "KRX ranking listing mismatch",
+    "KRX subranges do not reproduce parent", "KRX ranking changed during verification",
+    "unresolved KRX rank boundary", "unfinished KRX ranking", "invalid KRX ranking page",
+    "invalid KRX turnover quantity", "duplicate KRX ranking row", "overlapping KRX price ranges",
+    "insufficient KRX ranking depth", "ambiguous KRX listing",
+    "unverified KIS ranking session",
+    "KIS ranking changed during verification",
+    "provisional KIS half-day totals",
+    "unexpected KIS rank or exchange",
+    "incomplete or duplicate turnover ranking",
+    "KIS quotes unavailable",
+    "KIS quotation error",
+    "KRX report not published after close",
+    "missing KRX report revision",
+    "unfinished KRX session",
+    "invalid turnover",
+    "Naver turnover order changed",
+    "undated, open or wrong-exchange turnover ranking",
+)
 
 
 def _rejection(exc):
     if failure := transport_failure(exc):
         return failure
-    if type(exc) is ValueError and str(exc) in (
-        "KRX ranking totals mismatch", "KRX ranking day mismatch",
-        "KRX master unavailable", "KRX ranking listing mismatch",
-        "KRX subranges do not reproduce parent", "KRX ranking changed during verification",
-        "unresolved KRX rank boundary", "unfinished KRX ranking", "invalid KRX ranking page",
-        "invalid KRX turnover quantity", "duplicate KRX ranking row", "overlapping KRX price ranges",
-        "insufficient KRX ranking depth", "ambiguous KRX listing",
-        "unverified KIS ranking session",
-        "provisional KIS half-day totals",
-        "unexpected KIS rank or exchange",
-        "incomplete or duplicate turnover ranking",
-        "KIS quotes unavailable",
-        "KIS quotation error",
-        "KRX report not published after close",
-        "missing KRX report revision",
-        "unfinished KRX session",
-        "invalid turnover",
-        "Naver turnover order changed",
-        "undated, open or wrong-exchange turnover ranking",
-    ):
+    if type(exc) is ValueError and str(exc) in RANK_REJECTIONS:
         return str(exc)
     return type(exc).__name__
 
@@ -294,6 +344,9 @@ def fetch_ranks(market, day, boards=None):
         diagnostics[board] = details
         try:
             rankings[board] = _kis_us(board, day)
+            details.update({field: rankings[board][field] for field in (
+                "requested_at", "verified", "currency", "daily_checks", "recovered_request",
+            )})
         except _PROVIDER_ERRORS as kis_error:
             details["rejected"]["kis_trade_pbmn"] = _rejection(kis_error)
             try:

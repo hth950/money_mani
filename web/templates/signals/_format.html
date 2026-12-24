@@ -53,7 +53,19 @@
   'instrument_master_unavailable':'종목 목록 확인 불가',
   'analysis_pending':'분석 대기','preliminary_candidates_missing_evidence':'예비 종목 일부의 가격 근거 누락',
   'member_evidence_incomplete':'종목 자료 일부 누락','weekly_universe_unavailable':'주간 목록 미확보',
-  'unverified KIS ranking session':'KIS 거래일 대조 실패','listing_unresolved':'종목 식별 불가',
+  'unverified KIS ranking session':'KIS 순위와 일봉의 날짜·거래량·거래대금 대조 실패','listing_unresolved':'종목 식별 불가',
+  'kis_trade_pbmn':'KIS 미국 거래대금 순위','naver_priceTop_usd':'네이버 미국 거래대금 순위',
+  'kis_dated_trade_pbmn_usd':'KIS 거래일 확인 순위','dated_krx_report':'국내 거래대금 자료',
+  'kis_krx_turnover':'KIS 국내 거래대금 순위','invalid ranking payload':'순위 응답 검증 실패',
+  'unrecognized KIS ticker':'KIS 종목 코드 확인 불가','KIS quotes unavailable':'KIS 시세 조회 불가',
+  'KIS ranking changed during verification':'대조 중 순위 또는 거래량·거래대금 변경',
+  'provisional KIS half-day totals':'조기 폐장 잠정치로 확인 보류',
+  'unexpected KIS rank or exchange':'거래소·순위·수량 확인 실패',
+  'incomplete or duplicate turnover ranking':'순위 종목 누락 또는 중복',
+  'KIS quotation error':'KIS 시세 응답 오류','invalid turnover':'유효하지 않은 거래대금 또는 거래량',
+  'missing KRX report revision':'국내 거래대금 자료 게시 이력 없음','unfinished KRX session':'국내 장 마감 전',
+  'Naver turnover order changed':'네이버 거래대금 순서 불일치',
+  'undated, open or wrong-exchange turnover ranking':'거래소 또는 정규장 마감 시각 미확인',
   'security_type_unverified':'보통주 여부 미확인',
   'KRX ranking totals mismatch':'국내 순위와 일봉의 종가·거래량·거래대금 불일치',
   'KRX ranking day mismatch':'국내 순위와 일봉 거래일 불일치',
@@ -81,4 +93,14 @@
 {%- endmacro %}
 {% macro arm_name(arm) -%}
 {{ {'A':'동일 비중','B':'가격 강도','C':'가격 + 수급','D':'가격 + 뉴스','E':'기존 전략 합의'}[arm] }}
+{%- endmacro %}
+{% macro ranking(venue, source) -%}
+  <p>{{ venue }} · {{ reason(source.source) if source.get('source') else '채택 보류' }}
+    {% if source.get('verified') %}<small>{{ source.verified }}종목 확인 · {{ source.currency }}</small>{% endif %}
+    {% if source.get('daily_checks') %}<small>일봉 {{ source.daily_checks }}개 대조</small>{% endif %}
+    {% if source.get('recovered_request') %}
+      <small>{{ '일봉' if source.recovered_request.stage == 'daily' else '순위' }} 재조회 성공 · {{ reason(source.recovered_request.reason) }}</small>
+    {% endif %}
+    {% for provider, error in source.get('rejected',{}).items() %}<small>{{ reason(provider) }} 제외 · {{ reason(error) }}</small>{% endfor %}
+  </p>
 {%- endmacro %}

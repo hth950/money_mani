@@ -108,6 +108,36 @@ def test_closed_session_status_is_distinct_from_next_open_and_never_discloses_jo
     assert "12.25 06:30" in html and "한미 합계" in html and "NYSE 60개" in html and "internal-only" not in html
 
 
+def test_turnover_history_summarizes_only_known_fields_for_owner_after_completion(board_db, monkeypatch):
+    from web.services import swing_store
+
+    now = datetime.fromisoformat(DAY + "T21:31Z")
+    result = {"counts": {"NASDAQ": 60}, "ranking_sources": {
+        "NYSE": {"rejected": {"kis_trade_pbmn": "provider_5xx", "naver_priceTop_usd": "private-raw"}},
+        "NASDAQ": {"source": "kis_dated_trade_pbmn_usd", "daily_checks": 60,
+                   "recovered_request": {"stage": "daily", "reason": "provider_connection_failed"},
+                   "rejected": {"private-field": "private-raw"}},
+        "private-exchange": "private-raw"}}
+    with connection.get_db() as db:
+        db.execute("""INSERT INTO swing_jobs(market,session_date,phase,claimed_at,finished_at,state,attempts,result_json)
+            VALUES('US',?,'turnover',?,?,'deferred',2,?)""",
+            (DAY, DAY+"T21:30:01+00:00", DAY+"T21:30:50+00:00", swing_store.dumps(result)))
+    monkeypatch.setattr(inputs, "configured_version", lambda market: "active")
+    get = lambda when, owner: swing_board.board(now=when, owner=owner)
+    past = get(now - timedelta(seconds=20), True)["markets"][1]["closing_jobs"]["turnover"]
+    assert not past.get("history") and past["state"] == "running"
+    guest, owner = get(now, False), get(now, True)
+    assert "history" not in guest["markets"][1]["closing_jobs"]["turnover"]
+    assert "provider_5xx" not in str(guest) and "private-" not in str(owner)
+    checks = owner["markets"][1]["closing_jobs"]["turnover"]["history"]
+    assert len(checks) == 1 and checks[0]["attempt"] == 2
+    monkeypatch.setattr(swing_board, "board", lambda **kw: owner)
+    html = TestClient(app_for_test("owner")).get("/signals").text
+    assert "거래소별 확인 이력" in html and "공급자 서버 오류" in html
+    assert "일봉 60개 대조" in html and "일봉 재조회 성공" in html
+    assert "private-" not in html and "provider_5xx" not in html and "kis_dated_trade_pbmn_usd" not in html
+
+
 def test_configuration_readout_has_no_comparator_or_provider_calls(board_db, monkeypatch):
     for market in ("US", "KRX"):
         before = inputs.policy(market)[0]

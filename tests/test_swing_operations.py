@@ -1,6 +1,7 @@
 """Venue clocks, real ledger scoping and side-effect safety."""
 from datetime import datetime, timedelta
 import json
+import sqlite3
 
 import numpy as np
 import pandas as pd
@@ -417,6 +418,43 @@ def test_half_day_reserves_last_turnover_check_until_after_extended_trading(ledg
         item = _closing_jobs(db, "US", DAY, now)["turnover"]
         assert item["state"] == ("done" if last_status == "available" else "error")
         assert item["attempts"] == 3 and "retry" not in item
+        assert "history" not in item
+        past = _closing_jobs(db, "US", DAY, stamp(DAY + "T21:35Z"), owner=True)["turnover"]
+        assert past["state"] == "deferred" and past["retry"] == "12.25 07:30"
+        assert [v["attempt"] for v in past["history"]] == [1, 2]
+        assert [tuple(r) for r in db.execute(
+            "SELECT attempts,state FROM swing_turnover_checks ORDER BY attempts"
+        )] == [(1, "deferred"), (2, "deferred"), (3, item["state"])]
+        for sql in ("DELETE FROM swing_turnover_checks", "UPDATE swing_turnover_checks SET attempts=10"):
+            with pytest.raises(sqlite3.IntegrityError, match="immutable"):
+                db.execute(sql)
+
+
+def test_retry_retains_pre_upgrade_check_without_fabricating_earlier_attempts(ledger, monkeypatch):
+    previous = stamp(DAY + "T21:30Z")
+    with connection.get_db() as db:
+        db.execute("""INSERT INTO swing_jobs(market,session_date,phase,claimed_at,finished_at,state,attempts,result_json)
+                   VALUES ('US',?,'turnover',?,?,'deferred',2,'{"status":"partial"}')""",
+                   (DAY, store.iso(previous), store.iso(previous + timedelta(seconds=3))))
+    monkeypatch.setattr(swing_clock, "_execute", lambda *a: {"status": "available"})
+    swing_clock.tick("US", "turnover", clock=lambda: stamp(DAY + "T22:30Z"))
+    with connection.get_db() as db:
+        rows = db.execute("SELECT attempts, result_json FROM swing_turnover_checks ORDER BY attempts")
+        assert [(n, json.loads(payload)["status"]) for n, payload in rows] == [(2, "partial"), (3, "available")]
+
+
+def test_stale_completion_does_not_create_a_turnover_check(ledger, monkeypatch):
+    at = stamp(DAY + "T18:30Z")
+
+    def resume(market, day, group, clock):
+        assert swing_clock._claim(market, day, group, at + timedelta(minutes=26))
+        return {"status": "available"}
+
+    monkeypatch.setattr(swing_clock, "_execute", resume)
+    swing_clock.tick("US", "turnover", clock=lambda: at)
+    with connection.get_db() as db:
+        assert not db.execute("SELECT * FROM swing_turnover_checks").fetchall()
+        assert tuple(db.execute("SELECT state,attempts FROM swing_jobs").fetchone()) == ("running", 2)
 
 
 def test_us_partial_board_retries_missing_side_without_changing_the_successful_venue(ledger, monkeypatch):
@@ -475,6 +513,7 @@ def test_evening_krx_uses_full_publication_window_without_burst_or_second_collec
     with connection.get_db() as db:
         row = db.execute("SELECT phase,state,attempts FROM swing_jobs").fetchone()
         assert tuple(row) == ("turnover:evening", "deferred" if ready is None else "done", len(jobs))
+        assert db.execute("SELECT count(*) FROM swing_turnover_checks WHERE phase='turnover:evening'").fetchone()[0] == len(jobs)
     assert not swing_clock.due("US", "turnover", start)
 
 

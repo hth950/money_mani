@@ -7,6 +7,7 @@ import pytest
 import requests
 
 from market_data import swing_krx_turnover as kr
+from market_data import swing_rank_requests as reads
 from market_data import swing_ranks as ranks
 
 DAY = "2026-12-24"
@@ -73,7 +74,7 @@ def test_unreliable_or_insufficient_ranges_are_rejected(fault, monkeypatch):
 
 @pytest.mark.parametrize("field", ["Close", "Amount", "Volume", "Date", None])
 def test_kis_daily_bar_must_confirm_all_four_fields(field, monkeypatch):
-    monkeypatch.setattr(kr.time, "sleep", lambda _: None)
+    monkeypatch.setattr(reads.time, "sleep", lambda _: None)
     record = {"Close": 12500, "Amount": 525000000, "Volume": 42000}
     date = DAY
     if field == "Date":
@@ -95,11 +96,11 @@ def test_kis_daily_bar_must_confirm_all_four_fields(field, monkeypatch):
 def test_short_requests_are_paced_while_slower_checks_do_not_wait_twice(monkeypatch):
     observed = iter((1., 1.25, 2., 3.3))
     waits = []
-    monkeypatch.setattr(kr.time, "monotonic", lambda: next(observed))
-    monkeypatch.setattr(kr.time, "sleep", waits.append)
+    monkeypatch.setattr(reads.time, "monotonic", lambda: next(observed))
+    monkeypatch.setattr(reads.time, "sleep", waits.append)
     monkeypatch.setattr(kr, "kis_quote", lambda *args: {"output": ["page"]})
     assert kr._fetch("KOSPI", 0, None) == ["page"]
-    assert kr._paced(lambda x: x, "daily") == "daily"
+    assert reads.paced(lambda x: x, "daily") == "daily"
     assert waits == pytest.approx([0.8, 0.])
 
 
@@ -121,7 +122,7 @@ def test_only_one_read_recovers_per_board_and_final_anchor_remains_mandatory(mon
     master = {r["mksc_shrn_iscd"]: {"issuer_id": "ISIN"+str(i), "board": "KOSPI", "kind": "common"}
               for i, r in enumerate(rows)}
     waits, requests_made, bars = [], [], []
-    monkeypatch.setattr(kr.time, "sleep", waits.append)
+    monkeypatch.setattr(reads.time, "sleep", waits.append)
     monkeypatch.setattr(kr, "utc_now", lambda: NOW)
     monkeypatch.setattr(kr, "_directory", lambda *a: (master, NOW.isoformat()))
 

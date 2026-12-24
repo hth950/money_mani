@@ -4,13 +4,11 @@ from __future__ import annotations
 from datetime import timedelta
 import json
 import sqlite3
-import time
-
-import requests
 
 from market_data.calendar import KST, completed_sessions, session_times
 from market_data.swing_master import stamp, symbol, utc_now
-from market_data.swing_prices import KIS_COOLDOWN_SECONDS, _kis_history, kis_quote, transport_failure
+from market_data.swing_prices import _kis_history, kis_quote
+from market_data.swing_rank_requests import BoardRequests, paced
 from web.db import connection
 
 MARKETS = {"KOSPI": "0001", "KOSDAQ": "1001"}
@@ -20,37 +18,8 @@ MAX_SPLITS = 16
 SOURCE = "kis_krx_dated_turnover"
 
 
-class _BoardRequests:
-    """One transport retry across an entire venue, including date checks and the final anchor."""
-
-    def __init__(self):
-        self.recovered = None
-
-    def __call__(self, read, *args):
-        try:
-            return read(*args)
-        except requests.RequestException as exc:
-            reason = transport_failure(exc)
-            if self.recovered is not None or reason not in ("provider_connection_failed", "provider_5xx"):
-                raise
-        # Let the shared quotation client's circuit recover. Retry the same
-        # page or daily bar, keeping all uncommitted evidence in this call.
-        time.sleep(KIS_COOLDOWN_SECONDS + 1)
-        result = read(*args)
-        self.recovered = {"reason": reason, "stage": "daily" if read is _check_bar else "rank"}
-        return result
-
-
-def _paced(request, *args):
-    """Space the two full-board checks like the US bulk turnover confirmation."""
-    started = time.monotonic()
-    result = request(*args)
-    time.sleep(max(0., 1.05 - (time.monotonic() - started)))
-    return result
-
-
 def _fetch(board, low, high):
-    return _paced(
+    return paced(
         kis_quote,
         "/uapi/domestic-stock/v1/quotations/volume-rank", "FHPST01710000",
         {"FID_COND_MRKT_DIV_CODE": "J", "FID_COND_SCR_DIV_CODE": "20171",
@@ -86,7 +55,7 @@ def _page(board, low, high):
 
 def _leaders(board, *, query=None):
     """A full page only bounds unseen amounts. Split until every bound is below rank 60."""
-    query = query or _BoardRequests()
+    query = query or BoardRequests()
     root = query(_page, board, 0, None)
     partitions = [(0, None, root)]
     for step in range(MAX_SPLITS + 1):
@@ -126,7 +95,7 @@ def _leaders(board, *, query=None):
 
 
 def _check_bar(row, day, board):
-    frame = _paced(_kis_history, "KRX", row["ticker"], day, day, board)
+    frame = paced(_kis_history, "KRX", row["ticker"], day, day, board)
     if len(frame) != 1 or frame.index[0].strftime("%Y-%m-%d") != day:
         raise ValueError("KRX ranking day mismatch")
     bar = frame.iloc[0]
@@ -172,13 +141,13 @@ def verified_ranking(board, day):
             or completed_sessions("KRX", started, 1) != [day]):
         raise ValueError("unfinished KRX ranking")
     master, observed = _directory(board, times[0], started)
-    query = _BoardRequests()
+    query = BoardRequests()
     leaders, anchor, bounds = _leaders(board, query=query)
     for row in leaders:
         item = master.get(row["ticker"])
         if not item or item["kind"] in ("etf", "etn") or item["board"] != board or not item.get("issuer_id"):
             raise ValueError("KRX ranking listing mismatch")
-        query(_check_bar, row, day, board)
+        query(_check_bar, row, day, board, stage="daily")
         row.update(isin=item["issuer_id"], board=board, checked_at=stamp(utc_now()))
     if query(_page, board, 0, None) != anchor:
         raise ValueError("KRX ranking changed during verification")

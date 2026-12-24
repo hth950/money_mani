@@ -66,6 +66,8 @@ def kis_quote(path, tr_id, params):
             if status is None or status in (401, 403, 429) or status >= 500:
                 _kis_failed_until = time.monotonic() + KIS_COOLDOWN_SECONDS
             raise
+        if not isinstance(payload, dict):
+            raise ValueError("KIS quotation error")
         if str(payload.get("rt_cd")) != "0":
             if str(payload.get("msg_cd", "")).startswith("EGW"):
                 _kis_failed_until = time.monotonic() + KIS_COOLDOWN_SECONDS

@@ -117,6 +117,8 @@ def _claim(market, day, phase, now):
                 ttl = 5 if phase == "freeze" else 25
             if now - since < timedelta(minutes=ttl):
                 return False
+            # Include the last completed attempt of a pre-upgrade scheduler.
+            store.record_turnover_check(db, market, day, phase)
             db.execute("""UPDATE swing_jobs SET claimed_at=?,attempts=attempts+1,
                 state='running',finished_at=NULL,result_json=NULL
                 WHERE market=? AND session_date=? AND phase=?""", (store.iso(now), market, day, phase))
@@ -247,9 +249,11 @@ def tick(market, group, *, clock=utc_now):
                                     AND phase=? AND claimed_at=?""", (market, day, phase, store.iso(now))).fetchone()
             if attempt and attempt[0] < (3 if delayed_rank else 2):
                 state = "deferred"
-        db.execute("""UPDATE swing_jobs SET state=?,finished_at=?,result_json=?
+        finished = db.execute("""UPDATE swing_jobs SET state=?,finished_at=?,result_json=?
             WHERE market=? AND session_date=? AND phase=? AND claimed_at=?""",
                    (state, store.iso(clock()), payload, market, day, phase, store.iso(now)))
+        if finished.rowcount == 1:
+            store.record_turnover_check(db, market, day, phase)
     return result
 
 

@@ -60,6 +60,13 @@ DDL = (
         attempts INTEGER NOT NULL DEFAULT 1,
         PRIMARY KEY(market,session_date,phase)
     )""",
+    """CREATE TABLE IF NOT EXISTS swing_turnover_checks (
+        market TEXT NOT NULL CHECK(market IN ('KRX','US')), session_date TEXT NOT NULL,
+        phase TEXT NOT NULL CHECK(phase IN ('turnover','turnover:evening')),
+        attempts INTEGER NOT NULL CHECK(attempts>0), claimed_at TEXT NOT NULL, finished_at TEXT NOT NULL,
+        state TEXT NOT NULL CHECK(state IN ('deferred','error','done')), result_json TEXT,
+        PRIMARY KEY(market,session_date,phase,attempts)
+    )""",
     """CREATE TABLE IF NOT EXISTS swing_holding_events (
         id INTEGER PRIMARY KEY, market TEXT NOT NULL, ticker TEXT NOT NULL,
         instrument_id TEXT NOT NULL, ledger TEXT NOT NULL CHECK(ledger IN ('strategy','paper')),
@@ -99,12 +106,25 @@ def ensure_schema(db):
     if not any(row[1] == "attempts" for row in db.execute("PRAGMA table_info(swing_jobs)")):
         db.execute("ALTER TABLE swing_jobs ADD COLUMN attempts INTEGER NOT NULL DEFAULT 1")
     for table in ("swing_runs", "swing_members", "swing_ranks", "swing_decisions",
-                  "swing_preparations", "swing_holding_events", "swing_exit_labels", "swing_disclosures"):
+                  "swing_preparations", "swing_holding_events", "swing_exit_labels", "swing_disclosures",
+                  "swing_turnover_checks"):
         for operation in ("UPDATE", "DELETE"):
             db.execute(f"""CREATE TRIGGER IF NOT EXISTS {table}_no_{operation.lower()}
                 BEFORE {operation} ON {table} BEGIN
                     SELECT RAISE(ABORT, 'frozen observation is immutable');
                 END""")
+
+
+def record_turnover_check(db, market, day, phase):
+    """Archive only a finished turnover attempt within the scheduler's write transaction."""
+    if phase not in ("turnover", "turnover:evening"):
+        return
+    db.execute("""INSERT INTO swing_turnover_checks
+        (market,session_date,phase,attempts,claimed_at,finished_at,state,result_json)
+        SELECT market,session_date,phase,attempts,claimed_at,finished_at,state,result_json FROM swing_jobs
+        WHERE market=? AND session_date=? AND phase=? AND finished_at IS NOT NULL
+        AND state IN ('deferred','error','done')
+        ON CONFLICT(market,session_date,phase,attempts) DO NOTHING""", (market, day, phase))
 
 
 def latest_run(db, market, as_of=None):

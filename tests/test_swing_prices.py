@@ -8,6 +8,14 @@ from market_data import swing_prices as prices
 from market_data import swing_universe as universe
 
 
+def test_kis_rejects_non_mapping_before_reading_provider_status(monkeypatch):
+    monkeypatch.setattr(prices, "_kis", lambda: SimpleNamespace(_get=lambda *a: ["unknown"]))
+    monkeypatch.setattr(prices, "_next_kis", 0)
+    monkeypatch.setattr(prices, "_kis_failed_until", 0)
+    with pytest.raises(ValueError, match="KIS quotation error"):
+        prices.kis_quote("path", "id", {})
+
+
 def test_yahoo_converts_split_adjusted_ohlcv_to_as_traded_even_after_range(monkeypatch):
     t = pd.to_datetime(["2020-08-28T13:30:00Z", "2020-08-31T13:30:00Z", "2020-09-01T13:30:00Z"])
     stamps = [int(v.timestamp()) for v in t]
