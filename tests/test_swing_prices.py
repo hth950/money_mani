@@ -182,3 +182,111 @@ def test_lagged_daily_chart_cannot_supply_the_session_close(monkeypatch, quote_a
     assert bars.index[0].date().isoformat() == "2026-12-23"
     if not kept:
         assert bars.attrs["withheld_unfinalized_session"] == "2026-12-24"
+
+
+@pytest.mark.parametrize("ticker,board,regular,later", [
+    ("005930", "KOSPI", 183700., 183900.), ("0158J0", "KOSDAQ", 22850., 24250.)
+])
+def test_krx_regular_close_replaces_identified_after_market_print_and_preserves_amount(
+        monkeypatch, ticker, board, regular, later):
+    day = "2026-12-24"
+    times = pd.to_datetime(["2026-12-23", day]).tz_localize("Asia/Seoul")
+    kis = pd.DataFrame(dict(Open=regular, High=regular+100, Low=regular-300, Close=[regular, later],
+                            Volume=1_000_000., Amount=1_000_000.*regular, **{"Corporate Action": False}), index=times)
+    kis.attrs.update(source="kis_daily_raw", observed_at="2026-12-24T12:00:00+00:00")
+    chart = kis[prices.FIELDS].copy()
+    chart["Close"] = regular
+    chart["Stock Splits"] = 0.
+    chart.attrs.update(source="yahoo_chart", observed_at="2026-12-24T12:01:00+00:00")
+    monkeypatch.setattr(prices, "_kis_history", lambda *a: kis.copy())
+    monkeypatch.setattr(prices, "_yahoo", lambda *a: chart.copy())
+    calls = []
+
+    def corroborate(t, start, end):
+        calls.append((t, start, end))
+        return {day: {"regularMarketClosingPrice": str(regular), "closingPrice": str(later)}}
+
+    monkeypatch.setattr(prices, "_naver_regular", corroborate)
+    frame = prices.fetch_history("KRX", ticker, "2026-12-23", day, board=board)
+    assert calls == [(ticker, day, day)]
+    assert frame.Close.tolist() == [regular, regular] and not frame["Provider Mismatch"].any()
+    pd.testing.assert_frame_equal(frame[["Volume", "Amount"]], kis[["Volume", "Amount"]])
+    assert frame.attrs["last_close_source"] == "naver_krx_regular"
+    assert frame.attrs["reported_close"] == frame.attrs["later_close"] == later
+    assert frame.attrs["krx_close_basis"] == prices.KRX_CLOSE_BASIS
+    assert frame.attrs["primary_observed_at"] == kis.attrs["observed_at"]
+
+    chart.loc[times[-1], "High"] *= 1.2
+    mismatch = prices.fetch_history("KRX", ticker, "2026-12-23", day, board=board)
+    assert mismatch["Provider Mismatch"].iloc[-1]
+
+
+@pytest.mark.parametrize("reason", ["wrong_later", "wrong_regular", "missing", "outside_range", "no_yahoo",
+                                    "missing_regular", "agreement", "single_confirmed", "legacy_yahoo"])
+def test_one_percent_never_excuses_a_krx_close_disagreement(reason, monkeypatch):
+    day = "2026-12-24"
+    price = 183700.
+    primary = (price if reason in ("agreement", "single_confirmed") else
+               np.nan if reason == "legacy_yahoo" else 183900.)
+    raw = pd.DataFrame(dict(Open=[price], High=[184000.], Low=[180000.], Close=[primary],
+                            Volume=[12500.]), index=pd.to_datetime([day]).tz_localize("Asia/Seoul"))
+    other = raw.copy()
+    other["Close"] = 183600. if reason == "wrong_regular" else price
+    if reason in ("no_yahoo", "single_confirmed", "legacy_yahoo"):
+        other = None
+
+    def naver(*_):
+        assert reason != "agreement"
+        if reason == "missing":
+            raise ValueError("no feed")
+        return {day: {"closingPrice": 183800. if reason == "wrong_later" else 183900.,
+                      "regularMarketClosingPrice": (185000. if reason == "outside_range" else
+                                                    None if reason == "missing_regular" else price)}}
+
+    monkeypatch.setattr(prices, "_naver_regular", naver)
+    result = prices._krx_regular_close(raw, "005930", other)
+    if reason in ("agreement", "single_confirmed", "legacy_yahoo"):
+        assert result.Close.iloc[-1] == price and "last_close_error" not in result.attrs
+    else:
+        assert result["Provider Mismatch"].iloc[-1]
+        assert result.attrs["last_close_error"] and result.Close.iloc[-1] == primary
+
+def test_new_krx_basis_refreshes_cached_closes_without_rewriting_history(tmp_path, monkeypatch):
+    from datetime import datetime, timedelta, timezone
+    from web.db import connection
+
+    monkeypatch.setattr(connection, "DB_PATH", tmp_path/"price-evidence.db")
+    connection.init_db()
+    with connection.get_db() as db:
+        universe.ensure_schema(db)
+    first = datetime(2026, 12, 24, 13, tzinfo=timezone.utc)
+    when = [first]
+    dates = pd.bdate_range(end="2026-12-24", periods=60, tz="Asia/Seoul", name="Date")
+    days = dates.strftime("%Y-%m-%d").tolist()
+    frame = pd.DataFrame(dict(Open=183700., High=185000., Low=180000., Close=183900.,
+                              Volume=12000., Amount=2200000000., **{"Corporate Action": False}), index=dates)
+    frame.attrs["source"] = "kis_daily_raw"
+    monkeypatch.setattr(universe, "utc_now", lambda: when[0])
+    monkeypatch.setattr(universe, "fetch_history", lambda *a, **kw: frame.copy())
+    item = dict(ticker="005930", board="KOSPI", instrument_id="KR7005930003")
+    first_value = universe._frame_for("KRX", item, days, first, True)
+    frame.loc[dates[-1],"Close"] = 183700.
+    frame.attrs.update(krx_close_basis=prices.KRX_CLOSE_BASIS,
+                       last_close_source="naver_krx_regular", reported_close=183900.)
+    when[0] += timedelta(seconds=10)
+    second = universe._frame_for("KRX", item, days, when[0], True)
+    assert second.Close.iloc[-1] == 183700. and second.attrs["evidence_id"] != first_value.attrs["evidence_id"]
+    monkeypatch.setattr(universe, "fetch_history", lambda *a, **kw: pytest.fail("repeated request"))
+    assert universe._frame_for("KRX", item, days, first, False).Close.iloc[-1] == 183900.
+    last = universe._frame_for("KRX", item, days, when[0], True)
+    assert last.Close.iloc[-1] == 183700. and last.attrs["reported_close"] == 183900.
+    assert last.attrs["evidence_id"] == second.attrs["evidence_id"]
+
+
+def test_regular_close_method_changes_only_the_krx_observation_version(monkeypatch):
+    from pipeline import swing_inputs
+    versions = {m: swing_inputs.policy(m)[0] for m in ("KRX","US")}
+    assert "regular_close" not in swing_inputs.policy("US")[1]
+    monkeypatch.setattr(swing_inputs, "KRX_CLOSE_BASIS", "prospective_change")
+    assert swing_inputs.policy("KRX")[0] != versions["KRX"]
+    assert swing_inputs.policy("US")[0] == versions["US"]

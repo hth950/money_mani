@@ -24,6 +24,7 @@ from market_data.swing_prices import (
     _PROVIDER_ERRORS,
     BENCH,
     FIELDS,
+    KRX_CLOSE_BASIS,
     ZONES,
     fetch_history,
 )
@@ -125,7 +126,10 @@ def _frame_for(market, item, sessions, cutoff, live, *, krx_reports=None):
             "corporate_action_status_unknown",
             "missing_or_unexpected_sessions",
         }
-        if not retry or not live or cutoff - datetime.fromisoformat(row[3]) < timedelta(minutes=10):
+        obsolete = (live and market == "KRX" and not item["ticker"].startswith("^")
+                    and frame.attrs.get("source") in ("kis_daily_raw", "yahoo_chart")
+                    and frame.attrs.get("krx_close_basis") != KRX_CLOSE_BASIS)
+        if not obsolete and (not retry or not live or cutoff - datetime.fromisoformat(row[3]) < timedelta(minutes=10)):
             frame.attrs["evidence_id"] = row[0]
             return frame
     if not live:
@@ -224,6 +228,9 @@ def _stock_stats(item, frame, sessions, market):
         "observed_at": frame.attrs.get("observed_at"),
         "quote_evidence_id": frame.attrs.get("evidence_id"),
         "price_source": frame.attrs.get("source"),
+        "close_source": frame.attrs.get("last_close_source"),
+        "close_corrected": frame.attrs.get("reported_close") is not None,
+        "close_error": frame.attrs.get("last_close_error"),
     }
     if not item.get("instrument_id"):
         out["reason"] = "listing_unresolved"

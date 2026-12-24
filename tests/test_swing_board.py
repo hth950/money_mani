@@ -169,6 +169,21 @@ def test_recovered_turnover_evidence_keeps_the_original_error_on_screen(board_db
     assert html.count("60종목 확인 · KRW") == 2
 
 
+def test_krx_board_explains_use_of_regular_close(board_db, monkeypatch):
+    original = inputs.save_preparation
+
+    def save(market, day, version, data, *args, **kwargs):
+        data["members"][0].update(close_source="naver_krx_regular", close_corrected=True)
+        return original(market, day, version, data, *args, **kwargs)
+
+    monkeypatch.setattr(inputs, "save_preparation", save)
+    seed_market("KRX", {"0126Z0": .12}, monkeypatch)
+    html = TestClient(app_for_test("owner")).get("/signals").text
+    assert "정규장 종가 확인</dt><dd>1 / 1" in html
+    assert "정규장 종가 사용 · 네이버와 Yahoo 일치" in html
+    assert html.count("장후 가격과 종가 구분") == 1
+
+
 def test_owner_sees_per_instrument_sensitivity_table(board_db, monkeypatch):
     base = swing_board.validation("US")
     row = {"ticker": "GOLD (2026-02-03)", "passed": False, "days": {"basket": 58},

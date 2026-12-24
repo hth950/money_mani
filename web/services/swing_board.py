@@ -177,6 +177,9 @@ def _quality(db, run, details, jobs, *, owner=False):
             SELECT m.ticker,m.name,m.board,m.reason,m.eligible,m.close,m.ret20,m.index_ret20,
                    m.liquidity,m.flow,m.news,m.legacy_score,d.action,d.reason AS explanation,
                    json_extract(m.features_json,'$.price_source') price_source,
+                   json_extract(m.features_json,'$.close_source') close_source,
+                   json_extract(m.features_json,'$.close_corrected') close_corrected,
+                   json_extract(m.features_json,'$.close_error') close_error,
                    json_extract(m.features_json,'$.security_proof.status') security_status,
                    json_extract(m.features_json,'$.security_proof.url') security_url,
                    json_extract(m.features_json,'$.comparison.status') comparison_status,
@@ -212,6 +215,8 @@ def _quality(db, run, details, jobs, *, owner=False):
                 coverage["comparable"] += row["financial_status"] == "comparable"
                 coverage["annual_match"] += row["amounts_match"] == 1
                 coverage["proxy"] += row["liquidity_method"] == "close_times_shares_proxy"
+                coverage["regular_close"] += bool(row["close_source"])
+                coverage["corrected_close"] += bool(row["close_corrected"])
                 coverage["indicator_history"] += bool(row["indicator_from"])
                 coverage["rebased"] += bool(row["indicator_splits"])
                 coverage["trimmed"] += bool(row["indicator_trimmed"])

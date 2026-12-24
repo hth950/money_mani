@@ -27,6 +27,7 @@ _kis_lock = threading.Lock()
 _next_kis = 0.0
 _kis_failed_until = 0.0
 KIS_COOLDOWN_SECONDS = 60
+KRX_CLOSE_BASIS = "krx_regular_close_v1"
 
 
 def transport_failure(exc):
@@ -290,21 +291,60 @@ def _verify_last_close(frame, market, ticker, board):
                 observed_at=stamp(utc_now()),
             )
         return
-    if ticker.startswith("^"):
-        return
-    matched = _naver_regular(ticker, day, day).get(day)
-    if not matched:
-        return
-    regular = _numeric(matched.get("regularMarketClosingPrice"))
-    if not np.isfinite(regular) or regular <= 0:
-        return
-    yclose = frame.Close.iloc[-1]
-    if pd.isna(yclose) and frame.Low.iloc[-1] <= regular <= frame.High.iloc[-1]:
-        frame.loc[frame.index[-1], "Close"] = regular
-        frame.attrs.update(last_close_source="naver_krx_regular", last_close_session=day)
-    elif pd.notna(yclose):
-        frame.loc[frame.index[-1], "Provider Mismatch"] = abs(yclose / regular - 1) > 0.01
-    frame.attrs.update(crosscheck="naver_krx_regular", observed_at=stamp(utc_now()))
+    if market == "KRX" and not ticker.startswith("^"):
+        _krx_regular_close(frame, ticker)
+
+
+def _krx_regular_close(frame, ticker, yahoo=None):
+    """Keep the dated KIS turnover. Verify the last regular close separately.
+
+    On a KRX after-market day the last KIS 'stck_clpr' can be the later
+    transaction. A one-percent tolerance cannot distinguish those markets.
+    """
+    if frame.empty or frame.index.has_duplicates:
+        return frame
+    if yahoo is not None and yahoo.index.has_duplicates:
+        raise ValueError("duplicate KRX comparison dates")
+    key = frame.index[-1]
+    day = key.date().isoformat()
+    original = _numeric(frame.at[key, "Close"])
+    secondary = None
+    if yahoo is not None and key in yahoo.index:
+        secondary = _numeric(yahoo.at[key, "Close"])
+    frame.attrs["krx_close_basis"] = KRX_CLOSE_BASIS
+    if secondary is not None and np.isfinite(secondary) and secondary > 0 and abs(original - secondary) <= .01:
+        frame.attrs.update(last_close_source="kis_yahoo_agreement", last_close_session=day)
+        return frame
+
+    def reject(reason):
+        frame.loc[key, "Provider Mismatch"] = True
+        frame.attrs.update(last_close_error=reason, last_close_session=day, observed_at=stamp(utc_now()))
+        return frame
+
+    try:
+        record = _naver_regular(ticker, day, day).get(day) or {}
+        regular = _numeric(record.get("regularMarketClosingPrice"))
+        later = _numeric(record.get("closingPrice"))
+    except _PROVIDER_ERRORS:
+        return reject("regular_close_unavailable")
+    if not np.isfinite(regular) or regular <= 0 or not frame.at[key, "Low"] <= regular <= frame.at[key, "High"]:
+        return reject("regular_close_unverified")
+    if secondary is not None and np.isfinite(secondary) and abs(secondary - regular) > .01:
+        return reject("regular_close_disagreement")
+    # Allow a different KIS value only if the later field identifies it and
+    # both independent regular close readings agree. Preserve the other OHLC checks.
+    if np.isfinite(original) and abs(original - regular) > .01:
+        if (secondary is None or not np.isfinite(secondary) or not np.isfinite(later)
+                or abs(original - later) > .01):
+            return reject("regular_close_disagreement")
+        frame.attrs["reported_close"] = original
+        frame.attrs["later_close"] = later
+    elif not np.isfinite(original) and yahoo is not None:
+        return reject("regular_close_unverified")
+    frame.loc[key, "Close"] = regular
+    frame.attrs.update(last_close_source="naver_krx_regular", last_close_session=day,
+                       observed_at=stamp(utc_now()))
+    return frame
 
 
 def _naver_index(market, ticker, start, end):
@@ -398,6 +438,7 @@ def _naver_raw(ticker, start, end):
         known = prior.notna() & frame.Reference.notna() & (frame.Reference > 0)
         frame["Corporate Action"] = (frame.Reference != prior).where(known)
         frame.attrs["action_source"] = "regular_reference_against_preceding_raw_close"
+        frame.attrs.update(krx_close_basis=KRX_CLOSE_BASIS, last_close_source="naver_krx_regular")
         frame = frame.loc[start:end]
     return frame
 
@@ -430,6 +471,8 @@ def fetch_history(
     yahoo = _safe(_yahoo, market, ticker, start, end, board)
     if kis.empty:
         if not yahoo.empty:
+            if market == "KRX":
+                return _krx_regular_close(yahoo, ticker)
             if not ticker.startswith("^") and date.fromisoformat(end) >= utc_now().date() - timedelta(
                 days=8
             ):
@@ -442,10 +485,13 @@ def fetch_history(
             return yahoo
         return _safe(_naver_raw, ticker, start, end)
     if yahoo.empty:
-        return kis
+        return _krx_regular_close(kis, ticker) if market == "KRX" else kis
     if kis.index.has_duplicates or kis.index.max() < yahoo.index.max():
         yahoo.attrs["rejected_source"] = "kis_duplicate_or_stale"
-        return yahoo
+        return _krx_regular_close(yahoo, ticker) if market == "KRX" else yahoo
+    primary_at = kis.attrs["observed_at"]
+    if market == "KRX":
+        _krx_regular_close(kis, ticker, yahoo)
     together = kis.index.intersection(yahoo.index)
     if len(together):
         # Keep the authoritative as-traded bars and flag disagreements for consumers.
@@ -454,9 +500,11 @@ def fetch_history(
             axis=1
         )
         kis["Provider Mismatch"] = diff.reindex(kis.index)
+        if kis.attrs.get("last_close_error"):
+            kis.loc[kis.index[-1], "Provider Mismatch"] = True
         kis["Stock Splits"] = yahoo["Stock Splits"].reindex(kis.index)
         kis.attrs.update(
-            primary_observed_at=kis.attrs["observed_at"],
+            primary_observed_at=primary_at,
             crosscheck_observed_at=yahoo.attrs["observed_at"],
             crosscheck="yahoo_chart",
             action_source="yahoo_split_events_and_kis_raw",

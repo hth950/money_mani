@@ -16,6 +16,7 @@ from llm.client import openrouter_model
 from market_data import swing_indicators, swing_security, swing_universe, swing_us_turnover, swing_valuation
 from market_data.calendar import completed_sessions, session_times
 from market_data.swing_master import get
+from market_data.swing_prices import KRX_CLOSE_BASIS
 from market_data.selection_shadow_sources import ShadowSources
 from pipeline import swing_exposure, swing_news
 from pipeline.swing_controls import paused
@@ -77,6 +78,7 @@ def policy(market):
     }
     if market == "KRX":
         spec["turnover"] = "dated_krx_or_verified_kis_v1"
+        spec["regular_close"] = KRX_CLOSE_BASIS
     version = RULES + "-" + hashlib.sha256(store.dumps(spec).encode()).hexdigest()[:16]
     return version, spec, comparator
 

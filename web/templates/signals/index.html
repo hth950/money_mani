@@ -101,6 +101,10 @@
     <dl class="s-list">
       <div><dt>적격 종목 / 전체</dt><dd>{{ q.eligible }} / {{ q.total }}</dd></div>
       <div><dt>기준 일봉</dt><dd>{{ q.as_of or '—' }}</dd></div>
+      {% if m.market == 'KRX' and q.eligible %}
+        <div><dt>정규장 종가 확인</dt><dd>{{ q.coverage.get('regular_close',0) }} / {{ q.eligible }}</dd></div>
+        <div><dt>장후 가격과 종가 구분</dt><dd>{{ q.coverage.get('corrected_close',0) }}종목</dd></div>
+      {% endif %}
       <div><dt>목록 내 가격 누락·무효</dt><dd>{{ pct(q.missing_pct, False) }}</dd></div>
       {% if q.price_evidence %}
         <div><dt>주간 심사 확인</dt><dd>{{ q.price_evidence.screen_resolved }} / 120</dd></div>
@@ -179,6 +183,8 @@
       {% for row in q.members %}<div class="s-mini-row"><span>{{ row.name }} <small>{{ row.ticker }}</small>
         {% if row.indicator_splits %}<small>분할·병합 {{ row.indicator_splits }}건 반영</small>{% endif %}
         {% if row.indicator_trimmed %}<small>장기 지표는 {{ row.indicator_from }}부터 계산</small>{% endif %}
+        {% if row.close_corrected %}<small>정규장 종가 사용 · 네이버와 Yahoo 일치</small>{% endif %}
+        {% if row.close_error %}<small>{{ reason(row.close_error) }}</small>{% endif %}
         {% if row.security_url %}<small><a href="{{ row.security_url }}" target="_blank" rel="noopener noreferrer">SEC 주식 종류 확인 ↗</a></small>{% endif %}</span>
         <span>{{ row.explanation }}{% if row.reason %}<small>{{ reason(row.reason) }}</small>{% endif %}</span></div>{% endfor %}
     </details>
