@@ -17,6 +17,21 @@ _ticker_name_cache: dict[str, str] = {}
 _ticker_name_failures: set[str] = set()
 
 
+def krx_listing_records(listings: pd.DataFrame) -> pd.DataFrame:
+    """Index FDR listing records by the exchange code rather than row number."""
+    if listings is None or listings.empty:
+        return pd.DataFrame()
+    if "Code" in listings.columns:
+        records = listings.set_index("Code")
+    elif isinstance(listings.index, pd.RangeIndex):
+        return pd.DataFrame()
+    else:
+        records = listings.copy()
+    codes = records.index.astype(str).str.strip()
+    records.index = codes.where(~codes.str.fullmatch(r"[0-9]{1,6}"), codes.str.zfill(6))
+    return records.loc[~records.index.duplicated(keep="first")]
+
+
 def resolve_yahoo_symbols(ticker: str, yf_module=None) -> tuple[str, ...]:
     """Return safe Yahoo candidates, preferring a confirmed EQUITY symbol.
 
@@ -220,6 +235,7 @@ class KRXFetcher:
 
                     raw_dividend = info.get("dividendYield")
                     dividend_pct = None
+                    dividend_basis = None
                     dividend_rate = info.get("dividendRate")
                     current_price = info.get("currentPrice") or info.get("regularMarketPrice")
                     try:
@@ -227,6 +243,7 @@ class KRXFetcher:
                         price = float(current_price)
                         if math.isfinite(rate) and math.isfinite(price) and price > 0:
                             dividend_pct = rate / price * 100.0
+                            dividend_basis = "dividend_rate_over_price"
                     except (TypeError, ValueError):
                         pass
                     if dividend_pct is None and raw_dividend is not None:
@@ -234,10 +251,8 @@ class KRXFetcher:
                             dividend_pct = float(raw_dividend)
                             if not math.isfinite(dividend_pct):
                                 dividend_pct = None
-                            # yfinance 1.x exposes percentage points, while
-                            # older 0.x releases generally exposed a ratio.
-                            elif str(getattr(yf, "__version__", "0")).split(".", 1)[0] == "0":
-                                dividend_pct *= 100.0
+                            else:
+                                dividend_basis = "reported_dividend_yield"
                         except (TypeError, ValueError):
                             dividend_pct = None
 
@@ -264,6 +279,9 @@ class KRXFetcher:
                         "source": "yfinance",
                         "symbol": symbol,
                         "status": "available",
+                        "observed_at": datetime.now(timezone.utc).isoformat(),
+                        "dividend_basis": dividend_basis,
+                        "dividend_unit": "percentage_points",
                     })
                     quality = sum(
                         has_finite_value(key) for key in ("PER", "PBR", "ROE", "DIV")
@@ -288,7 +306,7 @@ class KRXFetcher:
             if df.empty:
                 logger.warning(f"No fundamental data for {ticker}")
             else:
-                df.attrs.update({"source": "pykrx", "status": "available"})
+                df.attrs.update(source="pykrx", status="available", dividend_unit="percentage_points")
                 return df
         except Exception as e:
             errors.append(f"pykrx:{type(e).__name__}")
@@ -310,6 +328,7 @@ class KRXFetcher:
         start_fmt = start.replace("-", "")
         end_fmt = (end or datetime.now(KST).strftime("%Y%m%d")).replace("-", "")
         logger.info(f"Fetching KRX investor flows: {ticker}")
+        errors = []
 
         # 1차: KIS REST API
         kis = _get_kis_client()
@@ -317,9 +336,13 @@ class KRXFetcher:
             try:
                 df = kis.get_investor_flow(ticker, start_fmt, end_fmt)
                 if not df.empty:
+                    df.attrs.setdefault("source", "kis")
+                    df.attrs.setdefault("unit", "shares")
+                    df.attrs.setdefault("amount_basis", "net_share_quantity")
                     return df
                 logger.warning(f"KIS investor flow empty for {ticker}, trying Naver")
             except Exception as e:
+                errors.append({"source": "kis", "reason": type(e).__name__})
                 logger.warning(f"KIS investor flow failed for {ticker}: {e}, trying Naver")
 
         # 2차: Naver Finance scraper
@@ -327,8 +350,10 @@ class KRXFetcher:
             from market_data.naver_flow_fetcher import NaverFlowFetcher
             naver_df = NaverFlowFetcher().get_investor_flows(ticker, start, end)
             if naver_df is not None and not naver_df.empty:
+                naver_df.attrs.update(source="naver", unit="KRW", amount_basis="net_shares_times_close")
                 return naver_df
         except Exception as e:
+            errors.append({"source": "naver", "reason": type(e).__name__})
             logger.warning(f"Naver flow fallback failed for {ticker}: {e}")
 
         # 3차: pykrx (legacy fallback)
@@ -337,11 +362,15 @@ class KRXFetcher:
             df = krx.get_market_trading_value_by_date(start_fmt, end_fmt, ticker)
             self._wait()
             if not df.empty:
+                df.attrs.update(source="pykrx", unit="KRW", amount_basis="reported_trading_value")
                 return df
         except Exception as e:
+            errors.append({"source": "pykrx", "reason": type(e).__name__})
             logger.warning(f"pykrx investor flow fallback also failed for {ticker}: {e}")
 
-        return pd.DataFrame()
+        empty = pd.DataFrame()
+        empty.attrs.update(source=None, unit=None, status="error" if errors else "unavailable", attempts=errors)
+        return empty
 
     def get_top_tickers(self, market: str = "KOSPI", n: int = 30) -> list[str]:
         """Get top N tickers by market cap."""

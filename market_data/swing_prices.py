@@ -1,0 +1,431 @@
+"""Daily research bars in the exchange's as-traded price and share units."""
+
+from __future__ import annotations
+
+import logging
+import re
+import threading
+import time
+import xml.etree.ElementTree as ET
+from datetime import date, timedelta
+from functools import lru_cache
+
+import numpy as np
+import pandas as pd
+import requests
+
+from market_data.kis_data_client import KisDataClient
+from market_data.swing_master import get, stamp, symbol, utc_now
+from utils.config_loader import get_env
+
+log = logging.getLogger(__name__)
+FIELDS = ["Open", "High", "Low", "Close", "Volume"]
+ZONES = {"KRX": "Asia/Seoul", "US": "America/New_York"}
+BENCH = {"KOSPI": "^KS11", "KOSDAQ": "^KQ11", "NASDAQ": "^GSPC", "NYSE": "^GSPC"}
+_PROVIDER_ERRORS = (requests.RequestException, ValueError, TypeError, KeyError, IndexError, ET.ParseError)
+_kis_lock = threading.Lock()
+_next_kis = 0.0
+_kis_failed_until = 0.0
+
+
+@lru_cache(maxsize=1)
+def _kis():
+    if get_env("KIS_API_KEY") and get_env("KIS_API_SECRET"):
+        return KisDataClient()
+    return None
+
+
+def kis_quote(path, tr_id, params):
+    global _next_kis, _kis_failed_until
+    client = _kis()
+    if client is None or time.monotonic() < _kis_failed_until:
+        raise ValueError("KIS quotes unavailable")
+    with _kis_lock:
+        time.sleep(max(0.0, _next_kis - time.monotonic()))
+        _next_kis = time.monotonic() + 0.22
+        try:
+            payload = client._get(path, tr_id, params)
+        except requests.RequestException as exc:
+            status = exc.response.status_code if exc.response is not None else None
+            if status is None or status in (401, 403, 429) or status >= 500:
+                _kis_failed_until = time.monotonic() + 60
+            raise
+        if str(payload.get("rt_cd")) != "0":
+            if str(payload.get("msg_cd", "")).startswith("EGW"):
+                _kis_failed_until = time.monotonic() + 60
+            raise ValueError("KIS quotation error")
+        return payload
+
+
+def _numeric(value):
+    if value is None or value == "":
+        return np.nan
+    return float(str(value).replace(",", ""))
+
+
+def _frame(rows, market, source):
+    frame = pd.DataFrame(rows)
+    if frame.empty:
+        return frame
+    frame.index = pd.DatetimeIndex(pd.to_datetime(frame.pop("Date"))).tz_localize(ZONES[market])
+    frame.index.name = "Date"
+    frame = frame.sort_index()
+    frame.attrs.update(
+        source=source,
+        observed_at=stamp(utc_now()),
+        price_basis="as_traded",
+        bar_time_precision="exchange_session",
+    )
+    return frame
+
+
+def _kis_history(market, ticker, start, end, board):
+    # Order/account endpoints are never used. Request original as-traded bars.
+    if ticker.startswith("^") or (market == "US" and board not in ("NASDAQ", "NYSE")):
+        return pd.DataFrame()
+    rows, cursor = [], end.replace("-", "")
+    lower = start.replace("-", "")
+    for _ in range(32):
+        if market == "KRX":
+            payload = kis_quote(
+                "/uapi/domestic-stock/v1/quotations/inquire-daily-itemchartprice",
+                "FHKST03010100",
+                {
+                    "FID_COND_MRKT_DIV_CODE": "J",
+                    "FID_INPUT_ISCD": ticker,
+                    "FID_INPUT_DATE_1": lower,
+                    "FID_INPUT_DATE_2": cursor,
+                    "FID_PERIOD_DIV_CODE": "D",
+                    "FID_ORG_ADJ_PRC": "1",
+                },
+            )
+            code = (payload.get("output1") or {}).get("stck_shrn_iscd")
+            if code and code != ticker:
+                raise ValueError("mismatched KIS symbol")
+            keys = (
+                "stck_bsop_date",
+                "stck_oprc",
+                "stck_hgpr",
+                "stck_lwpr",
+                "stck_clpr",
+                "acml_vol",
+                "acml_tr_pbmn",
+            )
+        else:
+            payload = kis_quote(
+                "/uapi/overseas-price/v1/quotations/dailyprice",
+                "HHDFS76240000",
+                {
+                    "AUTH": "",
+                    "EXCD": {"NASDAQ": "NAS", "NYSE": "NYS"}[board],
+                    "SYMB": ticker.replace("-", "/"),
+                    "GUBN": "0",
+                    "BYMD": cursor,
+                    "MODP": "0",
+                },
+            )
+            keys = ("xymd", "open", "high", "low", "clos", "tvol", "tamt")
+        batch = [r for r in payload.get("output2", []) if r.get(keys[0])]
+        if not batch:
+            break
+        oldest = min(r[keys[0]] for r in batch)
+        if oldest > cursor:
+            break
+        for r in batch:
+            day = r[keys[0]]
+            if lower <= day <= cursor:
+                bar = dict(zip(FIELDS + ["Amount"], (_numeric(r.get(k)) for k in keys[1:])))
+                bar["Date"] = pd.to_datetime(day, format="%Y%m%d")
+                if market == "KRX":
+                    # The split field isn't standardized to a share multiplier. Keep the raw
+                    # codes for audit, and mark only an explicitly clean action row as clean.
+                    bar["KIS split rate"] = r.get("prtt_rate")
+                    bar["KIS ex code"] = r.get("flng_cls_code")
+                    rate, ex = _numeric(r.get("prtt_rate")), str(r.get("flng_cls_code", "")).strip()
+                    if np.isfinite(rate) and ex:
+                        bar["Corporate Action"] = bool(rate != 0 or ex not in ("0", "00"))
+                rows.append(bar)
+        if oldest <= lower:
+            break
+        cursor = (pd.Timestamp(oldest) - pd.Timedelta(days=1)).strftime("%Y%m%d")
+    return _frame(rows, market, "kis_daily_raw")
+
+
+def _yahoo(market, ticker, start, end, board):
+    if market == "KRX" and not ticker.startswith("^"):
+        if board not in ("KOSPI", "KOSDAQ"):
+            return pd.DataFrame()
+        code = ticker + (".KS" if board == "KOSPI" else ".KQ")
+    else:
+        code = ticker
+    zone = ZONES[market]
+    # Yahoo's OHLC is already split-adjusted even with auto_adjust=False. All
+    # subsequent splits through acquisition are needed to recover historical raw prices.
+    now = utc_now()
+    first = pd.Timestamp(start, tz=zone)
+    resp = get(
+        f"https://query1.finance.yahoo.com/v8/finance/chart/{code}",
+        params={
+            "period1": int(first.timestamp()),
+            "period2": int(now.timestamp()) + 1,
+            "interval": "1d",
+            "events": "splits",
+            "includePrePost": "false",
+        },
+        headers={"User-Agent": "Mozilla/5.0"},
+    )
+    (payload,) = resp.json()["chart"]["result"]
+    if payload["meta"]["symbol"].upper() != code or payload["meta"]["exchangeTimezoneName"] != zone:
+        raise ValueError("mismatched Yahoo identity or exchange")
+    index = pd.to_datetime(payload["timestamp"], unit="s", utc=True).tz_convert(zone).normalize()
+    (quote,) = payload["indicators"]["quote"]
+    frame = pd.DataFrame({k: quote[k.lower()] for k in FIELDS}, index=index, dtype=float)
+    frame.index.name = "Date"
+    if not frame.index.is_monotonic_increasing or frame.index.has_duplicates:
+        raise ValueError("duplicate or unordered Yahoo sessions")
+    splits = pd.Series(0.0, index=index)
+    for event in payload.get("events", {}).get("splits", {}).values():
+        day = pd.Timestamp(event["date"], unit="s", tz="UTC").tz_convert(zone).normalize()
+        denominator = float(event["denominator"])
+        if denominator <= 0 or not np.isfinite(denominator):
+            raise ValueError("invalid Yahoo split denominator")
+        ratio = float(event["numerator"]) / denominator
+        if not np.isfinite(ratio) or ratio <= 0 or day not in index or splits.at[day]:
+            raise ValueError("invalid Yahoo split event")
+        splits.at[day] = ratio
+    factors = splits.replace(0, 1).iloc[::-1].cumprod().iloc[::-1].shift(-1, fill_value=1.0)
+    frame[FIELDS[:4]] = frame[FIELDS[:4]].mul(factors, axis=0)
+    frame["Volume"] = frame["Volume"] / factors
+    frame["Stock Splits"] = splits
+    frame = frame.loc[start:end].copy()
+    frame.attrs.update(
+        source="yahoo_chart",
+        price_basis="as_traded",
+        observed_at=stamp(utc_now()),
+        board=board
+        or {"NMS": "NASDAQ", "NGM": "NASDAQ", "NCM": "NASDAQ", "NYQ": "NYSE"}.get(
+            payload["meta"].get("exchangeName")
+        ),
+        action_source="yahoo_split_events",
+        volume_basis="index" if ticker.startswith("^") else "shares",
+        bar_time_precision="exchange_session",
+    )
+    return frame
+
+
+def _verify_last_close(frame, market, ticker, board):
+    # Some Yahoo responses have an explicit null regular close while retaining
+    # the completed day's OH(L)V. Preserve the independent confirmation.
+    day = frame.index[-1].date().isoformat()
+    if market == "US":
+        if board not in ("NASDAQ", "NYSE") or pd.notna(frame.Close.iloc[-1]):
+            return
+        parts = ticker.split("-")
+        ric = parts[0] + "".join(p.lower() for p in parts[1:]) + (".O" if board == "NASDAQ" else "")
+        payload = get(
+            f"https://api.stock.naver.com/stock/{ric}/price", params={"page": 1, "pageSize": 5}
+        ).json()
+        row = next(
+            (
+                r
+                for r in payload
+                if r["stockExchangeType"]["name"] == board and r["localTradedAt"][:10] == day
+            ),
+            None,
+        )
+        if not row:
+            return
+        clock = pd.Timestamp(row["localTradedAt"])
+        from web.services.decision_label_service import exchange_schedule
+
+        session = exchange_schedule(market).loc[day]
+        if clock.tzinfo is None or not session["open"] <= clock <= session["close"] + pd.Timedelta(
+            minutes=5
+        ):
+            return
+        reference = [_numeric(row[key]) for key in ("openPrice", "highPrice", "lowPrice")]
+        if not np.allclose(frame.iloc[-1][["Open", "High", "Low"]].astype(float), reference, rtol=0.005):
+            return
+        close = _numeric(row["closePrice"])
+        if np.isfinite(close) and reference[2] <= close <= reference[1]:
+            frame.loc[frame.index[-1], "Close"] = close
+            frame.attrs.update(
+                last_close_source="naver_us_regular",
+                last_close_session=day,
+                last_close_timestamp=row["localTradedAt"],
+                observed_at=stamp(utc_now()),
+            )
+        return
+    if ticker.startswith("^"):
+        return
+    matched = _naver_regular(ticker, day, day).get(day)
+    if not matched:
+        return
+    regular = _numeric(matched.get("regularMarketClosingPrice"))
+    if not np.isfinite(regular) or regular <= 0:
+        return
+    yclose = frame.Close.iloc[-1]
+    if pd.isna(yclose) and frame.Low.iloc[-1] <= regular <= frame.High.iloc[-1]:
+        frame.loc[frame.index[-1], "Close"] = regular
+        frame.attrs.update(last_close_source="naver_krx_regular", last_close_session=day)
+    elif pd.notna(yclose):
+        frame.loc[frame.index[-1], "Provider Mismatch"] = abs(yclose / regular - 1) > 0.01
+    frame.attrs.update(crosscheck="naver_krx_regular", observed_at=stamp(utc_now()))
+
+
+def _naver_index(market, ticker, start, end):
+    code = {"^KS11": "KOSPI", "^KQ11": "KOSDAQ"}.get(ticker)
+    if not code:
+        return pd.DataFrame()
+    response = get(
+        "https://fchart.stock.naver.com/sise.nhn",
+        params={
+            "symbol": code,
+            "timeframe": "day",
+            "requestType": 1,
+            "startTime": start.replace("-", ""),
+            "endTime": end.replace("-", ""),
+        },
+    )
+    chart = ET.fromstring(response.content.decode("cp949")).find(".//chartdata")
+    if chart is None or chart.get("symbol") != code:
+        return pd.DataFrame()
+    rows = []
+    for item in chart.findall("item"):
+        day, *values = item.attrib["data"].split("|")
+        rows.append({"Date": pd.Timestamp(day), **dict(zip(FIELDS, map(float, values), strict=True))})
+    return _frame(rows, market, "naver_index")
+
+
+def _naver_regular(ticker, start, end):
+    rows, cursor = {}, None
+    for _ in range(32):
+        params = {"code": ticker, "size": 100}
+        if cursor:
+            params["cursor"] = cursor
+        result = get("https://m.stock.naver.com/front-api/stock/domestic/trend", params=params).json()[
+            "result"
+        ]
+        batch = result["items"]
+        if not batch:
+            break
+        for r in batch:
+            day = r["localTradedAt"]
+            if start <= day <= end:
+                if day in rows:
+                    raise ValueError("duplicate Naver trend session")
+                rows[day] = r["krx"]
+        nxt = result.get("cursor")
+        if (
+            min(r["localTradedAt"] for r in batch) <= start
+            or not result.get("hasNext")
+            or not nxt
+            or cursor == nxt
+        ):
+            break
+        cursor = nxt
+    return rows
+
+
+def _naver_raw(ticker, start, end):
+    # The daily price endpoint contains original OHLC and volume. Its closing
+    # price can include after-hours transactions. Require the regular close.
+    lower = (date.fromisoformat(start) - timedelta(days=10)).isoformat()
+    regular = _naver_regular(ticker, lower, end)
+    rows = []
+    for page in range(1, 33):
+        data = get(
+            f"https://m.stock.naver.com/api/stock/{ticker}/price", params={"page": page, "pageSize": 60}
+        ).json()
+        if not data:
+            break
+        for item in data:
+            day = item["localTradedAt"]
+            if day not in regular:
+                continue
+            meta = regular[day]
+            close = _numeric(meta.get("regularMarketClosingPrice"))
+            rows.append(
+                {
+                    "Date": day,
+                    "Open": _numeric(item["openPrice"]),
+                    "High": _numeric(item["highPrice"]),
+                    "Low": _numeric(item["lowPrice"]),
+                    "Close": close,
+                    "Volume": _numeric(meta.get("tradingVolume")),
+                    "Reference": _numeric(meta.get("basePrice")),
+                }
+            )
+        if data[-1]["localTradedAt"] <= lower:
+            break
+    frame = _frame(rows, "KRX", "naver_daily_regular")
+    if not frame.empty:
+        prior = frame.Close.shift()
+        known = prior.notna() & frame.Reference.notna() & (frame.Reference > 0)
+        frame["Corporate Action"] = (frame.Reference != prior).where(known)
+        frame.attrs["action_source"] = "regular_reference_against_preceding_raw_close"
+        frame = frame.loc[start:end]
+    return frame
+
+
+def _safe(call, *args):
+    try:
+        return call(*args)
+    except _PROVIDER_ERRORS as exc:
+        log.debug("Swing quote %s failed (%s)", call.__name__, type(exc).__name__)
+        return pd.DataFrame()
+
+
+def fetch_history(
+    market: str, ticker: str, start: str, end: str, *, board: str | None = None
+) -> pd.DataFrame:
+    """Inclusive exchange-local session dates, as-traded OHLCV. Unknown actions stay unknown."""
+    if market not in ZONES or date.fromisoformat(end) < date.fromisoformat(start):
+        raise ValueError("invalid market or date range")
+    is_index = ticker in BENCH.values() or (market == "US" and re.fullmatch(r"\^[A-Z0-9]{1,12}", ticker))
+    if not is_index:
+        if board is None and market == "KRX":
+            board = {"KS": "KOSPI", "KQ": "KOSDAQ"}.get(ticker.rpartition(".")[2].upper())
+        ticker = symbol(market, ticker)
+        if not ticker:
+            return pd.DataFrame()
+    if market == "KRX" and ticker.startswith("^"):
+        frame = _safe(_naver_index, market, ticker, start, end)
+        return frame if not frame.empty else _safe(_yahoo, market, ticker, start, end, board)
+    kis = _safe(_kis_history, market, ticker, start, end, board)
+    yahoo = _safe(_yahoo, market, ticker, start, end, board)
+    if kis.empty:
+        if not yahoo.empty:
+            if not ticker.startswith("^") and date.fromisoformat(end) >= utc_now().date() - timedelta(
+                days=8
+            ):
+                try:
+                    _verify_last_close(yahoo, market, ticker, board or yahoo.attrs.get("board"))
+                except _PROVIDER_ERRORS:
+                    yahoo.attrs["crosscheck_unavailable"] = "naver_regular"
+            return yahoo
+        if market == "US":
+            return yahoo
+        return _safe(_naver_raw, ticker, start, end)
+    if yahoo.empty:
+        return kis
+    if kis.index.has_duplicates or kis.index.max() < yahoo.index.max():
+        yahoo.attrs["rejected_source"] = "kis_duplicate_or_stale"
+        return yahoo
+    together = kis.index.intersection(yahoo.index)
+    if len(together):
+        # Keep the authoritative as-traded bars and flag disagreements for consumers.
+        # Precision differences under 1% are common across consolidated US tapes.
+        diff = ((kis.loc[together, FIELDS[:4]] / yahoo.loc[together, FIELDS[:4]] - 1).abs() > 0.01).any(
+            axis=1
+        )
+        kis["Provider Mismatch"] = diff.reindex(kis.index)
+        kis["Stock Splits"] = yahoo["Stock Splits"].reindex(kis.index)
+        kis.attrs.update(
+            primary_observed_at=kis.attrs["observed_at"],
+            crosscheck_observed_at=yahoo.attrs["observed_at"],
+            crosscheck="yahoo_chart",
+            action_source="yahoo_split_events_and_kis_raw",
+            observed_at=stamp(utc_now()),
+        )
+    return kis

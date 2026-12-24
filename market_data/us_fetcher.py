@@ -1,6 +1,7 @@
 """US stock data fetcher using yfinance."""
 
 import logging
+import math
 from datetime import datetime, timedelta, timezone
 
 KST = timezone(timedelta(hours=9))
@@ -38,20 +39,36 @@ class USFetcher:
         return df
 
     def get_fundamentals(self, ticker: str) -> dict:
-        """Get fundamental data from yfinance."""
+        """Get current Yahoo fundamentals. DIV is in percentage points."""
+        fields = {
+            "PER": "trailingPE", "PBR": "priceToBook", "DIV": "dividendYield",
+            "ROE": "returnOnEquity", "profit_margin": "profitMargins",
+        }
+        metrics = dict.fromkeys(fields)
+        provenance = {"source": "yfinance", "symbol": ticker, "dividend_unit": "percentage_points"}
         try:
             info = yf.Ticker(ticker).info
+            for metric, source_field in fields.items():
+                try:
+                    value = float(info.get(source_field))
+                except (TypeError, ValueError):
+                    continue
+                if math.isfinite(value):
+                    metrics[metric] = value
+            observed = sum(value is not None for value in metrics.values())
             return {
-                "PER": info.get("trailingPE", None),
-                "PBR": info.get("priceToBook", None),
-                "DIV": (info.get("dividendYield") or 0) * 100,
-                "ROE": info.get("returnOnEquity", None),
-                "profit_margin": info.get("profitMargins", None),
-                "sector": info.get("sector", "Unknown"),
+                **metrics,
+                **provenance,
+                "sector": info.get("sector") or "Unknown",
+                "status": "available" if observed == len(metrics) else "partial" if observed else "unavailable",
+                "observed_at": datetime.now(timezone.utc).isoformat(),
             }
         except Exception as e:
             logger.warning(f"Failed to get fundamentals for {ticker}: {e}")
-            return {"PER": None, "PBR": None, "DIV": 0, "ROE": None, "profit_margin": None, "sector": "Unknown"}
+            return {
+                **metrics, **provenance, "sector": "Unknown", "status": "error",
+                "reason": type(e).__name__,
+            }
 
     def get_info(self, ticker: str) -> dict:
         """Get basic stock info (name, sector, market cap, etc.)."""
@@ -64,7 +81,7 @@ class USFetcher:
             "currency": info.get("currency", "USD"),
         }
 
-    def get_vix(self) -> float | None:
+    def get_vix(self, *, raise_errors: bool = False) -> float | None:
         """Fetch latest VIX close via yfinance."""
         try:
             vix = yf.Ticker("^VIX")
@@ -73,5 +90,7 @@ class USFetcher:
                 return None
             return float(hist["Close"].iloc[-1])
         except Exception as e:
+            if raise_errors:
+                raise
             logger.warning(f"VIX fetch failed: {e}")
             return None

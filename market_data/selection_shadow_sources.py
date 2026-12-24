@@ -443,7 +443,7 @@ class ShadowSources:
         code, _, board = symbol.partition(".")
         if board in KRX_INDICES:
             return board
-        if not re.fullmatch(r"[0-9]{6}", code):
+        if not re.fullmatch(r"[0-9A-Z]{6}", code):
             return None
         response = self.http.get(NAVER_BASIC.format(ticker=code), timeout=8)
         response.raise_for_status()

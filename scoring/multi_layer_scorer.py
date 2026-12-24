@@ -1,6 +1,7 @@
-"""Multi-layer decision scorer combining 4 scoring axes."""
+"""Multi-layer decision scorer combining five scoring axes."""
 
 import logging
+import math
 
 logger = logging.getLogger("money_mani.scoring.multi_layer_scorer")
 
@@ -29,7 +30,7 @@ def _load_scoring_config() -> dict:
 
 
 class MultiLayerScorer:
-    """Combine technical, fundamental, flow, and intel scores."""
+    """Combine technical, fundamental, flow, intel and macro scores."""
 
     def __init__(self):
         self.config = _load_scoring_config()
@@ -51,6 +52,21 @@ class MultiLayerScorer:
                 "intel": IntelScorer(),
             }
         return self._collectors
+
+    @staticmethod
+    def _score_axis(collector, *args, **kwargs) -> tuple[float, dict]:
+        try:
+            result = collector.score(*args, **kwargs)
+            score = float(result["score"])
+            if not math.isfinite(score) or not 0 <= score <= 1:
+                raise ValueError("axis score outside 0..1")
+            details = dict(result.get("details") or {})
+            if details.get("error") or details.get("data_status") == "error":
+                return 0.5, {**details, "data_status": "error"}
+            return score, details
+        except Exception as exc:
+            logger.warning("Score axis %s failed: %s", type(collector).__name__, exc)
+            return 0.5, {"data_status": "error", "reason": type(exc).__name__}
 
     def score(
         self,
@@ -77,7 +93,8 @@ class MultiLayerScorer:
             "weights": {axis: weight for each axis},
         }
         """
-        weights = self.config.get("weights", {}).get(market, self.config["weights"]["KRX"])
+        market_weights = self.config["weights"]
+        weights = dict(market_weights[market] if market in market_weights else market_weights["KRX"])
         thresholds = self.config.get("thresholds", {"execute": 0.65, "watch": 0.40})
 
         collectors = self._get_collectors()
@@ -85,9 +102,7 @@ class MultiLayerScorer:
         # 1. Technical score — indicator-based (preferred) or consensus fallback
         if ohlcv_df is not None and not ohlcv_df.empty:
             from scoring.technical_scorer import TechnicalScorer
-            tech_result = TechnicalScorer().score(ticker, ohlcv_df)
-            technical_score = tech_result["score"]
-            tech_details = tech_result["details"]
+            technical_score, tech_details = self._score_axis(TechnicalScorer(), ticker, ohlcv_df)
             tech_details["method"] = "indicator"
         else:
             technical_score = consensus_count / max(total_strategies, 1)
@@ -95,50 +110,18 @@ class MultiLayerScorer:
                 "consensus_count": consensus_count,
                 "total_strategies": total_strategies,
                 "method": "consensus",
+                "data_status": "unavailable",
             }
 
-        # 2. Fundamental score
-        fund_result = collectors["fundamental"].score(ticker, market)
-        fundamental_score = fund_result["score"]
-        fund_details = fund_result["details"]
-
-        # 3. Flow score
-        flow_result = collectors["flow"].score(ticker, market)
-        flow_score = flow_result["score"]
-        flow_details = flow_result["details"]
-
-        # 4. Intel score
-        intel_result = collectors["intel"].score(ticker, market)
-        intel_score = intel_result["score"]
-        intel_details = intel_result["details"]
-
-        # 5. Macro score
-        macro_result = collectors["macro"].score(market=market)
-        macro_score = macro_result["score"]
-        macro_details = macro_result["details"]
-
-        # Flow neutral detection: redistribute flow weight when KRX supply data unavailable
-        weights = dict(weights)  # work on a copy
-        flow_is_neutral = (
-            market == "KRX"
-            and flow_result.get("score") == 0.5
-            and all(v == 0.5 for v in flow_result.get("details", {}).values())
-        )
-        if flow_is_neutral and weights.get("flow", 0.0) > 0.0:
-            flow_w = weights["flow"]
-            other_axes = [k for k in weights if k != "flow"]
-            other_total = sum(weights[k] for k in other_axes)
-            if other_total > 0:
-                for k in other_axes:
-                    weights[k] += flow_w * (weights[k] / other_total)
-                weights["flow"] = 0.0
-                logger.info(
-                    f"Flow neutral detected for {ticker}({market}): "
-                    f"redistributed flow weight {flow_w:.2f} to {other_axes} → {weights}"
-                )
+        fundamental_score, fund_details = self._score_axis(collectors["fundamental"], ticker, market)
+        flow_score, flow_details = self._score_axis(collectors["flow"], ticker, market)
+        intel_score, intel_details = self._score_axis(collectors["intel"], ticker, market)
+        macro_score, macro_details = self._score_axis(collectors["macro"], market=market)
 
         # Weight-sum validation
         weight_sum = sum(weights.values())
+        if not math.isfinite(weight_sum) or weight_sum <= 0:
+            raise ValueError("scoring weights must have a positive finite total")
         if abs(weight_sum - 1.0) > 0.01:
             logger.warning(f"Weights don't sum to 1.0: {weight_sum}, normalizing")
             weights = {k: v / weight_sum for k, v in weights.items()}
@@ -154,7 +137,17 @@ class MultiLayerScorer:
         composite = round(min(1.0, max(0.0, composite)), 4)
 
         # Decision
-        if composite >= thresholds["execute"]:
+        details = {
+            "technical": tech_details, "fundamental": fund_details, "flow": flow_details,
+            "intel": intel_details, "macro": macro_details,
+        }
+        failed_axes = [
+            axis for axis, axis_details in details.items()
+            if weights.get(axis, 0) > 0 and axis_details.get("data_status") == "error"
+        ]
+        if tech_details["method"] != "indicator":
+            failed_axes.append("technical")
+        if composite >= thresholds["execute"] and not failed_axes:
             decision = "EXECUTE"
             # Transaction cost filter: downgrade EXECUTE→WATCH if margin too thin
             decision = self._apply_transaction_cost_filter(composite, market, decision, thresholds)
@@ -173,13 +166,8 @@ class MultiLayerScorer:
                 "intel": round(intel_score, 4),
                 "macro": macro_score,
             },
-            "details": {
-                "technical": tech_details,
-                "fundamental": fund_details,
-                "flow": flow_details,
-                "intel": intel_details,
-                "macro": macro_details,
-            },
+            "details": details,
+            "failed_axes": failed_axes,
             "weights": weights,
         }
 

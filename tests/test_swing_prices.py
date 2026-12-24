@@ -1,0 +1,161 @@
+from types import SimpleNamespace
+
+import numpy as np
+import pandas as pd
+import pytest
+
+from market_data import swing_prices as prices
+from market_data import swing_universe as universe
+
+
+def test_yahoo_converts_split_adjusted_ohlcv_to_as_traded_even_after_range(monkeypatch):
+    t = pd.to_datetime(["2020-08-28T13:30:00Z", "2020-08-31T13:30:00Z", "2020-09-01T13:30:00Z"])
+    stamps = [int(v.timestamp()) for v in t]
+    quote = {
+        "open": [125, 127, 131],
+        "high": [126, 130, 134],
+        "low": [123, 126, 129],
+        "close": [125, 129, 132],
+        "volume": [160000, 200000, 190000],
+    }
+    payload = {
+        "meta": {"symbol": "AAPL", "exchangeTimezoneName": "America/New_York"},
+        "timestamp": stamps,
+        "indicators": {"quote": [quote]},
+        "events": {"splits": {"event": {"date": stamps[1], "numerator": 4, "denominator": 1}}},
+    }
+    monkeypatch.setattr(
+        prices, "get", lambda *a, **kw: SimpleNamespace(json=lambda: {"chart": {"result": [payload]}})
+    )
+    full = prices._yahoo("US", "AAPL", "2020-08-28", "2020-08-31", "NASDAQ")
+    assert list(full.Close) == [500, 129] and list(full.Volume) == [40000, 200000]
+    assert list(full["Stock Splits"]) == [0, 4]
+    short = prices._yahoo("US", "AAPL", "2020-08-28", "2020-08-28", "NASDAQ")
+    assert short.Close.iloc[0] == 500 and str(short.index.tz) == "America/New_York"
+
+
+@pytest.mark.parametrize(
+    ("defect", "reason"),
+    [
+        ("duplicate", "duplicate_or_unordered_bars"),
+        ("stale", "latest_completed_bar_missing"),
+        ("gap", "missing_or_unexpected_sessions"),
+        ("split", "recent_split"),
+        ("volume", "halted_or_invalid_volume"),
+        ("ohlc", "inconsistent_ohlc"),
+        ("unknown", "corporate_action_status_unknown"),
+        ("mismatch", "price_provider_disagreement"),
+    ],
+)
+def test_session_aligned_quality(defect, reason):
+    dates = pd.bdate_range("2025-01-01", periods=65)
+    sessions = dates.strftime("%Y-%m-%d").tolist()
+    bars = pd.DataFrame(
+        {"Open": 11.0, "High": 12.0, "Low": 9.0, "Close": 10.0, "Volume": 100.0, "Stock Splits": 0.0},
+        index=dates,
+    )
+    if defect == "duplicate":
+        bars = pd.concat([bars, bars.tail(1)])
+    elif defect == "stale":
+        bars = bars.iloc[:-1]
+    elif defect == "gap":
+        bars = bars.drop(dates[-4])
+    else:
+        col, value = {
+            "split": ("Stock Splits", 2.0),
+            "volume": ("Volume", 0.0),
+            "ohlc": ("Low", 13.0),
+            "unknown": ("Stock Splits", np.nan),
+            "mismatch": ("Provider Mismatch", True),
+        }[defect]
+        bars.loc[dates[-2], col] = value
+    assert universe._quality(bars, sessions) == reason
+
+
+def test_kis_raw_krx_and_missing_actions(monkeypatch):
+    def request(path, tr, params):
+        assert params["FID_ORG_ADJ_PRC"] == "1"
+        assert tr == "FHKST03010100" and params["FID_INPUT_ISCD"] == "0126Z0"
+        return {
+            "output1": {"stck_shrn_iscd": "0126Z0"},
+            "output2": [
+                {
+                    "stck_bsop_date": "20261223",
+                    "stck_oprc": "1000",
+                    "stck_hgpr": "1100",
+                    "stck_lwpr": "900",
+                    "stck_clpr": "1020",
+                    "acml_vol": "1200",
+                    "acml_tr_pbmn": "1201000",
+                }
+            ],
+        }
+
+    monkeypatch.setattr(prices, "kis_quote", request)
+    frame = prices._kis_history("KRX", "0126Z0", "2026-12-23", "2026-12-23", "KOSPI")
+    assert frame.Close.iloc[0] == 1020 and frame.Amount.iloc[0] == 1201000
+    assert "Corporate Action" not in frame
+
+
+def test_naver_replaces_after_hours_close_with_regular_market_and_checks_reference(monkeypatch):
+    info = {
+        "2026-12-21": {"regularMarketClosingPrice": "100", "tradingVolume": "99", "basePrice": "99"},
+        "2026-12-22": {"regularMarketClosingPrice": "102", "tradingVolume": "101", "basePrice": "100"},
+    }
+    rows = [
+        {"localTradedAt": day, "openPrice": "100", "highPrice": "103", "lowPrice": "98", "closePrice": "1"}
+        for day in reversed(info)
+    ]
+    monkeypatch.setattr(prices, "_naver_regular", lambda *args: info)
+    monkeypatch.setattr(
+        prices, "get", lambda url, params: SimpleNamespace(json=lambda: rows if params["page"] == 1 else [])
+    )
+    frame = prices._naver_raw("005930", "2026-12-22", "2026-12-22")
+    assert list(frame.Close) == [102] and not frame["Corporate Action"].iloc[-1]
+
+
+def test_latest_missing_yahoo_close_can_use_matching_dated_us_daily_quote(monkeypatch):
+    last = pd.Timestamp("2026-12-23", tz="America/New_York")
+    frame = pd.DataFrame(
+        {"Open": 100.0, "High": 105.0, "Low": 97.0, "Close": np.nan, "Volume": 1000.0}, index=[last]
+    )
+    daily = {
+        "stockExchangeType": {"name": "NYSE"},
+        "localTradedAt": "2026-12-23T16:00:00-05:00",
+        "openPrice": "100.00",
+        "highPrice": "105",
+        "lowPrice": "97",
+        "closePrice": "102",
+    }
+    monkeypatch.setattr(prices, "get", lambda *a, **kw: SimpleNamespace(json=lambda: [daily]))
+    prices._verify_last_close(frame, "US", "BRK-B", "NYSE")
+    assert frame.Close.iloc[0] == 102 and frame.attrs["last_close_source"] == "naver_us_regular"
+    frame["Close"] = np.nan
+    daily["localTradedAt"] = "2026-12-23T20:01:00-05:00"
+    prices._verify_last_close(frame, "US", "BRK-B", "NYSE")
+    assert pd.isna(frame.Close.iloc[0])
+
+
+def test_legacy_kis_flow_never_maps_missing_quantities_to_zero(monkeypatch):
+    from market_data.kis_data_client import KisDataClient
+
+    client = KisDataClient()
+
+    def request(*args, **kwargs):
+        return {
+            "output": [
+                {
+                    "stck_bsop_date": "20261223",
+                    "frgn_ntby_qty": "0",
+                    "orgn_ntby_qty": "-10",
+                    "prsn_ntby_qty": "10",
+                },
+                {"stck_bsop_date": "20261222", "frgn_ntby_qty": "0", "orgn_ntby_qty": ""},
+            ]
+        }
+
+    monkeypatch.setattr(client, "_get", request)
+    flow = client.get_investor_flow("0126Z0", "2026-12-22", "2026-12-23")
+    assert flow.attrs == {"source": "kis", "unit": "shares"}
+    assert flow.index.strftime("%Y-%m-%d").tolist() == ["2026-12-23"]
+    assert flow["외국인합계"].tolist() == [0]

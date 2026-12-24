@@ -217,11 +217,11 @@ class KisDataClient:
                 try:
                     all_rows.append({
                         "Date": pd.Timestamp(f"{date_str[:4]}-{date_str[4:6]}-{date_str[6:]}"),
-                        "외국인합계": int(row.get("frgn_ntby_qty", 0) or 0),
-                        "기관합계": int(row.get("orgn_ntby_qty", 0) or 0),
-                        "개인합계": int(row.get("prsn_ntby_qty", 0) or 0),
+                        "외국인합계": int(row["frgn_ntby_qty"]),
+                        "기관합계": int(row["orgn_ntby_qty"]),
+                        "개인합계": int(row["prsn_ntby_qty"]),
                     })
-                except (ValueError, TypeError):
+                except (KeyError, ValueError, TypeError):
                     continue
 
             oldest_date = output[-1].get("stck_bsop_date", "")
@@ -237,4 +237,5 @@ class KisDataClient:
         df = pd.DataFrame(all_rows).drop_duplicates("Date").sort_values("Date")
         df = df.set_index("Date")
         df.index.name = "Date"
+        df.attrs.update(source="kis", unit="shares")
         return df[["외국인합계", "기관합계", "개인합계"]]

@@ -1,0 +1,274 @@
+import json
+import sqlite3
+from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
+
+import pandas as pd
+import pytest
+
+from market_data import swing_master as master
+from market_data import swing_ranks as ranks
+from market_data import swing_universe as universe
+from web.db import connection
+
+UTC = timezone.utc
+
+
+def _issuer(ticker, cik, name=None, board="NASDAQ"):
+    return {
+        "ticker": ticker,
+        "name": name or ticker,
+        "issuer_id": cik,
+        "board": board,
+        "kind": "common",
+        "aliases": [name or ticker],
+        "halted": False,
+        "source": "nasdaqtrader",
+        "listed_on": None,
+    }
+
+
+def test_listing_rename_class_reuse_and_dated_resolution():
+    db = sqlite3.connect(":memory:")
+    universe.ensure_schema(db)
+    a = datetime(2026, 1, 1, tzinfo=UTC)
+    records = {
+        "NYSE": [_issuer("BRK-B", "1", "Berkshire", "NYSE"), _issuer("BRK-A", "1", "Berkshire", "NYSE")],
+        "NASDAQ": [],
+    }
+
+    def save(boards, offset):
+        master._save_master(db, "US", boards, [], master.stamp(a + timedelta(days=offset)))
+
+    def get(t, offset):
+        return universe.resolve_instrument(db, "US", t, a + timedelta(days=offset))
+
+    save(records, 0)
+    old = get("BRK.B", 0)["instrument_id"]
+    assert old != get("BRK A", 0)["instrument_id"]
+    assert get("BRK-B", -1) is None
+    records["NYSE"][0] = _issuer("BRK-B", "1", "Renamed Issuer", "NYSE")
+    save(records, 1)
+    assert get("BRK/B", 1)["instrument_id"] == old
+    assert get("BRK-B", 1)["aliases"] == ["Berkshire", "Renamed Issuer"]
+    save({"NYSE": [], "NASDAQ": []}, 2)
+    assert get("BRK-B", 2) is None
+    records["NYSE"][0] = _issuer("BRK-B", "2", "Successor", "NYSE")
+    save(records, 3)
+    assert get("BRK-B", 3)["instrument_id"] != old
+    assert get("BRK-B", 0)["name"] == "Berkshire"
+    assert get("BRK-B", 3)["history_from"] == "2026-01-05"
+
+
+def test_krx_master_uses_bytes_isin_and_alphanumeric_ticker():
+    def raw(ticker, isin, name, *, group=b"ST", halt=b"N", preferred=b"0", spac=b"N"):
+        detail = bytearray(b" " * 227)
+        detail[:2] = group
+        detail[29:30], detail[60:61], detail[158:159] = spac, halt, preferred
+        detail[105:113] = b"20251124"
+        return ticker.encode().ljust(9) + isin.encode() + name.encode("cp949").ljust(40) + detail
+
+    records = master.krx_listings(
+        "KOSPI",
+        [
+            raw("0126Z0", "KR70126Z0002", "삼성에피스홀딩스"),
+            raw("005935", "KR7005931001", "삼성전자우", preferred=b"1"),
+            raw("123450", "KR7123450006", "테스트", group=b"EF", halt=b"Y"),
+        ],
+    )
+    assert records[0]["ticker"] == "0126Z0" and records[0]["instrument_id"] == "KRX:KR70126Z0002"
+    assert [r["kind"] for r in records] == ["common", "preferred", "etf"]
+    assert records[-1]["halted"]
+
+
+def test_us_common_whitelist_and_spac_units(monkeypatch):
+    monkeypatch.setattr(master, "utc_now", lambda: datetime(2026, 12, 24, tzinfo=UTC))
+    table = """Symbol|Security Name|Market Category|Test Issue|Financial Status|Round Lot Size|ETF|NextShares
+AAA|Alpha Inc. - Class A Common Stock|Q|N|N|100|N|N
+BBB|Other Corporation - Class A Ordinary Share|G|N|N|100|N|N
+BBBU|Other Corporation - Units consisting of one share and one warrant|G|N|N|100|N|N
+CCC|Bank - American Depositary Shares, each representing common shares|G|N|N|100|N|N
+DDD|ETF - Common Stock|G|N|N|100|Y|N
+EEE|Foo - Preferred Stock|G|N|N|100|N|N
+File Creation Time: 1223202611:00|||||||
+"""
+    rows = {r["ticker"]: r for r in master.us_listings("NASDAQ", table, {}, {})}
+    assert rows["AAA"]["name"] == "Alpha Inc."
+    assert rows["AAA"]["kind"] == "common"
+    assert rows["BBB"]["kind"] == "spac"
+    assert rows["CCC"]["kind"] == "depositary_receipt"
+    assert rows["DDD"]["kind"] == "etf"
+    assert rows["EEE"]["kind"] != "common"
+
+
+def test_prior_completed_us_rank_requires_dates_exchange_and_usd(monkeypatch):
+    rows = [
+        {
+            "stockExchangeType": {"name": "NYSE"},
+            "symbolCode": "BRK B" if i == 0 else f"A{i}",
+            "marketStatus": "CLOSE",
+            "localTradedAt": "2026-12-23T16:00:00-05:00",
+            "currencyType": {"code": "USD"},
+            "accumulatedTradingValueRaw": str(1000 - i),
+        }
+        for i in range(60)
+    ]
+    monkeypatch.setattr(ranks, "get", lambda *a, **kw: SimpleNamespace(json=lambda: {"stocks": rows}))
+    ranked = ranks._naver_us("NYSE", "2026-12-23")
+    assert len(ranked["rows"]) == 60 and ranked["rows"][0]["ticker"] == "BRK-B"
+    rows[-1]["localTradedAt"] = "2026-12-22T16:00:00-05:00"
+    with pytest.raises(ValueError):
+        ranks._naver_us("NYSE", "2026-12-23")
+
+
+def test_weekly_selection_persists_prior_to_open_and_replays(monkeypatch, tmp_path):
+    monkeypatch.setattr(connection, "DB_PATH", tmp_path / "research.db")
+    monday = datetime(2026, 12, 21, 13, 45, tzinfo=UTC)
+    clock = [monday]
+    monkeypatch.setattr(universe, "utc_now", lambda: clock[0])
+    boards = {
+        "NASDAQ": [_issuer(f"A{i:02}", str(i)) for i in range(31)],
+        "NYSE": [_issuer("WATCH", "100", board="NYSE")],
+    }
+    with connection.get_db() as db:
+        universe.ensure_schema(db)
+        master._save_master(db, "US", boards, [], master.stamp(monday - timedelta(minutes=1)))
+    screen_calls = []
+
+    def screen(market, day, missing):
+        assert day == "2026-12-18"
+        screen_calls.append(day)
+        return (
+            {
+                board: {
+                    "rows": [{"ticker": r["ticker"]} for r in items],
+                    "session": day,
+                    "observed_at": master.stamp(clock[0]),
+                }
+                for board, items in boards.items()
+            },
+            [],
+            {b: {"source": "fixture"} for b in boards},
+        )
+
+    monkeypatch.setattr(universe, "fetch_ranks", screen)
+    hist_calls = []
+
+    def history(market, ticker, start, end, *, board):
+        hist_calls.append((ticker, end))
+        index = universe.exchange_schedule(market).loc[start:end].index.tz_localize("America/New_York")
+        n = int(ticker[1:]) if ticker.startswith("A") else 0
+        frame = pd.DataFrame(
+            {
+                "Open": 98.0,
+                "High": 102.0,
+                "Low": 96.0,
+                "Close": 100.0,
+                "Volume": 400000.0 + n * 1000,
+                "Stock Splits": 0.0,
+            },
+            index=index,
+        )
+        frame.attrs["source"] = "fixture"
+        return frame
+
+    monkeypatch.setattr(universe, "fetch_history", history)
+    first = universe.prepare("US", "2026-12-21", ["WATCH"], now=monday)
+    assert first["status"] == "available"
+    tickers = {r["ticker"] for r in first["members"]}
+    assert len(tickers) == 31 and "A00" not in tickers and "WATCH" in tickers
+    assert all(r["eligible"] and r["as_of_session"] == "2026-12-18" for r in first["members"])
+    assert set(first["bars"]) == tickers | {"^GSPC"}
+    assert all(r["benchmark_evidence_id"] for r in first["members"])
+    n = len(hist_calls)
+    clock[0] += timedelta(hours=4)
+    replay = universe.prepare("US", "2026-12-21", ["WATCH"], now=monday + timedelta(seconds=1))
+    assert len(hist_calls) == n and replay["members"] == first["members"]
+    earlier = universe.prepare("US", "2026-12-21", ["WATCH"], now=monday - timedelta(days=1))
+    assert earlier["status"] == "missing" and not earlier["bars"]
+    clock[0] = monday + timedelta(days=1, minutes=-2)
+    tuesday = universe.prepare("US", "2026-12-22", ["WATCH"], now=clock[0])
+    assert {r["ticker"] for r in tuesday["members"]} == tickers
+    assert tuesday["weekly_cutoff_session"] == "2026-12-18"
+    assert tuesday["as_of_session"] == "2026-12-21"
+    assert len(screen_calls) == 1
+    with connection.get_db() as db:
+        audited = json.loads(db.execute("SELECT screen_evidence FROM swing_weekly_universe").fetchone()[0])
+        assert len(audited["candidates"]) == 32 and all(
+            r["quote_evidence_id"] for r in audited["candidates"]
+        )
+
+
+def test_capture_turnover_archives_each_board_once_when_other_provider_lags(monkeypatch, tmp_path):
+    monkeypatch.setattr(connection, "DB_PATH", tmp_path / "capture.db")
+    clock = datetime(2026, 12, 23, 21, 35, tzinfo=UTC)
+    monkeypatch.setattr(universe, "utc_now", lambda: clock)
+    calls = []
+
+    def fetch(market, session, boards):
+        calls.append(boards)
+        success = "NASDAQ" if len(calls) == 1 else "NYSE"
+        ranking = {
+            "rows": [{"ticker": str(i), "amount": 100 - i} for i in range(60)],
+            "session": session,
+            "observed_at": master.stamp(clock),
+            "source": "public_dated",
+        }
+        diag = {
+            b: {
+                "source": "public_dated" if b == success else None,
+                "rejected": {"kis_trade_pbmn": "unverified KIS ranking session"},
+            }
+            for b in boards
+        }
+        return {success: ranking}, (["nyse_dated_turnover_missing"] if len(calls) == 1 else []), diag
+
+    monkeypatch.setattr(universe, "fetch_ranks", fetch)
+    assert universe.capture_turnover("US", "2026-12-23")["status"] == "partial"
+    captured = universe.capture_turnover("US", "2026-12-23")
+    assert captured["status"] == "available" and captured["counts"] == {"NASDAQ": 60, "NYSE": 60}
+    assert len(calls) == 2 and calls[1] == ["NYSE"]
+    assert captured == universe.capture_turnover("US", "2026-12-23")
+    assert len(calls) == 2
+
+
+def test_reported_krx_amount_requires_matched_isin_for_all_20_sessions(monkeypatch):
+    sessions = pd.bdate_range("2026-09-01", periods=60)
+    dates = sessions.strftime("%Y-%m-%d").tolist()
+    frame = pd.DataFrame(
+        {
+            "Close": 1000.0,
+            "Open": 1000.0,
+            "High": 1001.0,
+            "Low": 999.0,
+            "Volume": 8000000.0,
+            "Stock Splits": 0.0,
+        },
+        index=sessions,
+    )
+    stock = {
+        "ticker": "0126Z0",
+        "board": "KOSPI",
+        "issuer_id": "KR70126Z0002",
+        "instrument_id": "ID",
+        "halted": False,
+        "kind": "common",
+    }
+
+    def report(day):
+        return (
+            {"0126Z0": {"board": "KOSPI", "isin": stock["issuer_id"], "amount": 7_990_000_000.0}},
+            "fdr_dated_krx",
+            "time",
+        )
+
+    monkeypatch.setattr(universe, "krx_daily_amounts", report)
+    cache = {}
+    universe._attach_krx_turnover(frame, stock, dates, cache)
+    assert len(cache) == 20
+    result = universe._stock_stats(stock, frame, dates, "KRX")
+    assert result["liquidity_method"] == "reported_traded_amount" and result["liquidity"] == 7_990_000_000.0
+    assert result["liquidity_unit"] == "KRW" and result["liquidity_source"] == "dated_krx_market_reports"
+    incomplete = frame.drop(columns="Amount")
+    universe._attach_krx_turnover(incomplete, {**stock, "issuer_id": "ANOTHER"}, dates, cache)
+    assert "Amount" not in incomplete

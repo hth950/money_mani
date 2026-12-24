@@ -56,15 +56,12 @@ def _get_sector_map() -> dict:
         return _sector_cache
     try:
         from market_data.fdr_fetcher import FDRFetcher
-        df = FDRFetcher().get_krx_listings("KRX")
-        # Expected columns include 'Code' (or index) and 'Sector'
+        from market_data.krx_fetcher import krx_listing_records
+
+        df = krx_listing_records(FDRFetcher().get_krx_listings("KRX-DESC"))
         if "Sector" not in df.columns:
             logger.warning("Sector column not found in KRX listings")
             return {}
-        code_col = "Code" if "Code" in df.columns else df.index.name
-        if code_col and code_col != df.index.name:
-            df = df.set_index(code_col)
-        # Build per-sector average PER/PBR/DIV if available
         sector_map: dict = {}
         for ticker_code, row in df.iterrows():
             sector_map[str(ticker_code)] = row.get("Sector", "Unknown")
@@ -124,6 +121,7 @@ class FundamentalCollector:
         reason: str,
         source: str = "none",
         attempts: list[dict] | None = None,
+        metrics: tuple[str, ...] = ("per", "pbr", "roe", "div"),
     ) -> dict:
         """Build an explicit neutral result for missing/failed data."""
         return {
@@ -137,7 +135,7 @@ class FundamentalCollector:
                 "data_status": status,
                 "reason": reason,
                 "available_metrics": [],
-                "missing_metrics": ["per", "pbr", "roe", "div"],
+                "missing_metrics": list(metrics),
                 "attempts": attempts or [],
             },
         }
@@ -145,7 +143,7 @@ class FundamentalCollector:
     @staticmethod
     def _optional_float(value) -> float | None:
         """Return a finite float, preserving zero as an observed value."""
-        if value is None:
+        if value is None or isinstance(value, bool):
             return None
         try:
             number = float(value)
@@ -286,6 +284,9 @@ class FundamentalCollector:
                 "sector_benchmark_pbr": benchmark_pbr,
                 "sector_benchmark_roe": benchmark_roe,
                 "source": source,
+                **values.get("provenance", {}),
+                "dividend_unit": "percentage_points",
+                "roe_unit": "ratio",
                 "data_status": "available" if not missing else "partial",
                 "available_metrics": available,
                 "missing_metrics": missing,
@@ -354,6 +355,10 @@ class FundamentalCollector:
                 "roe": row.get("ROE"),
                 "div": row.get("DIV"),
                 "sector": row.get("sector"),
+                "provenance": {
+                    key: df.attrs[key] for key in ("symbol", "observed_at", "dividend_basis")
+                    if key in df.attrs
+                },
             }, source)
 
         attempts = [{
@@ -380,6 +385,7 @@ class FundamentalCollector:
                     "pbr": dart_data.get("pbr"),
                     "roe": dart_data.get("roe"),
                     "div": dividend_yield * 100 if dividend_yield is not None else None,
+                    "provenance": {"primary_attempts": attempts},
                 }, "dart")
         except Exception as e:
             dart_status = "error"
@@ -400,51 +406,62 @@ class FundamentalCollector:
 
     def _score_us(self, ticker: str, neutral: dict) -> dict:
         from market_data.us_fetcher import USFetcher
+        fields = {"per": "PER", "pbr": "PBR", "div": "DIV", "roe": "ROE", "profit_margin": "profit_margin"}
         try:
             data = USFetcher().get_fundamentals(ticker)
         except Exception as e:
-            logger.warning(f"US get_fundamentals failed for {ticker}: {e}")
-            return neutral
+            logger.warning("US get_fundamentals failed for %s: %s", ticker, e)
+            return self._neutral_result("error", type(e).__name__, "yfinance", metrics=tuple(fields))
 
-        per = float(data.get("PER") or 0)
-        pbr = float(data.get("PBR") or 0)
-        div_yield = float(data.get("DIV") or 0)
-        roe = float(data.get("ROE") or 0)
-        profit_margin = float(data.get("profit_margin") or 0)
+        provenance = {
+            "source": data.get("source", "yfinance"),
+            "symbol": data.get("symbol", ticker),
+            "observed_at": data.get("observed_at"),
+            "dividend_unit": "percentage_points",
+            "roe_unit": "ratio",
+        }
+        values = {name: self._optional_float(data.get(field)) for name, field in fields.items()}
+        available = [name for name, value in values.items() if value is not None]
+        missing = [name for name, value in values.items() if value is None]
+        scored_metrics = ("per", "roe", "div", "profit_margin")
+        if data.get("status") == "error" or not any(metric in available for metric in scored_metrics):
+            result = self._neutral_result(
+                "error" if data.get("status") == "error" else "unavailable",
+                data.get("reason") or "no_scored_metrics", "yfinance", metrics=tuple(fields),
+            )
+            result["details"].update(
+                **values, **provenance, available_metrics=available, missing_metrics=missing, profit_score=0.5,
+            )
+            return result
 
-        # Get sector-specific benchmarks
-        sector = data.get("sector", "Unknown")
+        sector = data.get("sector") or "Unknown"
         benchmarks = self._get_sector_benchmarks(sector)
         benchmark_per = benchmarks["per"]
         benchmark_roe = benchmarks["roe"]
-
-        # PER score: lower is better (0 at PER=benchmark, 1 at PER=0)
-        per_ratio = per / benchmark_per
-        per_score = max(0.0, min(1.0, 1.5 - per_ratio)) if per > 0 else 0.5
-        # ROE score: higher is better (cap at sector benchmark)
-        roe_score = min(1.0, max(0.0, roe / benchmark_roe)) if roe > 0 else 0.3
-        # Dividend score: higher is better (cap at 5%)
-        div_score = min(1.0, div_yield / 0.05) if div_yield > 0 else 0.0
-        # Profitability score: higher is better (cap at 20%)
-        profit_score = min(1.0, max(0.0, profit_margin / 0.20)) if profit_margin > 0 else 0.3
-
-        fundamental_score = per_score * 0.35 + roe_score * 0.30 + div_score * 0.15 + profit_score * 0.20
-
+        per, roe, div, margin = (values[name] for name in scored_metrics)
+        scores = {
+            "per_score": min(1.0, max(0.0, 1.5 - per / benchmark_per)) if per is not None and per > 0 else 0.5,
+            "roe_score": 0.5 if roe is None else 0.3 if roe <= 0 else min(1.0, roe / benchmark_roe),
+            "div_score": 0.5 if div is None else min(1.0, max(0.0, div / 5.0)),
+            "profit_score": 0.5 if margin is None else 0.3 if margin <= 0 else min(1.0, margin / 0.20),
+        }
+        fundamental_score = (
+            scores["per_score"] * 0.35 + scores["roe_score"] * 0.30
+            + scores["div_score"] * 0.15 + scores["profit_score"] * 0.20
+        )
         return {
             "score": round(fundamental_score, 4),
             "details": {
-                "per_score": round(per_score, 4),
-                "roe_score": round(roe_score, 4),
-                "div_score": round(div_score, 4),
-                "profit_score": round(profit_score, 4),
-                "per": per,
-                "pbr": pbr,
-                "div": div_yield,
-                "roe": roe,
-                "profit_margin": profit_margin,
+                **{key: round(value, 4) for key, value in scores.items()},
+                **values,
                 "sector": sector,
                 "sector_benchmark_per": benchmark_per,
                 "sector_benchmark_roe": benchmark_roe,
+                **provenance,
+                "data_status": "partial" if missing else "available",
+                "available_metrics": available,
+                "missing_metrics": missing,
+                "scored_metrics": list(scored_metrics),
             },
         }
 
@@ -459,180 +476,169 @@ class FlowCollector:
     def __init__(self):
         pass
 
-    def _get_amount_scale(self, ticker: str) -> float:
-        """Get normalization scale based on market cap tier."""
-        try:
+    def _get_amount_scale(self, ticker: str) -> float | None:
+        """Return the KRW market-cap tier scale for a known listing."""
+        if not hasattr(self, "_listings"):
             from market_data.fdr_fetcher import FDRFetcher
-            df = FDRFetcher().get_krx_listings("KRX")
-            row = df[df.index.astype(str) == ticker]
-            if not row.empty:
-                marcap = row.iloc[0].get("Marcap", 0) or 0
-                if marcap > 10e12:  # 10조+
-                    return _AMOUNT_SCALE["large"]
-                elif marcap > 1e12:  # 1조+
-                    return _AMOUNT_SCALE["mid"]
-        except Exception:
+            from market_data.krx_fetcher import krx_listing_records
+
+            self._listings = krx_listing_records(FDRFetcher().get_krx_listings("KRX"))
+        code = str(ticker).strip().zfill(6)
+        if code not in self._listings.index:
+            return None
+        marcap = FundamentalCollector._optional_float(self._listings.loc[code].get("Marcap"))
+        if marcap is None or marcap <= 0:
+            return None
+        if marcap > 10e12:
+            return _AMOUNT_SCALE["large"]
+        if marcap > 1e12:
             return _AMOUNT_SCALE["mid"]
         return _AMOUNT_SCALE["small"]
 
     def _load_flow_config(self) -> dict:
         """Load flow_scoring config section."""
         try:
-            import yaml
-            from pathlib import Path
-            config_path = Path(__file__).parent.parent / "config" / "scoring.yaml"
-            if config_path.exists():
-                with open(config_path, encoding="utf-8") as f:
-                    return (yaml.safe_load(f) or {}).get("flow_scoring", {})
+            from utils.config_loader import load_config
+
+            return load_config("scoring.yaml").get("flow_scoring", {})
         except Exception:
-            pass
-        return {}
+            return {}
 
-    def score(self, ticker: str, market: str) -> dict:
-        """Return flow score and details.
-
-        KRX only; US returns neutral 0.5.
-        """
-        neutral = {
+    @staticmethod
+    def _neutral(status: str, reason: str, **metadata) -> dict:
+        return {
             "score": 0.5,
-            "details": {"foreign_streak_score": 0.5, "inst_streak_score": 0.5},
+            "details": {
+                "foreign_streak_score": 0.5, "inst_streak_score": 0.5,
+                "data_status": status, "reason": reason, **metadata,
+            },
         }
 
+    @staticmethod
+    def _buy_streak(series) -> int:
+        count = 0
+        for value in reversed(series.tolist()):
+            if value <= 0:
+                break
+            count += 1
+        return count
+
+    def score(self, ticker: str, market: str) -> dict:
+        """Score KRX investor flow in its observed units."""
         if market != "KRX":
-            return neutral
+            return self._neutral("not_applicable", "krx_only")
 
         cache_key = f"{market}:{ticker}"
         hit, cached = _flow_cache.get(cache_key)
         if hit:
             return cached
 
+        if not hasattr(self, "_flow_config"):
+            self._flow_config = self._load_flow_config()
+        flow_cfg = self._flow_config
         try:
+            import pandas as pd
             from market_data.krx_fetcher import KRXFetcher
-            today = datetime.now(KST).strftime("%Y-%m-%d")
-            start = (datetime.now(KST) - timedelta(days=14)).strftime("%Y-%m-%d")
+
+            now = datetime.now(KST)
+            today = now.strftime("%Y-%m-%d")
+            start = (now - timedelta(days=flow_cfg.get("lookback_days", 14))).strftime("%Y-%m-%d")
             df = KRXFetcher().get_investor_flows(ticker, start, today)
-        except Exception as e:
-            logger.warning(f"FlowCollector get_investor_flows failed for {ticker}: {e}")
-            return neutral
+            properties = df.attrs if df is not None else {}
+            metadata = {
+                "source": properties.get("source"),
+                "unit": properties.get("unit"),
+                "amount_basis": properties.get("amount_basis"),
+            }
+            if df is None or df.empty:
+                return self._neutral(
+                    properties.get("status", "unavailable"), "no_investor_flow_rows",
+                    attempts=properties.get("attempts", []), **metadata,
+                )
 
-        if df is None or df.empty:
-            return neutral
+            foreign = next((name for name in ("외국인합계", "외국인") if name in df.columns), None)
+            institution = next((name for name in ("기관합계", "기관") if name in df.columns), None)
+            if foreign is None or institution is None:
+                return self._neutral("unavailable", "missing_foreign_or_institutional_flow", **metadata)
+            if metadata["unit"] not in {"shares", "KRW"}:
+                return self._neutral("unavailable", "unknown_flow_unit", **metadata)
 
-        try:
-            # Identify foreign and institutional columns
-            # pykrx returns columns like: 기관합계, 외국인합계, 개인, etc.
-            foreign_col = None
-            inst_col = None
-            for col in df.columns:
-                col_str = str(col)
-                if "외국" in col_str:
-                    foreign_col = col
-                if "기관" in col_str:
-                    inst_col = col
+            recent = df[[foreign, institution]].sort_index().tail(10)
+            recent = recent.loc[~recent.index.duplicated(keep=False)].apply(pd.to_numeric, errors="coerce")
+            available = recent.notna().all(axis=1) & ~recent.isin([math.inf, -math.inf]).any(axis=1)
+            if recent.empty or not available.all():
+                return self._neutral("unavailable", "invalid_investor_flow_rows", **metadata)
 
-            recent = df.tail(10)
-
-            def consecutive_buy_days(series) -> int:
-                """Count trailing consecutive positive days."""
-                count = 0
-                for val in reversed(series.tolist()):
-                    if val > 0:
-                        count += 1
-                    else:
-                        break
-                return count
-
-            # Load config (cached on first call)
-            if not hasattr(self, '_flow_config'):
-                self._flow_config = self._load_flow_config()
-            flow_cfg = self._flow_config
-
-            # Check feature flag
+            foreign_streak = self._buy_streak(recent[foreign])
+            inst_streak = self._buy_streak(recent[institution])
+            foreign_streak_score, inst_streak_score = foreign_streak / 10.0, inst_streak / 10.0
+            streak_score = (foreign_streak_score + inst_streak_score) / 2
+            details = {
+                **metadata, "data_status": "available", "mode": "streak_only",
+                "foreign_streak_score": round(foreign_streak_score, 4),
+                "inst_streak_score": round(inst_streak_score, 4),
+                "foreign_consecutive_buy_days": foreign_streak,
+                "inst_consecutive_buy_days": inst_streak,
+                "foreign_streak": foreign_streak,
+                "inst_streak": inst_streak,
+                "total_days": len(recent),
+                "last_session": str(recent.index[-1])[:10],
+            }
             if not flow_cfg.get("enabled", False):
-                # Fallback: existing streak-only logic
-                foreign_streak = consecutive_buy_days(recent[foreign_col]) if foreign_col is not None else 0
-                inst_streak = consecutive_buy_days(recent[inst_col]) if inst_col is not None else 0
-                foreign_streak_score = min(1.0, foreign_streak / 10)
-                inst_streak_score = min(1.0, inst_streak / 10)
-                flow_score = foreign_streak_score * 0.5 + inst_streak_score * 0.5
-                result = {
-                    "score": round(flow_score, 4),
-                    "details": {
-                        "foreign_streak_score": round(foreign_streak_score, 4),
-                        "inst_streak_score": round(inst_streak_score, 4),
-                        "foreign_consecutive_buy_days": foreign_streak,
-                        "inst_consecutive_buy_days": inst_streak,
-                        "mode": "streak_only",
-                    },
-                }
+                result = {"score": round(streak_score, 4), "details": details}
                 _flow_cache.set(cache_key, result)
                 return result
 
-            # === Enhanced 4-component scoring ===
-            components = flow_cfg.get("components", {"streak": 0.20, "amount": 0.35, "ratio": 0.25, "synergy": 0.20})
+            is_krw = metadata["unit"] == "KRW"
+            foreign_net, institution_net = map(float, recent.sum())
+            amount_score = 0.5
+            scale = None
+            if is_krw:
+                try:
+                    scale = self._get_amount_scale(ticker)
+                except Exception as error:
+                    logger.warning("Flow market cap unavailable for %s: %s", ticker, error)
+                if scale is not None:
+                    # This form of the logistic remains finite for extreme net values.
+                    amount_score = (
+                        0.5 + 0.25 * (math.tanh(foreign_net / (2 * scale)) + math.tanh(institution_net / (2 * scale)))
+                    )
 
-            # 1. Streak component (existing logic)
-            foreign_streak = consecutive_buy_days(recent[foreign_col]) if foreign_col is not None else 0
-            inst_streak = consecutive_buy_days(recent[inst_col]) if inst_col is not None else 0
-            streak_score = (min(1.0, foreign_streak / 10) + min(1.0, inst_streak / 10)) / 2
-
-            # 2. Amount component (NEW)
-            amount_scale = self._get_amount_scale(ticker)
-            foreign_amount = float(recent[foreign_col].sum()) if foreign_col is not None else 0
-            inst_amount = float(recent[inst_col].sum()) if inst_col is not None else 0
-            foreign_amount_score = 1 / (1 + math.exp(-foreign_amount / amount_scale))
-            inst_amount_score = 1 / (1 + math.exp(-inst_amount / amount_scale))
-            amount_score = (foreign_amount_score + inst_amount_score) / 2
-
-            # 3. Ratio component (NEW) — positive days / total days
-            total_days = len(recent)
-            foreign_positive = int((recent[foreign_col] > 0).sum()) if foreign_col is not None else 0
-            inst_positive = int((recent[inst_col] > 0).sum()) if inst_col is not None else 0
-            ratio_score = ((foreign_positive / total_days) + (inst_positive / total_days)) / 2 if total_days > 0 else 0.5
-
-            # 4. Synergy component (NEW) — both buying same day
-            if foreign_col is not None and inst_col is not None:
-                dual_buy = int(((recent[foreign_col] > 0) & (recent[inst_col] > 0)).sum())
-                synergy_score = dual_buy / total_days if total_days > 0 else 0.0
-            else:
-                dual_buy = 0
-                synergy_score = 0.0
-
-            # Weighted composite
+            positive = recent > 0
+            foreign_positive, inst_positive = map(int, positive.sum())
+            dual_buy = int(positive.all(axis=1).sum())
+            ratio_score = (foreign_positive + inst_positive) / (2 * len(recent))
+            synergy_score = dual_buy / len(recent)
+            components = flow_cfg.get("components", {})
             flow_score = (
                 streak_score * components.get("streak", 0.20)
                 + amount_score * components.get("amount", 0.35)
                 + ratio_score * components.get("ratio", 0.25)
                 + synergy_score * components.get("synergy", 0.20)
             )
-
-            result = {
-                "score": round(flow_score, 4),
-                "details": {
-                    "streak_score": round(streak_score, 4),
-                    "amount_score": round(amount_score, 4),
-                    "ratio_score": round(ratio_score, 4),
-                    "synergy_score": round(synergy_score, 4),
-                    "foreign_streak": foreign_streak,
-                    "inst_streak": inst_streak,
-                    "foreign_net_amount": foreign_amount,
-                    "inst_net_amount": inst_amount,
-                    "foreign_positive_days": foreign_positive,
-                    "inst_positive_days": inst_positive,
-                    "synergy_days": dual_buy,
-                    "total_days": total_days,
-                    "mode": "enhanced",
-                },
-            }
+            details.update(
+                mode="enhanced", data_status="available" if scale is not None else "partial",
+                amount_status="available" if scale is not None else "unavailable",
+                amount_reason=None if scale is not None else "missing_market_cap" if is_krw else "share_quantity_only",
+                amount_scale_krw=scale,
+                streak_score=round(streak_score, 4), amount_score=round(amount_score, 4),
+                ratio_score=round(ratio_score, 4), synergy_score=round(synergy_score, 4),
+                foreign_net_amount=foreign_net if is_krw else None,
+                inst_net_amount=institution_net if is_krw else None,
+                foreign_net_shares=foreign_net if not is_krw else None,
+                inst_net_shares=institution_net if not is_krw else None,
+                foreign_positive_days=foreign_positive, inst_positive_days=inst_positive, synergy_days=dual_buy,
+            )
+            result = {"score": round(flow_score, 4), "details": details}
             _flow_cache.set(cache_key, result)
             return result
         except Exception as e:
-            logger.warning(f"FlowCollector scoring failed for {ticker}: {e}")
-            return neutral
+            logger.warning("FlowCollector scoring failed for %s: %s", ticker, e)
+            return self._neutral("error", type(e).__name__)
 
 
 class MacroCollector:
-    """Macro environment score based on VIX + (KRX only) community sentiment."""
+    """Macro environment score based on VIX."""
 
     def __init__(self):
         self._config = self._load_config()
@@ -654,12 +660,13 @@ class MacroCollector:
         """Fetch VIX and compute VIX-based score. Extracted from score()."""
         try:
             from market_data.us_fetcher import USFetcher
-            vix = USFetcher().get_vix()
-        except Exception:
-            vix = None
 
-        if vix is None:
-            return {"score": 0.5, "details": {"note": "VIX unavailable"}}
+            vix = FundamentalCollector._optional_float(USFetcher().get_vix(raise_errors=True))
+        except Exception as exc:
+            return {"score": 0.5, "details": {"source": "yfinance", "data_status": "error", "reason": type(exc).__name__}}
+
+        if vix is None or vix <= 0:
+            return {"score": 0.5, "details": {"source": "yfinance", "data_status": "unavailable", "reason": "vix_unavailable"}}
 
         # Piecewise-linear interpolation (preferred) or step function fallback
         anchors = self._config.get("vix_anchors")
@@ -681,17 +688,18 @@ class MacroCollector:
             else:
                 vix_score, regime = scores_cfg["medium"], "normal"
 
-        return {"score": round(vix_score, 4), "details": {"vix": round(vix, 2), "regime": regime}}
+        return {
+            "score": round(vix_score, 4),
+            "details": {
+                "source": "yfinance", "data_status": "available", "vix": round(vix, 2), "regime": regime,
+                "observed_at": datetime.now(timezone.utc).isoformat(),
+            },
+        }
 
     def score(self, market: str = "KRX") -> dict:
-        """Return macro environment score based on VIX + optional community sentiment.
-
-        Returns:
-            {"score": 0.0~1.0, "details": {"vix": float, "regime": str, "vix_score": float,
-             "community_score": float|None, "market": str, "community": dict|None}}
-        """
+        """Return VIX and the reason community sentiment has no score weight."""
         if not self._config.get("enabled", False):
-            return {"score": 0.5, "details": {"note": "macro disabled"}}
+            return {"score": 0.5, "details": {"data_status": "not_applicable", "reason": "macro_disabled"}}
 
         today = datetime.now(KST).strftime("%Y-%m-%d")
         cache_key = f"{market}:{today}"
@@ -699,39 +707,20 @@ class MacroCollector:
         if hit:
             return cached
 
-        # VIX score
-        vix_result = self._get_vix_result()
-        vix_score = vix_result["score"]
-
-        # Community sentiment (KRX only)
-        community_score = None
-        community_details = {}
-        community_cfg = self._config.get("community_sentiment", {})
-        if market == "KRX" and community_cfg.get("enabled", False):
-            try:
-                from scoring.community_sentiment import CommunitySentimentCollector
-                comm_result = CommunitySentimentCollector().score()
-                community_score = comm_result["score"]
-                community_details = comm_result.get("details", {})
-                vix_w = float(community_cfg.get("vix_weight", 0.6))
-                macro_score = vix_w * vix_score + (1.0 - vix_w) * community_score
-            except Exception as e:
-                logger.warning(f"Community sentiment failed, using VIX only: {e}")
-                macro_score = vix_score
-        else:
-            macro_score = vix_score
-
+        vix = self._get_vix_result()
+        community_reason = "disabled"
+        if market == "KRX" and self._config.get("community_sentiment", {}).get("enabled", False):
+            # Crawl timestamps do not establish when the collected posts were published.
+            community_reason = "publication_timestamps_unverified"
         result = {
-            "score": round(macro_score, 4),
+            "score": vix["score"],
             "details": {
-                **vix_result["details"],
-                "vix_score": round(vix_score, 4),
-                "community_score": community_score,
-                "market": market,
-                "community": community_details if community_score is not None else None,
+                **vix["details"], "vix_score": vix["score"], "market": market,
+                "community_score": None, "community": None, "community_status": community_reason,
             },
         }
-        _macro_cache.set(cache_key, result)
+        if vix["details"].get("data_status") == "available":
+            _macro_cache.set(cache_key, result)
         return result
 
     def _piecewise_linear(self, vix: float, anchors: list[list]) -> float:

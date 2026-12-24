@@ -134,6 +134,10 @@ def exchange_schedule(market: str) -> pd.DataFrame:
                 constitution_day += timedelta(days=7 - constitution_day.weekday())
             holidays.append(pd.Timestamp(constitution_day))
         schedule = schedule.drop(holidays, errors="ignore")
+        # KRX 2026 final session and the delayed opening on January 4, 2027.
+        # https://kind.krx.co.kr/external/2026/12/17/000119/20261216003059/99303.htm
+        schedule = schedule.drop(pd.Timestamp("2026-12-31"), errors="ignore")
+        schedule.loc["2027-01-04", "open"] = pd.Timestamp("2027-01-04T01:00:00Z")
         # KRX November 2026 college entrance exam hours, in UTC.
         # https://kind.krx.co.kr/external/2026/11/05/000141/20261105000216/99303.htm
         schedule.loc["2026-11-19", "open"] = pd.Timestamp("2026-11-19T01:00:00Z")
