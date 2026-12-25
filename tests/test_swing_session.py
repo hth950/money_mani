@@ -175,6 +175,13 @@ def test_historical_half_day_checks_version_us_quotes_independently(book, monkey
     assert inputs.configured_version("US") != us and inputs.configured_version("KRX") == kr
 
 
+def test_first_trade_sources_only_version_the_us_policy(book, monkeypatch):
+    us, kr = (inputs.configured_version(m) for m in ("US", "KRX"))
+    assert inputs.policy("US")[1]["issuer_starts"]
+    monkeypatch.setattr(inputs, "US_ISSUER_STARTS", {})
+    assert inputs.configured_version("US") != us and inputs.configured_version("KRX") == kr
+
+
 def test_optional_comparator_init_failure_does_not_change_price_policy(book, monkeypatch):
     version, spec, comparator = inputs.policy("US")
     assert comparator and spec["comparator"] == comparator.policy_digest

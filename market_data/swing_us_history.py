@@ -11,7 +11,7 @@ from market_data.swing_master import stamp
 VENUES = {"NASDAQ": ("NMS", "NCM", "NGM"), "NYSE": ("NYQ",), "NYSE_ARCA": ("PCX",)}
 HALF_DAY_VOLUME_GAP = .05
 HALF_DAY_CLOSE_GAP = .005
-VERSION = "us_regular_print_dated_open_v2"
+VERSION = "us_regular_print_dated_open_v3"
 
 
 def verified_series(meta, board):

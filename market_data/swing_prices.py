@@ -227,6 +227,19 @@ def _regular_quote(frame, meta, board, quote_at, close):
     frame.attrs["regular_quote"] = {"price": value, "at": quote_at.isoformat(), "daily_close": None}
 
 
+def _encoded_close_boundary(bar, reported):
+    """A missing close can equal a quoted extreme encoded in the chart as a float32 cent."""
+    price = float(reported[2])
+    if not (bar[2] <= bar[0] <= bar[1] and 0 < price < float(np.finfo(np.float32).max)
+            and price == round(price, 2)):
+        return None
+    index = 1 if price > bar[1] else 2 if price < bar[2] else None
+    if (index is not None and reported[index - 1] == price
+            and abs(bar[index] - price) <= HALF_DAY_CLOSE_GAP and bar[index] == float(np.float32(price))):
+        return index
+    return None
+
+
 def _us_regular_print(frame, meta, board, quote_at, session, bar_at, *, missing_close=False):
     """Validate the exchange's regular bar, independently of a broker's changing daily total."""
     opened, closed = session
@@ -246,8 +259,13 @@ def _us_regular_print(frame, meta, board, quote_at, session, bar_at, *, missing_
         return
     # A long chart can have an explicit null in the final close cell even
     # when its independently timestamped regular print is complete.
+    boundary = None
     if missing_close and np.isnan(bar[3]):
         bar[3] = reported[2]
+        boundary = _encoded_close_boundary(bar, reported)
+        if boundary is not None:
+            original = float(bar[boundary])
+            bar[boundary] = bar[3]
     if (not np.isfinite(bar).all() or not np.isfinite(reported).all() or np.any(bar <= 0)
             or not bar[2] <= min(bar[0], bar[3]) <= max(bar[0], bar[3]) <= bar[1]
             or not np.allclose(bar[1:4], reported[:3], rtol=0, atol=HALF_DAY_CLOSE_GAP + 1e-9)
@@ -261,6 +279,10 @@ def _us_regular_print(frame, meta, board, quote_at, session, bar_at, *, missing_
         "close_at": closed.isoformat(), "price": float(reported[2]), "daily_close_missing": missing_close,
         "high": float(reported[0]), "low": float(reported[1]), "volume": int(reported[3]),
     }
+    if boundary is not None:
+        field = FIELDS[boundary]
+        frame.loc[frame.index[-1], field] = bar[boundary]
+        frame.attrs["us_regular_print"]["chart_boundary"] = {"field": field, "original": original}
 
 
 def _yahoo(market, ticker, start, end, board):

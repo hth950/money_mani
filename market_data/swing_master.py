@@ -30,6 +30,32 @@ NASDAQ_FILES = "https://www.nasdaqtrader.com/dynamic/SymDir/"
 KR_TICKER = re.compile(r"[0-9A-Z]{6}")
 US_TICKER = re.compile(r"[A-Z][A-Z0-9]*(?:-[A-Z0-9]+)*")
 
+# The first directory snapshot can already contain a successor issuer.
+# These observations can only shorten the usable history. They do not
+# grant common-stock status, merge issuers or replace a dated directory.
+US_ISSUER_STARTS = {
+    "NYSE:BEP:2154631": {
+        "first_session": "2026-12-24",
+        "verified_at": "2026-12-25T02:02:00.000000+00:00",
+        "source": "https://bep.brookfield.com/business-overview/faqs",
+    },
+    "NYSE:GOLD:1591588": {
+        "first_session": "2025-12-02",
+        "verified_at": "2026-12-25T02:02:00.000000+00:00",
+        "source": "https://ir.gold.com/news-events/press-releases/detail/212/"
+                  "gold-com-to-begin-trading-on-the-new-york-stock-exchange-under-ticker-symbol-gold",
+    },
+}
+
+
+def _issuer_history(record, cutoff):
+    key = ":".join(str(record.get(k) or "") for k in ("board", "ticker", "issuer_id"))
+    proof = US_ISSUER_STARTS.get(key)
+    if not proof or cutoff < proof["verified_at"]:
+        return record
+    return {**record, "history_proof": dict(proof),
+            "history_from": max(record.get("history_from") or "", proof["first_session"])}
+
 
 def utc_now():
     return datetime.now(UTC)
@@ -329,7 +355,7 @@ def _save_master(db, market, boards, warnings, observed):
                 record["history_from"] = schedule.index[pos].date().isoformat()
             elif old.get("history_from"):
                 record["history_from"] = old["history_from"]
-            new[ticker] = record
+            new[ticker] = _issuer_history(record, observed) if market == "US" else record
     expire, insert = [], []
     for ticker in current.keys() | new.keys():
         if ticker in current and current[ticker][1] == new.get(ticker):
@@ -432,7 +458,7 @@ def resolve_instrument(db, market: str, ticker: str, as_of: datetime) -> dict | 
         and record["board"] != {"KS": "KOSPI", "KQ": "KOSDAQ"}[suffix]
     ):
         return None
-    return record
+    return _issuer_history(record, cutoff) if market == "US" else record
 
 
 def continuous_listing(db, market, ticker, instrument_id, board, start, through):
@@ -451,8 +477,13 @@ def continuous_listing(db, market, ticker, instrument_id, board, start, through)
         AND (valid_to IS NULL OR valid_to>?) ORDER BY valid_from""",
         (market, ticker, last, first))
     for since, until, identity, raw in rows:
-        if since > cursor or identity != instrument_id or json.loads(raw).get("board") != board:
+        record = json.loads(raw)
+        if since > cursor or identity != instrument_id or record.get("board") != board:
             return False
+        if market == "US":
+            floor = _issuer_history(record, last).get("history_from")
+            if floor and start.astimezone(ZoneInfo("America/New_York")).date().isoformat() < floor:
+                return False
         if until is None or until > last:
             return True
         cursor = until

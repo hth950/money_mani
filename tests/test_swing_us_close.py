@@ -220,6 +220,60 @@ def test_long_us_chart_only_repairs_an_explicit_null_with_a_matching_regular_quo
         assert fetch(True).attrs["us_regular_print"]["daily_close_missing"]
 
 
+@pytest.mark.parametrize("field,price,encoded", [
+    ("High", 101.99, 101.98999786376953), ("Low", 98.01, 98.01000213623047),
+])
+@pytest.mark.parametrize("next_day", [False, True])
+def test_null_close_at_an_exact_float32_extreme_keeps_original_quote(
+        monkeypatch, field, price, encoded, next_day):
+    days, payload, fetch = feed(monkeypatch, board="NYSE", broker=price, first_label=True)
+    daily = payload["indicators"]["quote"][0]
+    daily["close"][-1] = None
+    daily[field.lower()][-1] = encoded
+    payload["meta"]["regularMarketDay" + field] = payload["meta"]["regularMarketPrice"] = price
+    if next_day:
+        monkeypatch.setattr(prices, "utc_now", lambda: END + timedelta(hours=12))
+    result = fetch()
+    assert len(result) == len(days) and result.Close.iloc[-1] == price
+    assert result.High.iloc[-1] == 102. and result.Low.iloc[-1] == 98.  # KIS is untouched.
+    assert not result["Provider Mismatch"].iloc[-1]
+    proof = result.attrs["us_close_reference"]
+    assert proof["price"] == price and proof[field.lower()] == price
+    assert proof["chart_boundary"] == {"field": field, "original": encoded}
+    assert daily[field.lower()][-1] == encoded and daily["close"][-1] is None
+
+
+@pytest.mark.parametrize("defect", [
+    "nearby", "different_endpoint", "subcent", "broken_open", "bad_volume", "present", "coarse",
+])
+def test_explicit_null_endpoint_repair_does_not_widen_price_or_volume_tolerances(monkeypatch, defect):
+    days, payload, fetch = feed(monkeypatch, board="NYSE", broker=101.99, first_label=True)
+    daily, meta = payload["indicators"]["quote"][0], payload["meta"]
+    daily["close"][-1] = None
+    daily["high"][-1] = 101.98999786376953
+    meta["regularMarketDayHigh"] = meta["regularMarketPrice"] = 101.99
+    if defect == "nearby":
+        daily["high"][-1] -= 1.e-9
+    elif defect == "different_endpoint":
+        meta["regularMarketDayHigh"] += .000001
+    elif defect == "subcent":
+        meta["regularMarketPrice"] = meta["regularMarketDayHigh"] = 101.990001
+    elif defect == "broken_open":
+        daily["low"][-1] = meta["regularMarketDayLow"] = 99.41
+    elif defect == "bad_volume":
+        meta["regularMarketVolume"] += 1
+    elif defect == "present":
+        daily["close"][-1] = 101.99
+    elif defect == "coarse":
+        daily["high"][-1] = 524288.
+        meta["regularMarketPrice"] = meta["regularMarketDayHigh"] = 524288.01
+    assert fetch().index[-1].date().isoformat() == days[-2]
+    rejected = prices._yahoo("US", "TEST", days[0], DAY, "NYSE")
+    assert "us_regular_print" not in rejected.attrs
+    assert rejected.High.iloc[-1] == daily["high"][-1]
+    assert pd.isna(rejected.Close.iloc[-1]) if defect != "present" else rejected.Close.iloc[-1] == 101.99
+
+
 def _add_opening_reference(monkeypatch, payload, *, venue="NASDAQ", ric="TEST.O"):
     row = dict(localDate="20261224", openPrice=99., highPrice=102., lowPrice=98., closePrice=100.,
                accumulatedTradingVolume=10000)

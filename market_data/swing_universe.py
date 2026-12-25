@@ -120,6 +120,10 @@ def _frame_for(market, item, sessions, cutoff, live, *, krx_reports=None, krx_ba
         ).fetchone()
     if row:
         frame = _decode(row[2], row[1], market)
+        if item.get("history_from") or listed_on:
+            # An earlier request may have predated discovery of a listing boundary.
+            dates = frame.index.strftime("%Y-%m-%d")
+            frame = frame.loc[(dates >= start) & (dates <= end)].copy()
         retry = _quality(frame, sessions, index=item["ticker"].startswith("^")) in {
             "latest_completed_bar_missing",
             "invalid_price",
@@ -549,6 +553,11 @@ def prepare(market: str, session_date: str, watchlist: list[str], *, now: dateti
             elif r.get("halted"):
                 item = {**item, "halted": True}
         frame = pd.DataFrame()
+        if (market == "US" and not problem and item.get("instrument_id") and not item["halted"]
+                and item.get("kind") in ("common", "unclassified")
+                and (item.get("history_from") or "") > sessions[-60]):
+            # Even an otherwise eligible issue cannot yet have 60 sessions.
+            problem = "insufficient_price_history"
         if market == "US" and not problem and item.get("kind") == "unclassified":
             deadline = target_open - timedelta(minutes=15)
             item = swing_security.resolve(item, securities.get(t), deadline if live else min(cutoff, deadline),
@@ -627,6 +636,8 @@ def prepare(market: str, session_date: str, watchlist: list[str], *, now: dateti
                             "liquidity_method",
                             "quote_evidence_id",
                             "security_proof",
+                            "history_from",
+                            "history_proof",
                             "turnover_range",
                         )
                     }

@@ -60,6 +60,76 @@ def test_listing_rename_class_reuse_and_dated_resolution():
     assert get("BRK-B", 3)["history_from"] == "2026-01-05"
 
 
+@pytest.mark.parametrize("ticker,cik,first", [
+    ("BEP", "2154631", "2026-12-24"), ("GOLD", "1591588", "2025-12-02"),
+])
+def test_first_snapshot_successor_respects_observation_time_and_prior_reuse(ticker, cik, first):
+    db = sqlite3.connect(":memory:")
+    universe.ensure_schema(db)
+    proof = master.US_ISSUER_STARTS[f"NYSE:{ticker}:{cik}"]
+    seen = datetime.fromisoformat(proof["verified_at"])
+    previous = datetime.fromisoformat(first + "T13:30Z") - timedelta(days=1)
+    row = {**_issuer(ticker, cik, board="NYSE"), "kind": "unclassified"}
+    boards = {"NYSE": [row], "NASDAQ": []}
+    master._save_master(db, "US", boards, [], master.stamp(previous))
+    before = master.resolve_instrument(db, "US", ticker, seen - timedelta(microseconds=1))
+    after = master.resolve_instrument(db, "US", ticker, seen)
+    assert "history_from" not in before and "history_proof" not in before
+    assert after["history_from"] == first and after["history_proof"] == proof
+    assert before["kind"] == after["kind"] == "unclassified"
+    assert before["instrument_id"] == after["instrument_id"]
+    assert not master.continuous_listing(db, "US", ticker, after["instrument_id"], "NYSE", previous, seen)
+    opened = datetime.fromisoformat(first + "T14:30Z")
+    assert master.continuous_listing(db, "US", ticker, after["instrument_id"], "NYSE", opened, seen)
+    master._save_master(db, "US", boards, [], master.stamp(seen))
+    stored = json.loads(db.execute("SELECT details FROM swing_listing_history WHERE valid_to IS NULL").fetchone()[0])
+    assert stored["history_proof"] == proof and stored["history_from"] == first
+    assert "history_from" not in master.resolve_instrument(db, "US", ticker, previous)
+    for mismatch in ({"issuer_id": "999"}, {"ticker": ticker + "-B"}, {"board": "NASDAQ"}, {"issuer_id": None}):
+        assert "history_from" not in master._issuer_history({**row, **mismatch}, master.stamp(seen))
+    later = {**row, "history_from": "2027-01-04"}
+    assert master._issuer_history(later, master.stamp(seen))["history_from"] == "2027-01-04"
+
+
+def test_successor_cannot_borrow_prices_from_the_previous_business(monkeypatch, tmp_path):
+    monkeypatch.setattr(connection, "DB_PATH", tmp_path / "dates.db")
+    now = datetime.fromisoformat("2026-12-25T04:00Z")
+    monkeypatch.setattr(universe, "utc_now", lambda: now)
+    row = {**_issuer("BEP", "2154631", board="NYSE"), "kind": "unclassified"}
+    with connection.get_db() as db:
+        universe.ensure_schema(db)
+        master._save_master(db, "US", {"NYSE": [row], "NASDAQ": []}, [], master.stamp(now))
+        issue = master.resolve_instrument(db, "US", "BEP", now)
+        sessions = universe.exchange_schedule("US").loc[:"2026-12-24"].tail(80).index
+        candles = pd.DataFrame(dict(Open=32., High=35., Low=32., Close=34., Volume=1.e6,
+                                    Amount=33.e6, **{"Stock Splits": 0.}), index=sessions)
+        candles.index.name = "Date"
+        db.execute("""INSERT INTO swing_quote_evidence
+            (market,instrument_id,ticker,start_session,end_session,observed_at,attributes,bars_zlib)
+            VALUES('US',?,'BEP',?,'2026-12-24',?,'{}',?)""",
+            (issue["instrument_id"], str(sessions[0].date()), master.stamp(now), universe._encode(candles)))
+    days = sessions.strftime("%Y-%m-%d").tolist()
+    cached = universe._frame_for("US", issue, days, now, False)
+    assert cached.index.strftime("%Y-%m-%d").tolist() == ["2026-12-24"]
+    assert universe._quality(cached, days) == "insufficient_price_history"
+    for n in (59, 60):
+        sample = universe._frame_for("US", {**issue, "history_from": days[-n]}, days, now, False)
+        assert len(sample) == n
+        assert universe._quality(sample, days) == ("insufficient_price_history" if n == 59 else None)
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("An issuer with one trading day cannot yet qualify")
+
+    monkeypatch.setattr(universe, "fetch_ranks", lambda *args: ({}, [], {}))
+    monkeypatch.setattr(universe.swing_security, "_fetch", unexpected)
+    monkeypatch.setattr(universe, "fetch_history", unexpected)
+    data = universe.prepare("US", "2026-12-28", ["BEP"], now=now)
+    member, = data["members"]
+    assert member["reason"] == "insufficient_price_history" and not member["eligible"]
+    assert member["history_from"] == "2026-12-24" and member["kind"] == "unclassified"
+    assert member["liquidity"] is None and member["quote_evidence_id"] is None
+
+
 def test_krx_master_uses_bytes_isin_and_alphanumeric_ticker():
     def raw(ticker, isin, name, *, group=b"ST", halt=b"N", preferred=b"0", spac=b"N"):
         detail = bytearray(b" " * 227)
