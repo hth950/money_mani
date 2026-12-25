@@ -15,8 +15,10 @@ import pandas as pd
 import requests
 
 from market_data import swing_krx_history as kr_history
+from market_data import swing_us_history as us_history
 from market_data.kis_data_client import KisDataClient
 from market_data.swing_master import get, stamp, symbol, utc_now
+from market_data.swing_us_history import HALF_DAY_CLOSE_GAP, HALF_DAY_VOLUME_GAP
 from utils.config_loader import get_env
 
 log = logging.getLogger(__name__)
@@ -29,9 +31,7 @@ _next_kis = 0.0
 _kis_failed_until = 0.0
 KIS_COOLDOWN_SECONDS = 60
 KRX_CLOSE_BASIS = "krx_regular_close_v2:" + kr_history.VERSION
-US_CLOSE_BASIS = "us_half_day_open_close_volume_v1"
-HALF_DAY_VOLUME_GAP = .05
-HALF_DAY_CLOSE_GAP = .005
+US_CLOSE_BASIS = us_history.VERSION
 
 
 def transport_failure(exc):
@@ -227,13 +227,10 @@ def _regular_quote(frame, meta, board, quote_at, close):
     frame.attrs["regular_quote"] = {"price": value, "at": quote_at.isoformat(), "daily_close": None}
 
 
-def _us_regular_print(frame, meta, board, quote_at, session, bar_at):
+def _us_regular_print(frame, meta, board, quote_at, session, bar_at, *, missing_close=False):
     """Validate the exchange's regular bar, independently of a broker's changing daily total."""
     opened, closed = session
-    venues = {"NASDAQ": ("NMS", "NCM", "NGM"), "NYSE": ("NYQ",), "NYSE_ARCA": ("PCX",)}
-    if (meta.get("exchangeName") not in venues.get(board, ()) or meta.get("currency") != "USD"
-            or meta.get("instrumentType") != ("ETF" if board == "NYSE_ARCA" else "EQUITY")
-            or meta.get("dataGranularity") != "1d" or bar_at not in (opened.timestamp(), quote_at.timestamp())
+    if (not us_history.verified_series(meta, board) or bar_at not in (opened.timestamp(), quote_at.timestamp())
             or not closed - timedelta(minutes=1) <= quote_at <= closed + timedelta(minutes=5)):
         return
     try:
@@ -244,16 +241,25 @@ def _us_regular_print(frame, meta, board, quote_at, session, bar_at):
         reported = np.array([_numeric(meta[k]) for k in (
             "regularMarketDayHigh", "regularMarketDayLow", "regularMarketPrice", "regularMarketVolume"
         )])
-        bar = last[FIELDS].to_numpy(dtype=float)
+        bar = last[FIELDS].to_numpy(dtype=float, copy=True)
     except (KeyError, TypeError, ValueError, OverflowError):
         return
+    # A long chart can have an explicit null in the final close cell even
+    # when its independently timestamped regular print is complete.
+    if missing_close and np.isnan(bar[3]):
+        bar[3] = reported[2]
     if (not np.isfinite(bar).all() or not np.isfinite(reported).all() or np.any(bar <= 0)
             or not bar[2] <= min(bar[0], bar[3]) <= max(bar[0], bar[3]) <= bar[1]
-            or not np.allclose(bar[1:4], reported[:3], rtol=0, atol=.005) or bar[4] != reported[3]):
+            or not np.allclose(bar[1:4], reported[:3], rtol=0, atol=HALF_DAY_CLOSE_GAP + 1e-9)
+            or not bar[4].is_integer() or bar[4] != reported[3]):
         return
+    if missing_close:
+        frame.loc[frame.index[-1], "Close"] = bar[3]
+        frame.attrs["last_close_source"] = "yahoo_us_regular_close"
     frame.attrs["us_regular_print"] = {
         "session": frame.index[-1].date().isoformat(), "at": quote_at.isoformat(),
-        "close_at": closed.isoformat(), "price": float(reported[2]),
+        "close_at": closed.isoformat(), "price": float(reported[2]), "daily_close_missing": missing_close,
+        "high": float(reported[0]), "low": float(reported[1]), "volume": int(reported[3]),
     }
 
 
@@ -327,9 +333,12 @@ def _yahoo(market, ticker, start, end, board):
         elif market == "KRX" and not ticker.startswith("^"):
             _regular_quote(frame, payload["meta"], board, quote_at, session[1])
         elif market == "US" and not ticker.startswith("^"):
-            _us_regular_print(frame, payload["meta"], board, quote_at, session, payload["timestamp"][-1])
+            _us_regular_print(frame, payload["meta"], board, quote_at, session, payload["timestamp"][-1],
+                              missing_close=quote["close"][-1] is None)
         if not pd.isna(quote_at):
             frame.attrs["last_regular_quote_at"] = quote_at.isoformat()
+    if market == "US" and us_history.verified_series(payload["meta"], board):
+        frame.attrs["verified_us_venue"] = board
     frame.attrs.update(
         source="yahoo_chart",
         price_basis="as_traded",
@@ -352,8 +361,7 @@ def _verify_last_close(frame, market, ticker, board):
     if market == "US":
         if board not in ("NASDAQ", "NYSE") or pd.notna(frame.Close.iloc[-1]):
             return
-        parts = ticker.split("-")
-        ric = parts[0] + "".join(p.lower() for p in parts[1:]) + (".O" if board == "NASDAQ" else "")
+        ric = us_history.chart_code(ticker, board)
         payload = get(
             f"https://api.stock.naver.com/stock/{ric}/price", params={"page": 1, "pageSize": 5}
         ).json()
@@ -575,8 +583,10 @@ def fetch_history(
     kis = _safe(_kis_history, market, ticker, start, end, board, *args)
     yahoo = _safe(_yahoo, market, ticker, start, end, board)
     result = _combine(market, ticker, start, end, board, kis, yahoo, mark_day=day if holding_mark else None)
-    if market == "US" and not is_index and end >= day:
-        return _us_same_day(result, yahoo, day, holding_mark)
+    if market == "US" and not is_index:
+        result.attrs["us_close_basis"] = US_CLOSE_BASIS
+        if end >= day:
+            return _us_same_day(result, yahoo, day, holding_mark)
     return result
 
 
@@ -622,7 +632,7 @@ def _us_half_day(day):
     return us_half_day_publication(day) is not None
 
 
-def us_half_day_mismatches(days, raw, reference, *, mark_day=None):
+def us_half_day_mismatches(days, raw, reference, *, mark_day=None, verify_open=None):
     """Check date-aligned KIS and Yahoo OHLCV even after the NY date changes."""
     mismatches = np.zeros(len(days), dtype=bool)
     positions = [i for i, day in enumerate(days) if day != mark_day and _us_half_day(day)]
@@ -641,9 +651,15 @@ def us_half_day_mismatches(days, raw, reference, *, mark_day=None):
         valid &= bars[:, 2] <= np.minimum(bars[:, 0], bars[:, 3])
         valid &= bars[:, 1] >= np.maximum(bars[:, 0], bars[:, 3])
         valid &= np.isclose(bars[:, 4], bars[:, 4].round(), rtol=0, atol=1e-6)
-    valid &= (abs(left[:, [0, 3]] - prices) <= HALF_DAY_CLOSE_GAP + 1e-9).all(axis=1)
+    valid &= abs(left[:, 3] - prices[:, 1]) <= HALF_DAY_CLOSE_GAP + 1e-9
     valid &= abs(left[:, 4] - right[:, 4]) <= HALF_DAY_VOLUME_GAP * right[:, 4]
-    mismatches[positions] = ~valid
+    open_ok = abs(left[:, 0] - prices[:, 0]) <= HALF_DAY_CLOSE_GAP + 1e-9
+    if verify_open:
+        # An extra source can only corroborate the opening price. Even a
+        # small share-count disagreement disables this exception.
+        for j in np.flatnonzero(valid & ~open_ok & (left[:, 4] == right[:, 4])):
+            open_ok[j] = verify_open(positions[j], left[j], right[j])
+    mismatches[positions] = ~(valid & open_ok)
     return mismatches
 
 
@@ -679,9 +695,26 @@ def _combine(market, ticker, start, end, board, kis, yahoo, *, mark_day=None):
             axis=1
         )
         if market == "US" and not ticker.startswith("^"):
+            if yahoo.attrs.get("us_regular_print"):
+                kis.attrs["us_close_reference"] = dict(yahoo.attrs["us_regular_print"])
+
+            def verify_open(i, raw, reference):
+                when = together[i]
+                if (board not in ("NASDAQ", "NYSE") or yahoo.attrs.get("verified_us_venue") != board
+                        or diff.loc[when] or yahoo.loc[when, "Stock Splits"] != 0):
+                    return False
+                day = when.date().isoformat()
+                try:
+                    proof = us_history.corroborate(ticker, board, day, raw, fetch=get, clock=utc_now)
+                except (*_PROVIDER_ERRORS, OverflowError):
+                    return False
+                proof.update(yahoo_open=float(reference[0]), kis_open=float(raw[0]))
+                kis.attrs.setdefault("us_open_checks", {})[day] = proof
+                return True
+
             diff |= us_half_day_mismatches(
                 together.strftime("%Y-%m-%d"), kis.loc[together, FIELDS].to_numpy(dtype=float),
-                yahoo.loc[together, FIELDS].to_numpy(dtype=float), mark_day=mark_day,
+                yahoo.loc[together, FIELDS].to_numpy(dtype=float), mark_day=mark_day, verify_open=verify_open,
             )
         kis["Provider Mismatch"] = diff.reindex(kis.index)
         if kis.attrs.get("last_close_error"):

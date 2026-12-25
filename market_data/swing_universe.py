@@ -25,6 +25,7 @@ from market_data.swing_prices import (
     BENCH,
     FIELDS,
     KRX_CLOSE_BASIS,
+    US_CLOSE_BASIS,
     KrxHistoryRequests,
     ZONES,
     fetch_history,
@@ -127,9 +128,10 @@ def _frame_for(market, item, sessions, cutoff, live, *, krx_reports=None, krx_ba
             "corporate_action_status_unknown",
             "missing_or_unexpected_sessions",
         }
-        obsolete = (live and market == "KRX" and not item["ticker"].startswith("^")
+        basis = KRX_CLOSE_BASIS if market == "KRX" else US_CLOSE_BASIS
+        obsolete = (live and not item["ticker"].startswith("^")
                     and frame.attrs.get("source") in ("kis_daily_raw", "yahoo_chart")
-                    and frame.attrs.get("krx_close_basis") != KRX_CLOSE_BASIS)
+                    and frame.attrs.get(f"{market.lower()}_close_basis") != basis)
         if live and market == "KRX" and krx_reports is not None and len(frame) >= 60:
             retry |= "Amount" not in frame or not frame.Amount.tail(20).gt(0).all()
         if not obsolete and (not retry or not live or cutoff - datetime.fromisoformat(row[3]) < timedelta(minutes=10)):

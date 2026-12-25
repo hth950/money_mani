@@ -176,3 +176,156 @@ def test_replaying_provisional_quotes_after_midnight_does_not_confirm_them(monke
     assert labels.History(fetch()).rows[DAY][2] == "halt_stale_or_provider_mismatch"
     payload["indicators"]["quote"][0]["volume"][-1] = 7585.
     assert labels.History(fetch()).prices(labels.Plan(tuple(days[-5:]), "", ""))[0] == (99., 99.87)
+
+
+@pytest.mark.parametrize("defect", [None, "period", "range", "high", "volume", "fractional", "clock", "foreign",
+                                    "identity", "early", "present", "nonfinite", "absent_price"])
+def test_long_us_chart_only_repairs_an_explicit_null_with_a_matching_regular_quote(monkeypatch, defect):
+    days, payload, fetch = feed(monkeypatch, broker=100., first_label=True)
+    quote = payload["indicators"]["quote"][0]
+    meta = payload["meta"]
+    quote["close"][-1] = None
+    if defect == "period":
+        meta["currentTradingPeriod"]["regular"]["end"] += 10800
+    elif defect == "range":
+        meta["regularMarketPrice"] = 102.01
+    elif defect == "high":
+        meta["regularMarketDayHigh"] += .01
+    elif defect == "volume":
+        meta["regularMarketVolume"] += 1
+    elif defect == "fractional":
+        quote["volume"][-1] = meta["regularMarketVolume"] = 10000.5
+    elif defect == "clock":
+        meta["regularMarketTime"] += 301
+    elif defect == "foreign":
+        meta["currency"] = "CAD"
+    elif defect == "identity":
+        meta["exchangeName"] = "NYQ"
+    elif defect == "early":
+        monkeypatch.setattr(prices, "utc_now", lambda: CLOSE - timedelta(seconds=1))
+    elif defect == "present":
+        quote["close"][-1] = 100.009
+    elif defect == "nonfinite":
+        quote["close"][-1] = float("nan")
+    elif defect == "absent_price":
+        del meta["regularMarketPrice"]
+    frame = fetch()
+    if defect:
+        assert frame.index[-1].date().isoformat() == days[-2]
+        assert "us_close_reference" not in frame.attrs
+    else:
+        assert frame.Close.iloc[-1] == 100.
+        assert frame.attrs["us_close_reference"]["daily_close_missing"]
+        assert labels.History(frame).rows[DAY] == (99., 100., None)
+        assert fetch(True).attrs["us_regular_print"]["daily_close_missing"]
+
+
+def _add_opening_reference(monkeypatch, payload, *, venue="NASDAQ", ric="TEST.O"):
+    row = dict(localDate="20261224", openPrice=99., highPrice=102., lowPrice=98., closePrice=100.,
+               accumulatedTradingVolume=10000)
+    chart = dict(code=ric, stockExchangeType=venue, infoType="item", hasVolume=True,
+                 periodType="dayCandle", priceInfos=[row])
+    daily = payload["indicators"]["quote"][0]
+    daily["close"][-1] = None
+    daily["open"][-1] = 99.09
+    calls = []
+
+    def retrieve(url, **kwargs):
+        if "finance.yahoo.com" in url:
+            return SimpleNamespace(json=lambda: {"chart": {"result": [payload]}})
+        assert "api.stock.naver.com/chart/foreign/item/" in url and kwargs["params"] == {"periodType": "dayCandle"}
+        calls.append(url.split("/")[-1])
+        return SimpleNamespace(json=lambda: {} if ric.endswith(".K") and calls[-1] == "TEST" else chart)
+
+    monkeypatch.setattr(prices, "get", retrieve)
+    return daily, chart, row, calls
+
+
+@pytest.mark.parametrize("venue,ric,expected", [("NASDAQ", "TEST.O", ["TEST.O"]),
+                                               ("NYSE", "TEST.K", ["TEST", "TEST.K"])])
+def test_date_only_chart_can_confirm_the_broker_open_and_preserves_each_observation(monkeypatch, venue, ric, expected):
+    days, payload, fetch = feed(monkeypatch, board=venue, broker=100.)
+    _, _, _, calls = _add_opening_reference(monkeypatch, payload, venue=venue, ric=ric)
+    f = fetch()
+    assert calls == expected and f.attrs["us_close_reference"]["daily_close_missing"]
+    assert f.attrs["us_close_basis"] == prices.US_CLOSE_BASIS
+    assert f.attrs["us_close_reference"]["volume"] == 10000
+    proof = f.attrs["us_open_checks"][DAY]
+    assert proof["code"] == ric and proof["ohlc"] == [99., 102., 98., 100.] and proof["volume"] == 10000
+    assert proof["yahoo_open"] == 99.09 and proof["kis_open"] == 99.
+    assert datetime.fromisoformat(proof["observed_at"]) == END
+    assert labels.History(f).prices(labels.Plan(tuple(days[-5:]), "", ""))[0] == (99., 100.)
+    assert labels.History(f).rows[DAY] == (99., 100., None)
+    monkeypatch.setattr(prices, "utc_now", lambda: datetime.fromisoformat("2026-12-25T05:10Z"))
+    assert labels.History(fetch()).rows[DAY] == (99., 100., None)
+
+
+@pytest.mark.parametrize("fault", ["ticker", "exchange", "kind", "interval", "date", "ambiguous", "missing",
+                                   "open", "close", "high", "low", "quantity", "fraction", "nonfinite",
+                                   "bad_type", "no_volume", "bad_payload"])
+def test_dated_opening_reference_rejects_wrong_or_inconsistent_rows(monkeypatch, fault):
+    days, payload, fetch = feed(monkeypatch, broker=100.)
+    _, chart, row, calls = _add_opening_reference(monkeypatch, payload)
+    header = {"ticker": ("code", "ALIEN.O"), "exchange": ("stockExchangeType", "NYSE"),
+              "kind": ("infoType", "index"), "interval": ("periodType", "minuteCandle"),
+              "no_volume": ("hasVolume", False), "bad_payload": ("priceInfos", {})}
+    if fault in header:
+        k, v = header[fault]
+        chart[k] = v
+    elif fault == "ambiguous":
+        chart["priceInfos"].append(row.copy())
+    elif fault == "missing":
+        del row["openPrice"]
+    else:
+        k, v = {"date": ("localDate", "20261223"), "open": ("openPrice", 99.09),
+                "close": ("closePrice", 100.01), "high": ("highPrice", 102.01), "low": ("lowPrice", 98.01),
+                "quantity": ("accumulatedTradingVolume", 9000), "fraction": ("accumulatedTradingVolume", 9999.7),
+                "nonfinite": ("openPrice", float("inf")), "bad_type": ("openPrice", True)}[fault]
+        row[k] = v
+    f = fetch()
+    assert calls == ["TEST.O"] and "us_open_checks" not in f.attrs
+    assert f.index[-1].date().isoformat() == days[-2]
+
+
+@pytest.mark.parametrize("defect", ["agree", "split", "broker_volume", "broker_close", "wide", "hold"])
+def test_a_dated_open_never_overrides_core_disagreements_or_supplies_a_holding_mark(monkeypatch, defect):
+    _, payload, fetch = feed(monkeypatch, broker=99.90 if defect == "broker_close" else 100.,
+                             broker_volume=9999. if defect == "broker_volume" else 10000.)
+    quote, _, _, calls = _add_opening_reference(monkeypatch, payload)
+    if defect == "agree":
+        quote["open"][-1] = 99.
+    elif defect == "wide":
+        quote["open"][-1] = 100.75
+    elif defect == "split":
+        payload["events"] = {"splits": {"s": {"date": int(OPEN.timestamp()), "numerator": 1, "denominator": 1}}}
+    f = fetch(defect == "hold")
+    assert not calls and "us_open_checks" not in f.attrs
+    assert (f.index[-1].date().isoformat() == DAY) == (defect in ("agree", "hold"))
+
+
+def test_current_us_chart_checks_refresh_only_the_live_cache(tmp_path, monkeypatch):
+    from market_data import swing_universe as universe
+    from web.db import connection
+
+    monkeypatch.setattr(connection, "DB_PATH", tmp_path / "chart-test.db")
+    connection.init_db()
+    with connection.get_db() as db:
+        universe.ensure_schema(db)
+    days, payload, _ = feed(monkeypatch, broker=100.)
+    _add_opening_reference(monkeypatch, payload)
+    clock = [END]
+    monkeypatch.setattr(universe, "utc_now", lambda: clock[0])
+    item = dict(ticker="TEST", board="NASDAQ", instrument_id="US:TEST")
+    with monkeypatch.context() as old:
+        old.setattr(prices, "US_CLOSE_BASIS", "prior_version")
+        first = universe._frame_for("US", item, days, END, True)
+    clock[0] += timedelta(seconds=15)
+    second = universe._frame_for("US", item, days, clock[0], True)
+    assert first.attrs["evidence_id"] != second.attrs["evidence_id"]
+    monkeypatch.setattr(universe, "fetch_history", lambda *a, **kw: pytest.fail("unexpected network"))
+    saved = universe._frame_for("US", item, days, END, False)
+    assert saved.attrs["us_close_basis"] == "prior_version"
+    latest = universe._frame_for("US", item, days, clock[0], True)
+    assert latest.attrs["evidence_id"] == second.attrs["evidence_id"]
+    assert latest.attrs["us_open_checks"][DAY]["code"] == "TEST.O"
+    assert latest.attrs["us_close_reference"]["daily_close_missing"] is True
