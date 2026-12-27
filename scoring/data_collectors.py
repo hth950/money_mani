@@ -390,7 +390,7 @@ class FundamentalCollector:
         except Exception as e:
             dart_status = "error"
             dart_reason = f"dart_fetcher_failed:{type(e).__name__}"
-            logger.warning(f"DART fundamental fallback failed for {ticker}: {e}")
+            logger.warning("DART fundamental fallback failed for %s: %s", ticker, type(e).__name__)
 
         attempts.append({
             "source": "dart",

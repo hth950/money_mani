@@ -103,7 +103,7 @@ class DARTFundamentalFetcher:
     def _get(self, endpoint: str, params: dict) -> dict:
         """DART API GET 요청. 호출 카운터 증가."""
         _increment_dart_counter()
-        params["crtfc_key"] = self._api_key
+        params = {**params, "crtfc_key": self._api_key}
         url = f"{self.BASE_URL}/{endpoint}"
         try:
             resp = requests.get(url, params=params, timeout=15)
@@ -112,7 +112,8 @@ class DARTFundamentalFetcher:
         except Exception as e:
             self.last_status = "error"
             self.last_error = f"api_request_failed:{endpoint}:{type(e).__name__}"
-            logger.warning(f"DART API error ({endpoint}): {e}")
+            # Request exceptions can contain the full URL, including the key.
+            logger.warning("DART API error (%s): %s", endpoint, type(e).__name__)
             return {}
 
     def get_corp_code_map(self) -> dict[str, str]:
@@ -152,7 +153,7 @@ class DARTFundamentalFetcher:
         except Exception as e:
             self.last_status = "error"
             self.last_error = f"corp_code_download_failed:{type(e).__name__}"
-            logger.error(f"Failed to download DART corp codes: {e}")
+            logger.error("Failed to download DART corp codes: %s", type(e).__name__)
             return {}
 
     def get_financial_data(self, ticker: str, bsns_year: str = None) -> dict:

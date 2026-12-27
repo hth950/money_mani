@@ -34,6 +34,29 @@ def clear_fundamental_caches():
     krx_fetcher._ticker_name_failures.clear()
 
 
+@pytest.mark.parametrize("endpoint", ["fnlttSinglAcntAll.json", "corpCode.xml"])
+def test_dart_request_failures_keep_keys_out_of_logs_and_callers(monkeypatch, caplog, endpoint):
+    from scoring import dart_fundamental as dart
+
+    key = "dummy-registration-for-logs"
+    params = {"bsns_year": "2025"}
+    client = DARTFundamentalFetcher(api_key=key)
+    monkeypatch.setattr(dart, "_corp_code_cache", None)
+    monkeypatch.setattr(dart, "_increment_dart_counter", lambda: 1)
+    called = []
+
+    def failed(url, *, params, timeout):
+        called.append((url.rsplit("/", 1)[-1], params.get("crtfc_key") == key))
+        raise dart.requests.HTTPError(f"503 Service Unavailable for url: {url}?crtfc_key={key}")
+
+    monkeypatch.setattr(dart.requests, "get", failed)
+    reply = client.get_corp_code_map() if endpoint == "corpCode.xml" else client._get(endpoint, params)
+    assert called == [(endpoint, True)] and reply == {} and client.last_status == "error"
+    assert "HTTPError" in client.last_error and "HTTPError" in caplog.text
+    assert key not in caplog.text and key not in client.last_error and "crtfc_key=" not in caplog.text
+    assert params == {"bsns_year": "2025"}
+
+
 def _frame(values: dict, *, source: str = "yfinance") -> pd.DataFrame:
     frame = pd.DataFrame([values])
     frame.attrs.update({"source": source, "status": "available"})
