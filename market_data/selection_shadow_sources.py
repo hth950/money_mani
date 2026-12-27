@@ -197,15 +197,23 @@ def _annual_sec_margin(facts: dict, accession: str, period_end: str) -> dict | N
     return None
 
 
-def _dart_annual_roe(rows: list[dict], accession: str) -> dict | None:
+def _dart_annual_roe(rows: list[dict], accession: str, *, verify_statements: bool = False) -> dict | None:
     tags = {
         "equity": ("ifrs-full_Equity", "ifrs_Equity"),
         "income": ("ifrs-full_ProfitLoss", "ifrs_ProfitLoss", "dart_NetIncome"),
     }
     amounts = {}
     for metric, aliases in tags.items():
+        if verify_statements:
+            statements = ("BS",) if metric == "equity" else ("IS", "CIS")
+            candidates = [r for r in rows if r.get("rcept_no") == accession
+                          and r.get("account_id") in aliases and r.get("sj_div") in statements]
+            if len({(number(r.get("thstrm_amount")), r.get("currency")) for r in candidates}) != 1:
+                return None
+        else:
+            candidates = rows
         for alias in aliases:
-            item = next((item for item in rows if item.get("account_id") == alias
+            item = next((item for item in candidates if item.get("account_id") == alias
                          and item.get("rcept_no") == accession), None)
             if item is not None:
                 value = number(item.get("thstrm_amount"))
@@ -220,6 +228,39 @@ def _dart_annual_roe(rows: list[dict], accession: str) -> dict | None:
         return None
     return {"value": income / equity, "currency": equity_currency, "numerator": income,
             "denominator": equity, "line_items": [income_tag, equity_tag]}
+
+
+def _dart_original_receipt(search: dict, ticker: str, corp: str, latest: tuple[str, str, str, str],
+                           start: date) -> tuple[str, str] | None:
+    """Link one attachment-only amendment to its unique, unwithdrawn annual report."""
+    rows = search.get("list", [])
+    if (search.get("status") != "000" or str(search.get("page_no")) != "1"
+            or str(search.get("total_page")) != "1" or str(search.get("total_count")) != str(len(rows))):
+        return None
+    year, month, filed, accession = latest
+    period = f"({year}.{month})"
+    history = []
+    for row in rows:
+        title = row.get("report_nm") or ""
+        if not re.search(r"\(\d{4}\.\d{2}\)$", title):
+            return None
+        if not title.endswith(period):
+            continue
+        receipt, stamp = row.get("rcept_no") or "", row.get("rcept_dt") or ""
+        flags = row.get("rm") or ""
+        if (row.get("corp_code") != corp or row.get("stock_code") != ticker or "철" in flags
+                or not re.fullmatch(r"[0-9]{14}", receipt) or receipt[:8] != stamp
+                or not start.strftime("%Y%m%d") <= stamp <= filed):
+            return None
+        history.append((stamp, receipt, title, flags))
+    if len(history) != 2:
+        return None
+    original, correction = sorted(history)
+    if (original[1] == accession or correction[:2] != (filed, accession)
+            or original[2] != f"사업보고서 {period}" or correction[2] != "[첨부정정]" + original[2]
+            or "정" not in original[3] or "정" in correction[3]):
+        return None
+    return original[:2]
 
 
 class ShadowSources:
@@ -461,27 +502,49 @@ class ShadowSources:
         start = end - timedelta(days=550)
         response = self.http.get(DART_SEARCH, params={"crtfc_key": key, "corp_code": corp,
             "bgn_de": start.strftime("%Y%m%d"), "end_de": end.strftime("%Y%m%d"),
-            "pblntf_detail_ty": "A001", "page_count": 100,
+            "pblntf_detail_ty": "A001", "page_count": 100, "last_reprt_at": "N",
         }, timeout=8)
         response.raise_for_status()
+        search = response.json()
+        if search.get("status") != "000":
+            return None, "annual_dart_filing_unavailable"
         reports = []
-        for row in response.json().get("list", []):
+        for row in search.get("list", []):
             period = re.search(r"\((\d{4})\.(\d{2})\)", row.get("report_nm", ""))
             accession, filed = row.get("rcept_no"), row.get("rcept_dt")
             if period and accession and start.strftime("%Y%m%d") <= (filed or "") <= end.strftime("%Y%m%d"):
                 reports.append((period[1], period[2], filed, accession))
         if not reports:
             return None, "annual_dart_filing_unavailable"
-        fiscal_year, month, filed, accession = max(reports)
+        latest = max(reports)
+        fiscal_year, month, filed, accession = latest
         for standard in ("CFS", "OFS"):
             response = self.http.get(DART_ACCOUNTS, params={"crtfc_key": key, "corp_code": corp,
                 "bsns_year": fiscal_year, "reprt_code": "11011", "fs_div": standard,
             }, timeout=8)
             response.raise_for_status()
-            amounts = _dart_annual_roe(response.json().get("list", []), accession)
+            accounts = response.json()
+            if accounts.get("status") != "000":
+                continue
+            rows = accounts.get("list", [])
+            amounts = _dart_annual_roe(rows, accession)
+            evidence = {}
+            if amounts is None and standard == "CFS" and rows:
+                # DART may keep every XBRL row on the original receipt after an attachment edit.
+                original = _dart_original_receipt(search, ticker, corp, latest, start)
+                if original and all(r.get("rcept_no") == original[1] and r.get("corp_code") == corp
+                                    and r.get("bsns_year") == fiscal_year and r.get("reprt_code") == "11011"
+                                    for r in rows):
+                    amounts = _dart_annual_roe(rows, original[1], verify_statements=True)
+                    if amounts is not None:
+                        evidence["attachment_correction"] = {
+                            "accession": accession,
+                            "receipt_date": datetime.strptime(filed, "%Y%m%d").date().isoformat(),
+                        }
+                        filed, accession = original
             if amounts is not None:
                 filed_date = datetime.strptime(filed, "%Y%m%d").date()
-                return {**amounts, "accession": accession, "receipt_date": filed_date.isoformat(),
+                return {**amounts, **evidence, "accession": accession, "receipt_date": filed_date.isoformat(),
                         "period_end": f"{fiscal_year}-{month}", "available_at": None,
                         "availability_precision": "receipt_date", "age_days": (end - filed_date).days,
                         "statement_scope": standard, "basis": "annual_profit_loss_over_year_end_equity"}, None

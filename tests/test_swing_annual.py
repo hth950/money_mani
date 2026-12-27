@@ -134,3 +134,98 @@ def test_wrong_issuer_or_unzoned_acceptance_never_qualifies(monkeypatch, sources
     assert _compare(sources)["reason"] == "sec_issuer_mismatch"
     sources.sec_submissions["ABC"][1]["acceptanceDateTime"] = ["2026-01-02T10:00:00"]
     assert _compare(sources)["reason"] == "no_annual_filing_as_of_observation"
+
+
+@pytest.fixture
+def dart_annual(sources, monkeypatch):
+    from market_data import selection_shadow_sources as provider
+
+    monkeypatch.setattr(provider, "get_env", lambda _: "fixture")
+    sources.dart_corps = {"000001": "00000001"}
+    original = {"corp_code": "00000001", "stock_code": "000001", "report_nm": "사업보고서 (2025.12)",
+                "rcept_no": "20260316000111", "rcept_dt": "20260316", "rm": "정연"}
+    latest = {**original, "report_nm": "[첨부정정]사업보고서 (2025.12)",
+              "rcept_no": "20260319000222", "rcept_dt": "20260319", "rm": "연"}
+    filings = {"status": "000", "page_no": 1, "total_page": 1, "total_count": 2, "list": [latest, original]}
+    common = {"rcept_no": original["rcept_no"], "corp_code": "00000001", "bsns_year": "2025",
+              "reprt_code": "11011", "currency": "KRW"}
+    accounts = {"status": "000", "list": [
+        {**common, "sj_div": "BS", "account_id": "ifrs-full_Equity", "thstrm_amount": "100"},
+        {**common, "sj_div": "CIS", "account_id": "ifrs-full_ProfitLoss", "thstrm_amount": "21"},
+    ]}
+
+    class Response:
+        def __init__(self, data):
+            self.json = lambda: data
+
+        def raise_for_status(self):
+            pass
+
+    def get(url, *, params, timeout):
+        if url == provider.DART_SEARCH:
+            assert params.get("last_reprt_at", "N") == "N"
+            return Response(filings)
+        assert url == provider.DART_ACCOUNTS and params["bsns_year"] == "2025"
+        return Response(accounts if params["fs_div"] == "CFS" else {"status": "013"})
+
+    monkeypatch.setattr(sources.http, "get", get)
+    return filings, accounts, lambda: sources._dart_financial("000001", now())
+
+
+@pytest.mark.parametrize("same_day", [False, True])
+def test_dart_attachment_keeps_statement_receipt_and_correction_separate(dart_annual, same_day):
+    filings, _, fetch = dart_annual
+    latest, original = filings["list"]
+    if same_day:
+        latest.update(rcept_no="20260316000222", rcept_dt="20260316")
+    filings["list"].reverse()
+    report, reason = fetch()
+    assert reason is None and report["value"] == .21 and report["statement_scope"] == "CFS"
+    assert report["accession"] == original["rcept_no"] and report["receipt_date"] == "2026-03-16"
+    assert report["attachment_correction"] == {
+        "accession": latest["rcept_no"], "receipt_date": "2026-03-16" if same_day else "2026-03-19"}
+
+
+def test_dart_matching_latest_receipt_still_takes_precedence(dart_annual):
+    filings, accounts, fetch = dart_annual
+    for row in accounts["list"]:
+        row["rcept_no"] = filings["list"][0]["rcept_no"]
+    report, reason = fetch()
+    assert reason is None and report["accession"] == "20260319000222"
+    assert "attachment_correction" not in report
+
+
+@pytest.mark.parametrize("which,field,value", [
+    ("latest", "report_nm", "[기재정정]사업보고서 (2025.12)"),
+    ("latest", "report_nm", "[첨부추가]사업보고서 (2025.12)"),
+    ("latest", "rm", "정연"), ("original", "rm", "철연"),
+    ("original", "rcept_dt", "20260310"), ("original", "stock_code", "999999"),
+    ("original", "report_nm", "사업보고서 (2024.12)"),
+    ("original", "corp_code", "99999999"), ("original", "rm", "연"),
+    ("filings", "total_page", 2), ("filings", "total_count", 3),
+    ("filings", "status", "020"), ("accounts", "status", "020"),
+    ("income", "rcept_no", "20260316000999"), ("income", "corp_code", "99999999"),
+    ("income", "bsns_year", "2024"), ("income", "reprt_code", "11012"),
+    ("income", "sj_div", "SCE"), ("income", "sj_div", "BS"),
+])
+def test_dart_cannot_infer_original_from_uncertain_history(dart_annual, which, field, value):
+    filings, accounts, fetch = dart_annual
+    latest, original = filings["list"]
+    target = {"filings": filings, "accounts": accounts, "latest": latest, "original": original,
+              "income": accounts["list"][1]}[which]
+    target[field] = value
+    assert fetch()[0] is None
+
+
+def test_dart_intervening_correction_blocks_original(dart_annual):
+    filings, _, fetch = dart_annual
+    filings["list"].append({**filings["list"][1], "report_nm": "[기재정정]사업보고서 (2025.12)",
+                            "rcept_no": "20260317000999", "rcept_dt": "20260317"})
+    filings["total_count"] = 3
+    assert fetch()[0] is None
+
+
+def test_dart_attachment_rejects_conflicting_statement_amounts(dart_annual):
+    _, accounts, fetch = dart_annual
+    accounts["list"].append({**accounts["list"][1], "sj_div": "IS", "thstrm_amount": "22"})
+    assert fetch()[0] is None
