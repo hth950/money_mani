@@ -175,6 +175,20 @@ def test_bad_completions_never_reach_callers_or_trigger_paid_retries(router, dat
     assert "private" not in str(exc.value) and len(router.calls) == 1
 
 
+def test_unrelated_openrouter_calls_retain_transport_retry(router, monkeypatch):
+    attempts = []
+
+    def post(url, **kwargs):
+        attempts.append(kwargs["json"])
+        if len(attempts) == 1:
+            raise api.requests.exceptions.ReadTimeout()
+        return SimpleNamespace(status_code=200, json=lambda: completion())
+
+    monkeypatch.setattr(api.requests, "post", post)
+    assert api.OpenRouterClient().chat([], model="lite", max_tokens=6144) == "OK"
+    assert len(attempts) == 2 and attempts[0] == attempts[1]
+
+
 def test_retry_only_transient_http_failures_without_model_fallback(router):
     client = api.OpenRouterClient()
     router.responses.extend([(429, {}), (503, {}), (200, completion())])

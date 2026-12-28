@@ -86,6 +86,7 @@ def _policy_spec(market, catalog):
         "macro": {k: value for k, value in load_config("scoring.yaml").get("macro", {}).items()
                   if k in {"enabled", "vix_anchors", "vix_thresholds", "scores"}},
     }
+    spec["news_max_tokens"] = swing_news.completion_limit(spec["model"])
     if market == "KRX":
         spec["turnover"] = "dated_krx_or_verified_kis_reported_krw_v2"
         spec["regular_close"] = KRX_CLOSE_BASIS

@@ -23,15 +23,18 @@ from zoneinfo import ZoneInfo
 
 import pandas as pd
 
-from llm.client import DEEPSEEK_FLASH, InvalidCompletionError, create_llm_client
+from llm.client import (
+    CompletionLengthError, DEEPSEEK_FLASH, InvalidCompletionError, OpenRouterClient,
+    UnconfirmedCompletionError, create_llm_client,
+)
 from pipeline.web_search import KR_REGION, US_REGION, WebSearcher
 from web.db.connection import get_db
 from web.services.decision_label_service import EXCHANGES, exchange_schedule
 
 logger = logging.getLogger("money_mani.pipeline.swing_news")
 
-# Names the evidence rules. v2 rejects articles whose permalink contradicts their date.
-VERSION = "swing_news_v2"
+# v3 separates the longer completion budget and ambiguous-response handling from v2.
+VERSION = "swing_news_v3"
 FREEZE_LEAD = timedelta(minutes=15)
 # Applies to publication dates and, separately, to model answers.
 MIN_PARSE_RATE = 0.9
@@ -39,6 +42,8 @@ MIN_ARTICLES = 3
 MIN_DOMAINS = 2
 MAX_PER_QUERY = 10
 BATCH_SIZE = 20
+# Includes reasoning. A recorded 20-article KRX replay used 12,002 completion tokens.
+DEEPSEEK_NEWS_TOKENS = 16_384
 # New articles accepted from one publisher feed in one run.
 FEED_LIMIT = 10
 # Model requests per run, and per exchange-local day across all runs.
@@ -680,6 +685,10 @@ def _store_retrieval(db, market: str, win: Window, retrieval: dict) -> int:
     return accepted
 
 
+def completion_limit(model):
+    return DEEPSEEK_NEWS_TOKENS if model == DEEPSEEK_FLASH else 4096
+
+
 def _calls_left(db, market: str, now: datetime) -> int:
     """Count today's reservations. Only one that ended without a request is given back."""
     midnight = now.astimezone(_ZONES[market]).replace(hour=0, minute=0, second=0, microsecond=0)
@@ -796,11 +805,13 @@ def collect(market: str, *, searcher=None, llm=None, resolver=None, clock=utc_no
         if _utc(clock()) < win.cutoff:
             called_at = _iso(clock())
             result["model_calls"] += 1
+            result["requested_max_tokens"] = completion_limit(model)
+            options = {"retry_uncertain": False} if isinstance(llm, OpenRouterClient) else {}
             try:
                 raw = llm.chat(messages=claim["messages"], model="lite", temperature=0,
-                               max_tokens=6144 if model == DEEPSEEK_FLASH else 4096)
+                               max_tokens=result["requested_max_tokens"], **options)
             except InvalidCompletionError as exc:
-                # The provider answered and billed this request, so it is not repeated.
+                # The provider may have billed this request. Mark it terminal across later runs.
                 status, error = "invalid", type(exc).__name__
             except Exception as exc:
                 error = type(exc).__name__
@@ -930,6 +941,7 @@ def window(db, market: str, session_date: str, cutoff: datetime) -> dict:
         "model_calls": 0, "usage_reported_calls": 0, "prompt_tokens": None, "completion_tokens": None,
         "cost_usd": None, "model": None, "version": VERSION, "by_ticker": {}, "usable_article_count": 0, "pending_count": 0,
         "retrievals": {}, "sources": {}, "rejected_events": {},
+        "length_limited_calls": 0, "unconfirmed_calls": 0,
     }
     if win is None:
         return result
@@ -956,7 +968,7 @@ def window(db, market: str, session_date: str, cutoff: datetime) -> dict:
         dated[key] = dated.get(key, False) or row["published_at"] is not None
     date_parse_rate = sum(dated.values()) / len(dated) if dated else None
     calls = _rows(
-        db, """SELECT completed_at <= ? AS finished, prompt_tokens, completion_tokens, cost_usd
+        db, """SELECT completed_at <= ? AS finished, prompt_tokens, completion_tokens, cost_usd, error
                FROM swing_news_analyses WHERE market = ? AND session_date = ? AND called_at <= ? AND version = ?""",
         (_iso(cutoff), *scope, VERSION))
     # A call still running at the cutoff had not reported its usage yet.
@@ -1010,6 +1022,8 @@ def window(db, market: str, session_date: str, cutoff: datetime) -> dict:
         result_count=len(sightings),
         discarded_results=dict(Counter(row["reason"] for row in sightings if row["reason"])),
         model_calls=len(calls),
+        length_limited_calls=sum(1 for r in calls if r["finished"] and r["error"] == CompletionLengthError.__name__),
+        unconfirmed_calls=sum(1 for r in calls if r["finished"] and r["error"] == UnconfirmedCompletionError.__name__),
         usage_reported_calls=sum(
             bool(row["finished"]) and any(row[field] is not None for field in readings) for row in calls
         ),

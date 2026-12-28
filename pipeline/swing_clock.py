@@ -164,6 +164,7 @@ def _execute(market, day, group, clock):
         return {**result, **{k: window.get(k) for k in (
             "article_count", "domain_count", "parse_rate", "model", "cost_usd", "sources",
             "llm_parse_rate", "fresh_24h_ratio", "model_calls", "usage_reported_calls",
+            "length_limited_calls", "unconfirmed_calls",
             "discarded_results", "result_count", "rejected_events", "usable_article_count")}}
     if group == "freeze":
         from pipeline.swing_session import freeze

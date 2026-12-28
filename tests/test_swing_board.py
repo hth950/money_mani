@@ -83,11 +83,42 @@ def test_board_renders_empty_and_does_not_query_kis_or_news(board_db, monkeypatc
     assert guest.get("/api/swing").json()["holdings"] == []
 
 
+@pytest.mark.parametrize("error,label", [
+    ("CompletionLengthError", "응답 길이 제한으로 중단"),
+    ("UnconfirmedCompletionError", "모델 응답 수신 미확인"),
+])
+def test_failed_batch_reservations_are_visible_without_repeating_the_news_job(board_db, monkeypatch, error, label):
+    from llm import client
+    from pipeline import swing_clock, swing_news
+    from tests.test_swing_news import Model, Searcher, article, resolver
+
+    now = inputs.clocks("US", DAY)[0] - timedelta(minutes=15)
+    stories = [article(f"Demo story {n}", f"https://example{n}.com/story", now=now) for n in range(20)]
+    failed = Model(answer=getattr(client, error)("private description"))
+    collect = swing_news.collect
+    monkeypatch.setattr(swing_news, "collect", lambda market, clock: collect(
+        market, searcher=Searcher(stories), llm=failed, resolver=resolver, clock=clock))
+    swing_clock.tick("US", "news", clock=lambda: now)
+    swing_clock.tick("US", "news", clock=lambda: now + timedelta(minutes=1))
+    original = swing_board.board
+    monkeypatch.setattr(swing_board, "board", lambda **kw: original(now=now + timedelta(minutes=2), **kw))
+    owner = TestClient(app_for_test("owner"))
+    quality = owner.get("/api/swing").json()["markets"][1]["quality"]["news"]
+    assert quality["requested_max_tokens"] == 16_384 and quality["model_calls"] == 1
+    assert quality["article_count"] == 0 and quality["usable_article_count"] == 20
+    html = owner.get("/signals").text
+    assert label in html and "유효한 모델 응답 없음" in html and "private description" not in html
+    assert len(failed.prompts) == 1
+
+
 def test_closed_session_status_is_distinct_from_next_open_and_never_discloses_job_details(board_db, monkeypatch):
     from web.services import swing_store
 
     now = datetime.fromisoformat("2026-12-24T18:46Z")
-    us = lambda when: swing_board.board(now=when, owner=False)["markets"][1]
+
+    def us(when):
+        return swing_board.board(now=when, owner=False)["markets"][1]
+
     result = {"counts": {"NYSE": 60, "private": 1}, "ranking_sources": {"private": "internal-only"}}
     with connection.get_db() as db:
         db.execute("""INSERT INTO swing_jobs(market,session_date,phase,claimed_at,finished_at,state,result_json)
@@ -130,7 +161,10 @@ def test_turnover_history_summarizes_only_known_fields_for_owner_after_completio
             VALUES('US',?,'turnover',?,?,'deferred',2,?)""",
             (DAY, DAY+"T21:30:01+00:00", DAY+"T21:30:50+00:00", swing_store.dumps(result)))
     monkeypatch.setattr(inputs, "configured_version", lambda market: "active")
-    get = lambda when, owner: swing_board.board(now=when, owner=owner)
+
+    def get(when, owner):
+        return swing_board.board(now=when, owner=owner)
+
     past = get(now - timedelta(seconds=20), True)["markets"][1]["closing_jobs"]["turnover"]
     assert not past.get("history") and past["state"] == "running"
     guest, owner = get(now, False), get(now, True)

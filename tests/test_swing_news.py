@@ -8,6 +8,7 @@ from types import SimpleNamespace
 
 import pytest
 
+import llm.client as llm_api
 from llm.client import DEEPSEEK_FLASH, InvalidCompletionError
 from pipeline import swing_news
 from web.db import connection
@@ -528,6 +529,109 @@ def test_each_run_makes_at_most_two_calls_and_shares_them_between_publishers():
     assert result["window"]["pending_count"] == 30 and result["status"] == "available"
 
 
+@pytest.mark.parametrize("market,model,ending", [
+    ("KRX", DEEPSEEK_FLASH, "stop"), ("US", DEEPSEEK_FLASH, "stop"),
+    ("KRX", DEEPSEEK_FLASH, "length"), ("US", DEEPSEEK_FLASH, "content_filter"),
+    ("US", "other/model", "stop"),
+])
+def test_preopen_news_wire_budget_and_truncation(monkeypatch, market, model, ending):
+    """Exercise the real collector and router with 20 + 3 articles, without a network request."""
+    now = NOW if market == "US" else datetime(2026, 12, 21, 23, 0, tzinfo=UTC)
+    feeds = {host: feed_items(host, n, now=now) for host, n in (
+        ("wsj.com", 10), ("fortune.com", 10), ("fool.com", 3))}
+    monkeypatch.setattr(llm_api, "load_config", lambda: {"llm": {"api_key": "offline", "lite_model": model}})
+    calls = []
+    limit = 16_384 if model == DEEPSEEK_FLASH else 4096
+
+    def post(url, **kwargs):
+        assert url == llm_api.OpenRouterClient.BASE_URL
+        req = kwargs["json"]
+        assert req["model"] == model and req["max_tokens"] == limit and req["temperature"] == 0
+        if model == DEEPSEEK_FLASH:
+            assert req["reasoning"] == {"effort": "low", "exclude": True}
+            assert req["provider"]["max_price"] == {"prompt": .08, "completion": .30, "request": 0}
+            assert kwargs["timeout"] == (10, 120)
+        else:
+            assert "reasoning" not in req and "provider" not in req
+        prompt = req["messages"][0]["content"]
+        batch = json.loads(prompt[prompt.index("\n\n[") + 2:prompt.index("\n\nReply with only")])
+        calls.append(len(batch))
+        reason = ending if len(calls) == 1 else "stop"
+        # Even plausible, syntactically complete JSON is unusable if the supplier stopped early.
+        visible = json.dumps([{"article_id": item["article_id"], "events": []} for item in batch])
+        tokens = limit if reason != "stop" else min(12_002, limit) if len(batch) == 20 else 120
+        return SimpleNamespace(status_code=200, json=lambda: {
+            "model": model, "choices": [{"finish_reason": reason, "message": {"content": visible}}],
+            "usage": {"completion_tokens": tokens, "prompt_tokens": 100, "cost": .002},
+        })
+
+    monkeypatch.setattr(llm_api.requests, "post", post)
+
+    def run():
+        return swing_news.collect(market, searcher=Searcher(feeds=feeds), llm=llm_api.OpenRouterClient(),
+                                  resolver=resolver, clock=lambda: now)
+
+    result = run()
+    win = result["window"]
+    assert calls == [20, 3] and result["requested_max_tokens"] == limit
+    assert result["daily_calls_left"] == (5 if market == "KRX" else 6)
+    assert win["model_calls"] == win["usage_reported_calls"] == 2
+    assert win["usable_article_count"] == 23 and win["cost_usd"] == pytest.approx(.004)
+    assert win["length_limited_calls"] == int(ending == "length")
+    if ending == "stop":
+        assert win["status"] == "available" and win["article_count"] == 23
+        assert win["llm_parse_rate"] == 1 and win["completion_tokens"] == min(12_002, limit) + 120
+    else:
+        assert win["status"] == "missing" and win["article_count"] == 3
+        assert win["llm_parse_rate"] == pytest.approx(3 / 23)
+        assert win["by_ticker"] == {} and win["completion_tokens"] == limit + 120
+        with connection.get_db() as db:
+            first = db.execute("SELECT status, error, raw_response FROM swing_news_analyses ORDER BY id").fetchone()
+            assert tuple(first) == ("invalid", "CompletionLengthError" if ending == "length"
+                                    else "InvalidCompletionError", None)
+            early = swing_news.window(db, market, win["session_date"], now - timedelta(seconds=1))
+            assert early["length_limited_calls"] == 0
+    repeated = run()
+    assert repeated["model_calls"] == 0 and "requested_max_tokens" not in repeated
+    assert calls == [20, 3]
+
+
+@pytest.mark.parametrize("failure", ["ReadTimeout", "ConnectionError", "ConnectTimeout", 429, 502, 504])
+def test_openrouter_does_not_repeat_possibly_billed_batches(monkeypatch, failure):
+    monkeypatch.setattr(llm_api, "load_config", lambda: {"llm": {"api_key": "offline"}})
+    monkeypatch.setattr(llm_api.time, "sleep", lambda _: None)
+    calls = []
+
+    def post(url, **kwargs):
+        calls.append(kwargs["json"]["max_tokens"])
+        if len(calls) == 1:
+            if isinstance(failure, int):
+                return SimpleNamespace(status_code=failure)
+            raise getattr(llm_api.requests.exceptions, failure)("private transport detail")
+        return SimpleNamespace(status_code=200, json=lambda: {
+            "model": DEEPSEEK_FLASH,
+            "choices": [{"finish_reason": "stop", "message": {"content": Model().chat(**kwargs["json"])}}],
+        })
+
+    monkeypatch.setattr(llm_api.requests, "post", post)
+    model = llm_api.OpenRouterClient()
+    win = collect(ARTICLES, model)["window"]
+    if failure in ("ConnectTimeout", 429):
+        assert win["status"] == "available" and win["unconfirmed_calls"] == 0
+        expected = [16_384, 16_384]
+    else:
+        assert win["status"] == "missing" and win["unconfirmed_calls"] == 1 and win["length_limited_calls"] == 0
+        assert win["cost_usd"] is None and win["usage_reported_calls"] == 0
+        assert win["article_count"] == 0 and win["by_ticker"] == {}
+        with connection.get_db() as db:
+            row = db.execute("SELECT status, error, raw_response FROM swing_news_analyses").fetchone()
+            assert tuple(row) == ("invalid", "UnconfirmedCompletionError", None)
+        expected = [16_384]
+    assert calls == expected and win["model_calls"] == 1
+    assert collect(ARTICLES, model, now=NOW + timedelta(minutes=15))["model_calls"] == 0
+    assert calls == expected
+
+
 @pytest.mark.parametrize("market,budget,session", [("KRX", 7, "2026-12-22"), ("US", 8, SESSION)])
 def test_repeated_runs_cannot_exceed_the_daily_budget_even_across_sessions(market, budget, session):
     # 08:00 in New York, and 08:00 the next day in Seoul.
@@ -729,11 +833,12 @@ def test_mismatched_article_is_recorded_but_never_reaches_the_model():
     assert tuple(row) == (old["url"], "2026-12-21T11:00:00.000000+00:00", 0)
 
 
-def test_new_evidence_version_neither_reuses_nor_repeats_earlier_answers(monkeypatch):
+@pytest.mark.parametrize("prior", ["swing_news_v1", "swing_news_v2"])
+def test_new_evidence_version_neither_reuses_nor_repeats_earlier_answers(monkeypatch, prior):
     with monkeypatch.context() as earlier:
-        earlier.setattr(swing_news, "VERSION", "swing_news_v1")
+        earlier.setattr(swing_news, "VERSION", prior)
         assert collect(ARTICLES)["status"] == "available"
-    assert swing_news.VERSION == "swing_news_v2"
+    assert swing_news.VERSION == "swing_news_v3"
     observed = read()
     assert (observed["status"], observed["reason"], observed["by_ticker"]) == ("missing", "analysis_pending", {})
     model = Model(EVENTS)

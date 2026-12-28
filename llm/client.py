@@ -22,6 +22,14 @@ class InvalidCompletionError(RuntimeError):
     """The provider replied, but the answer cannot be used for this task."""
 
 
+class CompletionLengthError(InvalidCompletionError):
+    """The provider explicitly ended this completion for length, including reasoning."""
+
+
+class UnconfirmedCompletionError(InvalidCompletionError):
+    """No reply arrived, but the provider may have received and billed this request."""
+
+
 def openrouter_model(config: dict, alias: str) -> str:
     """Read the same effective model in the client and the settings page."""
     return str(config.get(f"{alias}_model") or "").strip() or DEFAULT_OPENROUTER_MODEL
@@ -93,6 +101,8 @@ class OpenRouterClient(BaseLLMClient):
         model: str | None = None,
         temperature: float | None = None,
         max_tokens: int | None = None,
+        *,
+        retry_uncertain: bool = True,
     ) -> str:
         """Send chat messages and return assistant response text.
 
@@ -101,6 +111,7 @@ class OpenRouterClient(BaseLLMClient):
             model: Model alias, task ("sentiment", "backtest") or full model ID.
             temperature: Sampling temperature. Defaults to config value.
             max_tokens: Max completion tokens including reasoning.
+            retry_uncertain: Allow retry after an ambiguous transport failure.
 
         Returns:
             Assistant response as a string.
@@ -143,9 +154,15 @@ class OpenRouterClient(BaseLLMClient):
                     self.last_usage = usage if isinstance(usage, dict) else None
                     return self._read_completion(data, payload)
                 last_error = f"HTTP {resp.status_code}"
+                if not retry_uncertain and 500 <= resp.status_code < 600:
+                    raise UnconfirmedCompletionError("OpenRouter failed to confirm completion") from None
                 if resp.status_code not in (429, 500, 502, 503, 504):
                     raise RuntimeError(f"OpenRouter request failed: {last_error}")
             except requests.exceptions.RequestException as exc:
+                # A connect timeout precedes sending the request. A read timeout or
+                # dropped response can occur after the provider has already billed it.
+                if not retry_uncertain and not isinstance(exc, requests.exceptions.ConnectTimeout):
+                    raise UnconfirmedCompletionError("OpenRouter response could not be confirmed") from None
                 last_error = type(exc).__name__
             if attempt < self.MAX_RETRIES - 1:
                 time.sleep(2 ** attempt)
@@ -163,6 +180,8 @@ class OpenRouterClient(BaseLLMClient):
         if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
             raise InvalidCompletionError("OpenRouter returned no choices")
         choice = choices[0]
+        if not choice.get("error") and choice.get("finish_reason") == "length":
+            raise CompletionLengthError("OpenRouter returned an incomplete completion at its length limit")
         if choice.get("error") or choice.get("finish_reason") != "stop":
             raise InvalidCompletionError("OpenRouter returned an incomplete completion")
         message = choice.get("message")

@@ -1,5 +1,5 @@
 """Integration of prospective reads, selection, position conflicts and frozen labels."""
-from datetime import datetime, timedelta
+from datetime import timedelta
 import json
 
 import numpy as np
@@ -156,6 +156,18 @@ def test_prior_versions_and_absent_preparation_are_not_reused(book, monkeypatch)
     monkeypatch.setattr(inputs, "policy", lambda m: ("new", {"model": "other"}, E()))
     result = session.freeze("US", DAY, clock=lambda: cutoff)
     assert result["status"] == "unavailable" and result["reason"] == "preparation_missing"
+
+
+def test_news_budget_is_part_of_the_configuration_identity(book, monkeypatch):
+    from llm.client import DEEPSEEK_FLASH
+
+    monkeypatch.setattr(inputs, "openrouter_model", lambda config, alias: DEEPSEEK_FLASH)
+    before = {m: inputs.configured_version(m) for m in ("KRX", "US")}
+    for market in before:
+        spec = inputs.policy(market)[1]
+        assert spec["news"] == "swing_news_v3" and spec["news_max_tokens"] == 16_384
+    monkeypatch.setattr(inputs.swing_news, "DEEPSEEK_NEWS_TOKENS", 6144)
+    assert all(inputs.configured_version(m) != prior for m, prior in before.items())
 
 
 def test_half_day_sampling_changes_only_the_us_policy_version(book, monkeypatch):
