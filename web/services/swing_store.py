@@ -4,13 +4,23 @@ The original audit/event ledger stays readable. Only this experiment's frozen
 runs can surface candidates. Never infer direction from a legacy score.
 """
 import json
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
+from scoring import swing_recommendations as guidance
 from web.db.connection import get_db
 
 
 def dumps(obj):
     return json.dumps(obj, ensure_ascii=False, separators=(",", ":"), sort_keys=True, allow_nan=False)
+
+
+def read_object(raw):
+    """An invalid optional snapshot must not enable guidance or leak private fields."""
+    try:
+        value = json.loads(raw)
+    except (ValueError, TypeError, RecursionError):
+        return {}
+    return value if isinstance(value, dict) else {}
 
 
 def iso(stamp: datetime) -> str:
@@ -150,7 +160,7 @@ def latest_run(db, market, as_of=None):
 def observations(db, run_id, *, owner=False):
     rows = db.execute(
         """SELECT d.id,d.action,d.reason,d.direction,d.risk_json,
-                  m.ticker,m.name AS ticker_name,m.instrument_id,m.board,m.benchmark,
+                  m.ticker,m.name AS ticker_name,m.instrument_id,m.board,m.benchmark,m.eligible,
                   m.ret20,m.index_ret20,m.liquidity,m.close,m.features_json,
                   r.market,r.session_date,r.decided_at,r.cutoff_at,k.rank
            FROM swing_runs r JOIN swing_members m ON m.run_id=r.id
@@ -162,23 +172,89 @@ def observations(db, run_id, *, owner=False):
     result = []
     for row in rows:
         item = dict(row)
-        item["risk"] = json.loads(item.pop("risk_json"))
+        item["risk"] = read_object(item.pop("risk_json"))
         if not owner:
             # Portfolio sizes, sector limits and duplicate holdings are specific
             # to the owner's ledgers. Keep public observations on the same rank.
             item["risk"].pop("portfolios", None)
-            item["risk"].get("risk_breakdown", {}).pop("portfolio", None)
+            breakdown = item["risk"].get("risk_breakdown")
+            if isinstance(breakdown, dict):
+                breakdown.pop("portfolio", None)
+            else:
+                item["risk"].pop("risk_breakdown", None)
             if item["action"] == "WATCH":
                 item["reason"] = "장전 관찰을 보류합니다."
-        features = json.loads(item.pop("features_json"))
+        features = read_object(item.pop("features_json"))
         item["events"] = features.get("events", [])
         item["close_history"] = features.get("close_history", [])
         item["price_source"] = features.get("price_source")
         item["as_of_session"] = features.get("as_of_session")
-        item["recommendation_tier"] = item["action"]
+        item["recommendation_tier"] = None
+        item["recommendation"] = None
         item["entry_allowed"] = False
         result.append(item)
     return result
+
+
+def recommendations(run, details, rows):
+    """Join only the frozen version to its own ranked observations, without rescoring."""
+    from market_data.calendar import session_times
+
+    if not isinstance(details, dict):
+        return {"status": "unavailable"}
+    if "recommendations" not in details:
+        return {"status": "legacy"}
+    invalid = {"status": "unavailable"}
+    packet = details["recommendations"]
+    if (not isinstance(packet, dict) or packet.get("version") != guidance.VERSION
+            or packet.get("status") != "ready" or run["state"] != "complete"
+            or not guidance.usable(details.get("price_evidence"))):
+        return invalid
+    items = packet.get("items")
+    times = session_times(run["market"], run["session_date"])
+    if (not times or not isinstance(items, dict) or len(items) > 3
+            or len(items) != len(rows) or items.keys() != {r["ticker"] for r in rows}):
+        return invalid
+    try:
+        cutoff = datetime.fromisoformat(run["cutoff_at"])
+        decided = datetime.fromisoformat(run["decided_at"])
+        if cutoff != times[0] - timedelta(minutes=15) or not cutoff <= decided < times[0]:
+            return invalid
+    except (TypeError, ValueError):
+        return invalid
+    choices = []
+    for i, row in enumerate(rows, 1):
+        item = items[row["ticker"]]
+        if not isinstance(item, dict) or row["rank"] != i:
+            return invalid
+        tier, reasons = item.get("tier"), item.get("reasons")
+        if (not isinstance(tier, str) or tier not in guidance.TITLES
+                or not isinstance(reasons, list) or not reasons
+                or not all(isinstance(r, str) and r for r in reasons)):
+            return invalid
+        fields = {"tier": tier, "label": guidance.TITLES[tier], "reasons": reasons}
+        if tier in guidance.ACTIONABLE:
+            values = [item.get(k) for k in ("stop", "low", "high", "target")]
+            risk = row["risk"]
+            vol = risk.get("volatility")
+            if (row["action"] != "OBSERVE" or row["direction"] != "LONG" or row["eligible"] != 1
+                    or risk.get("status") != "available" or risk.get("hard_block_reason")
+                    or not guidance.number(risk.get("risk_score"), 0, 60)
+                    or not isinstance(vol, dict) or not guidance.number(vol.get("atr_pct"), 1e-8, .05)
+                    or not guidance.number(item.get("reference"), 1e-6, 1e12)
+                    or type(item.get("horizon")) is not int
+                    or item.get("reference") != row["close"] or item.get("horizon") != guidance.HORIZON
+                    or not all(guidance.number(v, 1e-6, 1e12) for v in values)
+                    or not values[0] < values[1] <= values[2] < values[3]):
+                return invalid
+            fields.update({k: item[k] for k in ("low", "high", "stop", "target", "horizon", "reference")})
+        choices.append(fields)
+    # Validate every member before making even one previously blocked row visible.
+    for row, choice in zip(rows, choices):
+        row["recommendation"] = choice
+        row["recommendation_tier"] = choice["tier"]
+    return {"status": "ready", "version": guidance.VERSION, "opening_at": iso(times[0]),
+            "counts": {k: sum(c["tier"] == k for c in choices) for k in guidance.TITLES}}
 
 
 def is_current(run, now):
@@ -200,5 +276,7 @@ def latest_actions(*, as_of=None):
         for market in ("KRX", "US"):
             run = latest_run(db, market, now)
             if is_current(run, now):
-                actions.extend(observations(db, run["id"]))
+                rows = observations(db, run["id"])
+                recommendations(run, read_object(run["details_json"]), rows)
+                actions.extend(rows)
         return actions

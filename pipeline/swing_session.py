@@ -14,6 +14,7 @@ from market_data.calendar import completed_sessions
 from pipeline import swing_exposure, swing_inputs as inputs, swing_news
 from pipeline.swing_controls import paused
 from scoring.entry_risk_scorer import EntryRiskScorer
+from scoring import swing_recommendations
 from scoring.swing_policy import Action, Snapshot, decide
 from scoring.swing_ranking import rank
 from scoring.technical_scorer import TechnicalScorer
@@ -391,6 +392,17 @@ def freeze(market, session, *, clock=inputs.utc_now):
     if "study" not in details:
         for member in members:
             member.pop("study", None)
+    # Recommendations have their own version. Never rewrite B, the observation
+    # action or any previous day, even when this optional analysis is missing.
+    try:
+        details["recommendations"] = swing_recommendations.freeze(
+            market, members, ranks, details["price_evidence"], cutoff,
+        )
+    except Exception as exc:
+        log.warning("Recommendation unavailable for %s (%s)", market, type(exc).__name__)
+        details["recommendations"] = {
+            "version": swing_recommendations.VERSION, "status": "unavailable", "items": {},
+        }
     decided = clock()
     reason = ""
     if decided >= opening:
@@ -408,6 +420,7 @@ def freeze(market, session, *, clock=inputs.utc_now):
                      decision_reason="장전 자료 또는 확정 시각을 검증하지 못했습니다.")
         ranks = []
         details.pop("study", None)
+        details.pop("recommendations", None)
         for m in members:
             m.pop("study", None)
         details["counts"] = {"UNAVAILABLE": len(members)}

@@ -1,4 +1,8 @@
 {% from "signals/_format.html" import state, pct %}
+{% set rec = item.recommendation %}
+{% macro amount(v) -%}
+  {{- '{:,.0f}원'.format(v) if item.market == 'KRX' else '${:,.2f}'.format(v) -}}
+{%- endmacro %}
 <div class="s-candidate">
   <div class="s-row">
     <div class="s-company">
@@ -7,7 +11,8 @@
         <small>{{ item.ticker }} · {{ item.board }} · {{ item.as_of_session }} 종가</small>
       </div>
     </div>
-    {{ state(item.action) }}
+    {% if rec %}<span class="s-tag s-{{ rec.tier|lower }}">{{ rec.label }}</span>
+    {% else %}{{ state(item.action) }}{% endif %}
   </div>
   <div class="s-figures">
     <div><small>종가</small><b>{{ ('₩{:,.0f}' if item.market == 'KRX' else '${:,.2f}').format(item.close) }}</b></div>
@@ -15,8 +20,33 @@
     <div><small>지수 대비</small><b class="s-plus">{{ pct(item.strength, True, '%p') }}</b></div>
     {% if item.points %}<svg viewBox="-2 0 84 32" width="84" height="32" role="img" aria-label="직전 21거래일 종가 추이"><polyline points="{{ item.points }}" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/></svg>{% endif %}
   </div>
+  {% if rec %}
+    {% if rec.tier in ('BUY','CONDITIONAL') %}
+    <section class="s-rec-plan s-rec-{{ rec.tier|lower }}" aria-label="{{ item.ticker }} 장전 가격 기준">
+      <div class="s-rec-range">
+        <small>{{ '조정 시 진입 범위' if rec.tier=='CONDITIONAL' else '진입 범위' }} · 정규장 시가</small>
+        <strong>{{ amount(rec.low) }} ~ {{ amount(rec.high) }}</strong>
+      </div>
+      <dl>
+        <div><dt>목표가</dt><dd>{{ amount(rec.target) }}</dd></div>
+        <div><dt>손절 기준</dt><dd>{{ amount(rec.stop) }}</dd></div>
+        <div><dt>보유 기준</dt><dd>{{ rec.horizon }}거래일</dd></div>
+      </dl>
+    </section>
+    {% endif %}
+    <p class="s-rec-why">{{ rec.reasons|join(' · ') }}</p>
+    {% if rec.tier in ('BUY','CONDITIONAL') %}
+      <small class="s-caption">위험 {{ '%.1f'|format(item.risk.risk_score) }}/100 · 14일 평균 변동폭 {{ '%.1f'|format(item.risk.volatility.atr_pct * 100) }}%</small>
+    {% endif %}
+  {% endif %}
   <details class="s-more">
     <summary>{{ item.reason }}</summary>
+    {% if rec %}
+      <p>기존 관찰 판정 {{ state(item.action) }}</p>
+      {% if rec.tier in ('BUY','CONDITIONAL') %}
+        <p>목표가와 손절가는 최근 변동폭으로 계산한 참고선입니다. 성과는 시가 조건을 충족한 날에 한해 정해진 보유 기간의 종가로 비교합니다.</p>
+      {% endif %}
+    {% endif %}
     <p>{{ {'^KS11':'코스피', '^KQ11':'코스닥', '^GSPC':'S&P 500'}.get(item.benchmark, item.benchmark) }} 수익률 {{ pct(item.index_ret20 * 100) }} · {{ item.price_source }}</p>
     {% set risk = item.risk %}
     {% if risk.risk_score is number %}

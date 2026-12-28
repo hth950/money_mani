@@ -10,6 +10,7 @@ from urllib.parse import urlsplit
 
 from market_data.calendar import KST, schedule, session_times, us_half_day_turnover_retry
 from scoring.swing_policy import ENTRY_LOCK_REASON
+from scoring import swing_recommendations
 from pipeline.swing_controls import STAGES, paused
 from web.db.connection import get_db
 from web.services import swing_performance, swing_store as store
@@ -407,6 +408,15 @@ def validation(market, version=None, *, now=None):
             logging.getLogger(__name__).warning("Account comparison unavailable for %s (%s)", market, type(exc).__name__)
             result["accounts"] = {"error": True, "applied": False}
         result["versions"] = versions
+        try:
+            from web.services import swing_recommendation_results
+            result["recommendations"] = swing_recommendation_results.report(
+                db, market, active, as_of=now, policy_version=swing_recommendations.VERSION,
+            )
+        except Exception as exc:
+            logging.getLogger(__name__).warning("Recommendation report unavailable for %s (%s)",
+                                                market, type(exc).__name__)
+            result["recommendations"] = {"error": True}
         result["configured_version"] = current
         result["previous_version"] = bool(current and active and current != active)
         result["exit_reviews"] = [dict(r) for r in db.execute("""
@@ -430,8 +440,9 @@ def board(*, now=None, owner=False):
             run = store.latest_run(db, market, now)
             is_current = store.is_current(run, now)
             jobs = _jobs(db, market, clock["session"])
-            details = json.loads(run["details_json"]) if run else {}
+            details = store.read_object(run["details_json"]) if run else {}
             rows = store.observations(db, run["id"], owner=owner) if is_current else []
+            guidance = store.recommendations(run, details, rows) if is_current else {"status": "waiting"}
             if not owner:
                 for phase, job in jobs.items():
                     if phase.startswith(("holdings:", "filings:")):
@@ -487,7 +498,7 @@ def board(*, now=None, owner=False):
                 "configured_version": configured[market],
                 "previous_version": bool(configured[market] and version and configured[market] != version),
                 **clock, "active": is_current, "latest_session": run["session_date"] if run else None,
-                "version": version, "observations": rows,
+                "version": version, "observations": rows, "recommendations": guidance,
                 "count": sum(r["action"] == "OBSERVE" for r in rows),
                 "decided": kst(run["decided_at"]) if run else None,
                 "state": run["state"] if run else None, "reason": run["reason"] if run else None,

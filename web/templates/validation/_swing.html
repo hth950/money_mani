@@ -4,7 +4,7 @@
 <header class="s-title">
   <div><span class="s-kicker">FORWARD TEST</span><h1>전략 검증</h1>
     <p>동일한 시가·종가와 비용을 적용해 가격 선별과 보조 정보의 효과를 따로 측정합니다.</p></div>
-  <a href="/signals">관찰 보드 ↗</a>
+  <a href="/signals">오늘의 추천 ↗</a>
 </header>
 <div class="s-row s-selector">
   <div class="s-tabs" aria-label="검증 시장">{% for code,name in [('KRX','한국'),('US','미국')] %}
@@ -44,6 +44,7 @@
  </details>
  {% endif %}
 </section>
+{% if swing.recommendations is defined %}{% include 'validation/_recommendation_results.html' %}{% endif %}
 {% if swing.accounts is defined %}{% include 'validation/_accounts.html' %}{% endif %}
 <section class="s-panel">
  <div class="s-row"><h2>실험군별 성과</h2><small>{{ period }}거래일 · {{ '최초 60회차' if window.mature else '만기가 지난 최근 최대 60회차' }}</small></div>

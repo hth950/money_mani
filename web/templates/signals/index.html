@@ -1,21 +1,21 @@
 {% extends "base.html" %}
 {% from "signals/_format.html" import state, pct, ratio, reason, ranking %}
-{% block title %}관찰 보드 · Money Mani{% endblock %}
+{% block title %}오늘의 종목 추천 · Money Mani{% endblock %}
 {% block page_class %}swing{% endblock %}
 {% block content %}
 <header class="s-title">
-  <div><span class="s-kicker">SWING RESEARCH</span>
-    <h1>오늘의 관찰 후보</h1>
-    <p>직전 20거래일에 상승하고 기준 지수를 앞선 종목을 시장별 최대 3개까지 관찰합니다.</p>
+  <div><span class="s-kicker">PRE-MARKET · 10거래일</span>
+    <h1>오늘의 종목 추천</h1>
+    <p>오늘의 관찰 후보 중 시장별 최대 3개를 검토합니다. 조건을 충족한 종목이 없으면 추천하지 않습니다.</p>
   </div>
   <div class="s-lock">
     <svg width="16" height="16" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.65" aria-hidden="true"><rect x="4" y="9" width="12" height="9" rx="2"/><path d="M6 9V6a4 4 0 1 1 8 0v3M10 12v3"/></svg>
-    검증 중 · 신규 진입 잠금
+    성과 검증 중 · 신규 진입 잠금
   </div>
 </header>
 {% if board %}
 <div class="s-row s-time">
-  <a href="/guide">선별 기준 보기 ↗</a>
+  <a href="/guide">추천 등급과 가격 기준 ↗</a>
   <span>한국 시각 {{ board.as_of }} 기준 · <a href="/signals">새로고침</a></span>
 </div>
 {% if board.paused %}
@@ -35,10 +35,37 @@
     </div>
     {% if m.active %}
       {% set proof = m.quality.price_evidence or {} %}
+      {% set guide = m.recommendations %}
+      {% if guide.status == 'ready' %}
+        {% set counts = guide.counts %}
+        <div class="s-rec-summary">
+          <div class="s-row">
+          {% if counts.BUY or counts.CONDITIONAL %}
+            <strong>매수 추천 {{ counts.BUY }} · 조건부 추천 {{ counts.CONDITIONAL }}</strong>
+          {% elif counts.UNAVAILABLE %}
+            <strong>확정한 추천 없음 · 일부 자료 확인 불가</strong>
+          {% else %}
+            <strong>오늘 추천 없음</strong>
+          {% endif %}
+          {% if current_user.role == 'owner' %}<a href="/validation?venue={{ m.market }}&period=10#recommendations-title">추천 성과 ↗</a>{% endif %}
+          </div>
+          {% if counts.BUY or counts.CONDITIONAL %}
+            {% if m.phase == 'live' %}
+              <p>시가 조건 종료 · 장전 기록입니다. 장중 가격에는 적용하지 않습니다.</p>
+            {% else %}
+              <p>{{ m.opening }} 한국 시각, 정규장 시가가 범위 안에 있을 때만 유효합니다.</p>
+            {% endif %}
+          {% endif %}
+        </div>
+      {% elif guide.status == 'legacy' %}
+        <p class="s-note">추천 기능 적용 전의 관찰 기록입니다. 다음 장전 확정부터 추천 등급을 표시합니다.</p>
+      {% elif proof.get('weekly_complete') %}
+        <p class="s-note">추천 판정을 확인할 수 없습니다. 아래에는 기존 관찰 상태만 표시합니다.</p>
+      {% endif %}
       {% if not proof.get('weekly_complete') %}
         <p class="s-note" role="status">{% if proof.get('weekly_selected') == 0 %}주간 편입 보류 · 기존 관심주만 확인했습니다.{% else %}주간 심사 미확인 · 잠정 목록입니다.{% endif %} 성과 비교와 관찰 알림에서 제외합니다.</p>
       {% endif %}
-      <div class="s-caption">{{ m.quality.eligible }}종목 검증 · {{ m.count }}종목 관찰 · {{ m.decided }} 확정</div>
+      <div class="s-caption">{{ m.quality.eligible }}종목 검증 · {{ m.count }}종목 관찰 · 가격 순위순 · {{ m.decided }} 확정</div>
       {% for item in m.observations %}{% include "signals/_candidate.html" %}
       {% else %}
         {% if proof.get('weekly_complete') %}
@@ -89,7 +116,7 @@
         <td>{{ '전략' if h.ledger == 'strategy' else '모의' }} #{{ h.position_id }}</td>
         <td>{{ '{:,.2f}'.format(h.entry_price) }}</td>
         <td>{{ '{:,.2f}'.format(h.price) if h.price is number else '—' }}</td>
-        <td>{{ pct(h.pnl_pct) }}</td><td>{{ state(h.action) }}</td>
+        <td>{{ pct(h.pnl_pct) }}</td><td>{{ state(h.action) }}{% if h.action=='EXIT_REVIEW' %}<small>매도 검토</small>{% endif %}</td>
         <td>{{ h.reason }}</td><td>{{ h.price_time or '—' }}
           {% if h.regular_at %}<small>정규 시세 {{ h.regular_at }} · {{ 'KIS 종가 일치' if h.kis_confirmed else 'KIS 종가 미확인' }}</small>{% endif %}
         </td>

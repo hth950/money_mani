@@ -193,3 +193,26 @@ main.container:has(.swing),main.container.swing { max-width:1232px; width:100%; 
   .s-book-chart figcaption small { display:block; margin:0; }
   .s-books .s-table th:first-child { min-width:100px; max-width:112px; white-space:normal; overflow-wrap:normal; }
 }
+
+/* Daily guidance is distinct from the underlying observation and the ledger. */
+.s-rec-summary { margin:0 0 10px; }
+.s-rec-summary .s-row { flex-wrap:wrap; gap:4px 12px; }
+.s-rec-summary strong { font-size:16px; }
+.s-rec-summary a, .s-rec-summary p { font-size:13px; }
+.s-rec-summary p { color:var(--mm-faint); margin-top:5px; }
+.s-buy { color:white; background:#006b59; }
+.s-conditional { color:#1f4898; background:#e5efff; }
+.s-interest { color:#475669; background:#eef1f5; }
+.s-rec-plan { background:#edf7f2; padding:13px 15px; border-radius:9px; margin:12px 0 9px; }
+.s-rec-conditional { background:#f0f5ff; }
+.s-rec-range small, .s-rec-plan dt { display:block; color:var(--mm-faint); font-size:12px; }
+.s-rec-range strong { font-size:19px; line-height:1.45; color:var(--mm-green); }
+.s-rec-conditional .s-rec-range strong { color:#1f4898; }
+.s-rec-plan dl { display:flex; justify-content:space-between; flex-wrap:wrap; gap:8px 12px; margin:10px 0 0; padding-top:10px; border-top:1px solid #1539521a; }
+.s-rec-plan dd { font-size:15px; font-weight:680; white-space:nowrap; }
+.swing p.s-rec-why { font-size:14px; margin:8px 0 1px; }
+@media(max-width:440px) {
+  .s-rec-plan { padding:11px 12px; }
+  .s-rec-range strong { font-size:17px; }
+  .s-rec-plan dd { font-size:14px; }
+}
