@@ -1,0 +1,131 @@
+{% set books = swing.accounts %}
+{% set input_issues = {
+  'clock':'장전 마감 시각 불일치', 'incomplete':'장전 판단 미완료', 'universe':'종목군 검증 미달',
+  'evidence':'가격 근거 불일치 또는 누락', 'rank':'저장된 가격 순위 불일치', 'version':'다른 계산 규칙',
+  'trend_history':'코스피 60거래일 자료 부족으로 추세 전략 보류'
+} %}
+{% macro picks(a) -%}
+  {% if a.ranked is none %}확인 불가{% elif a.ranked %}{{ a.ranked|join(' · ') }}{% else %}조건 충족 종목 없음{% endif %}
+{%- endmacro %}
+{% macro wait_for(a) -%}
+  {% if a.pending %}
+    <p class="s-book-wait">{{ a.pending.day }} · {{ a.pending.ticker }}{% if a.pending.other_count %} 외 {{ a.pending.other_count }}개{% endif %}
+      {{ {'benchmark':'지수', 'discontinuity':'가격 단절', 'price':'시가·종가'}.get(a.pending.reason, '자료') }} 확인 대기</p>
+  {% endif %}
+{%- endmacro %}
+<section class="s-panel s-books" aria-labelledby="accounts-title">
+ <div class="s-row"><h2 id="accounts-title">가상 계좌 비교</h2><span class="s-tag">연구 전용 · 매수 잠금</span></div>
+ {% if books.error %}
+ <p class="s-note">계좌 계산을 마치지 못했습니다. 기존 실험군 성과는 아래에서 확인할 수 있습니다.</p>
+ {% else %}
+ <p class="s-caption">세 계좌가 같은 원금으로 출발합니다. 전략마다 보유 기간이 고정돼 있어 위의 기간 선택은 적용되지 않습니다.</p>
+ {% if books.recorded %}
+ <div class="s-row s-time">
+   <span>장전 기록 {{ books.first }}{% if books.first != books.last %} ~ {{ books.last }}{% endif %} · {{ books.recorded }}회{% if books.reconstructed %} (저장 자료로 재구성 {{ books.reconstructed }}회){% endif %}</span>
+   {% if books.last_inputs %}<span>최근 기준 종가 {{ books.last_inputs }} · 적격 {{ books.eligible }}종목</span>{% endif %}
+ </div>
+ {% if books.latest_reason %}<p class="s-note">{{ books.last }} · {{ input_issues.get(books.latest_reason, '근거 확인 필요') }}</p>{% endif %}
+ {% else %}<p class="s-note">첫 장전 기록을 기다리고 있습니다. 이후 시가와 종가를 확인하면 계좌별 성과를 표시합니다.</p>{% endif %}
+ <div class="s-books-grid">
+ {% for a in books.accounts %}
+ <div class="s-book s-book-{{ loop.index }}">
+   <h3>{{ a.title }}</h3>
+   <small>{{ '최대 3종목 · 보유 중 재진입 제외' if a.concentrated else ('하루 최대 직전 평가액의 1/' ~ a.horizon ~ ' · 반복 허용') }}</small>
+   {% if a.net_pct is number %}
+   <div class="s-book-net"><strong>{{ pct(a.net_pct) }}</strong><small>순수익률 · {{ a.through }}</small></div>
+   <dl>
+     <div><dt>최대 낙폭</dt><dd>{{ pct(a.drawdown_pct,False) }}</dd></div>
+     <div><dt>지수 대비</dt><dd>{{ pct(a.vs_index_pct,True,'%p') }}</dd></div>
+     <div><dt>청산 승률</dt><dd>{{ pct(a.win_rate_pct,False) }}</dd></div>
+     <div><dt>청산 건수</dt><dd>{{ a.closed }}건</dd></div>
+   </dl>
+   {% else %}
+   <div class="s-book-empty">{{ '가격 확인 전' if a.pending else '첫 관측 전' if not books.recorded else '장전 자료 부족' if a.ranked is none else '종가 평가 전' }}</div>
+   {% endif %}
+   {{ wait_for(a) }}
+   {% if books.recorded %}
+   <div class="s-book-picks"><small>{{ books.last }} · 장전 순위 상위 3개</small>{{ picks(a) }}</div>
+   {% endif %}
+ </div>
+ {% endfor %}
+ </div>
+ {% if books.recorded %}
+ <p class="s-caption">장전 순위는 보유분과 현금 제약을 적용하기 전입니다. 가격을 확인하지 못하면 직전에 검증된 종가까지만 표시합니다.</p>
+ {% if books.chart %}
+ {% set chart = books.chart %}
+ <figure class="s-book-chart">
+   <figcaption>누적 순수익률 <small>{{ chart.start }} ~ {{ chart.end }} · 세 계좌의 공통 평가 구간</small></figcaption>
+   <div><small>{{ pct(chart.high) }}</small><small>{{ pct(chart.low) }}</small>
+    <svg role="img" aria-label="계좌별 누적 순수익률 추이. 위 계좌 제목의 색상과 선 모양을 따릅니다." viewBox="0 0 736 150" preserveAspectRatio="none">
+      <path class="s-book-guides" d="M0 6H736 M0 144H736"/>
+      <path class="s-book-zero" d="M0 {{ chart.zero }}H736"/>
+      {% for line in chart.lines %}<polyline class="s-book-{{ loop.index }}" points="{{ line }}"><title>{{ books.accounts[loop.index0].title }}</title></polyline>{% endfor %}
+    </svg>
+   </div>
+ </figure>
+ {% elif not books.aligned %}
+ <p class="s-note">전략별로 장전 자료가 누락된 날짜가 달라 누적 수익률 그래프를 생략했습니다.</p>
+ {% endif %}
+ {% if books.accounts|selectattr("net_pct", "number")|list %}
+ <div class="s-scroll" role="region" aria-label="계좌별 비용과 진입 시점 비교" tabindex="0">
+  <table class="s-table">
+   <thead><tr><th>전략</th><th>가격 10일 대비</th><th>지수 계좌</th><th>비용 2배</th><th>하루 늦게 진입</th><th>누적 비용</th><th>평균 투자 비중</th><th>종가 정산 후 현금</th></tr></thead>
+   <tbody>{% for a in books.accounts %}
+    <tr><th scope="row">{{ a.title }}</th><td>{{ '기준' if loop.first else pct(a.vs_base_pct,True,'%p') }}</td>
+    <td>{{ pct(a.index_pct) }}</td><td>{{ pct(a.double_pct) }}</td><td>{{ pct(a.lag_pct) }}</td>
+    <td>{{ pct(a.fees_pct if a.net_pct is number else none,False) }}</td>
+    <td>{{ pct(a.exposure_pct,False) }}</td><td>{{ pct(a.cash_pct,False) }}</td></tr>
+   {% endfor %}</tbody>
+  </table>
+ </div>
+ {% endif %}
+ {% if books.common %}
+ <p class="s-caption">추세 복합 5일 · 코스피 공통 기준의 장전 순위 · {{ picks(books.common) }}{% if books.common.net_pct is number %} · 순수익률 {{ pct(books.common.net_pct) }} ({{ books.common.through }}) · 최대 낙폭 {{ pct(books.common.drawdown_pct,False) }}{% endif %}</p>
+ {{ wait_for(books.common) }}
+ {% endif %}
+ {% if books.paired.days or books.paired.immature or books.paired.pending %}
+ <details class="s-more"><summary>같은 진입일·종목의 보유 기간 비교 · {{ books.paired.days }}일 ({{ books.paired.trades }}건)</summary>
+  <p>가격 순위 상위 3개를 같은 날 시가에 매수했다고 가정합니다. 세 기간의 청산 가격이 모두 확인된 날만 남겨 종목별 수익률을 같은 비중으로 평균한 뒤 진입일별로 평균합니다. 보유 기간이 겹치며 계좌 누적 수익률과 구분됩니다.</p>
+  <p>20거래일 만기 전 {{ books.paired.immature }}일 · 만기 후 자료 미확인 {{ books.paired.pending }}일</p>
+  {% if books.paired.days %}
+  <div class="s-scroll"><table class="s-table">
+   <thead><tr><th>보유 기간</th><th>평균 순수익률</th><th>10일 대비</th><th>10일보다 높았던 진입일</th></tr></thead>
+   <tbody>{% for row in books.paired.rows %}<tr><th scope="row">{{ row.horizon }}일</th>
+    <td>{{ pct(row.mean_pct) }}</td>
+    {% if row.horizon == 10 %}<td>기준</td><td>—</td>{% else %}<td>{{ pct(row.vs_10_pct,True,'%p') }}</td>
+    <td>{{ row.better_days }} / {{ books.paired.days }}일</td>{% endif %}
+   </tr>{% endfor %}</tbody>
+  </table></div>
+  {% endif %}
+ </details>
+ {% endif %}
+ {% for a in books.accounts if a.sessions %}
+ <details class="s-more"><summary>{{ a.title }} · 보유 {{ a.holdings|length }}건 · 청산 {{ a.closed }}건 · 장전 자료 누락 {{ a.missing }}일</summary>
+  <p>진입 {{ a.entries }}일 · 종가 평가 대기 {{ a.unpriced_days }}일 · 만기가 지났으나 청산 미확인 {{ a.overdue }}건</p>
+  <p>진입 {{ a.buys }}건 중 반복 {{ a.repeated }}건 · 조건 미충족 {{ a.empty }}일 · 현금·한도 제약 {{ a.blocked }}일 · 미체결 {{ a.unfilled }}건 · 청산 연기 {{ a.deferred }}건</p>
+  {% if a.holdings %}
+  <div class="s-scroll"><table class="s-table">
+   <thead><tr><th>보유 종목</th><th>진입일</th><th>청산 예정일</th><th>계좌 비중</th></tr></thead>
+   <tbody>{% for lot in a.holdings %}<tr><th scope="row">{{ lot.ticker }}</th><td>{{ lot.entry }}</td><td>{{ lot.due or '미정' }}{% if not lot.remaining %} · 연기{% endif %}</td><td>{{ pct(lot.weight_pct,False) }}</td></tr>{% endfor %}</tbody>
+  </table></div>
+  {% endif %}
+  {% if a.recent %}
+  <div class="s-scroll"><table class="s-table">
+   <thead><tr><th>최근 청산 종목</th><th>진입일</th><th>청산일</th><th>순수익률</th></tr></thead>
+   <tbody>{% for lot in a.recent %}<tr><th scope="row">{{ lot.ticker }}</th><td>{{ lot.entry }}</td><td>{{ lot.exit }}</td><td>{{ pct(lot.return_pct) }}</td></tr>{% endfor %}</tbody>
+  </table></div>
+  {% endif %}
+ </details>
+ {% endfor %}
+ {% endif %}
+ <details class="s-more"><summary>계좌 계산 방법과 비교 기준</summary>
+  <p>가격 전략은 20거래일 수익률이 양수이고 지수를 앞선 종목을 초과수익 순으로 고릅니다.
+  {% if m=='KRX' %}추세 전략은 코스피가 60일 평균을 넘을 때만 이 후보 중 상대 강도가 높고 변동성과 최근 5일 상승률이 낮은 종목을 우선합니다. 저변동 전략은 전체 적격 종목에서 최근 20일의 일간 변동성이 낮은 순으로 고릅니다.{% endif %}</p>
+  <p>분산 계좌는 직전 평가액을 보유 기간으로 나눈 금액과 보유 현금 중 작은 쪽을 최대 3종목에 나눕니다. 집중 계좌는 빈자리에 맞춰 현금을 나누고 이미 보유한 종목을 건너뜁니다. 당일 시가로 진입해 정해진 거래일의 종가로 청산하며 매도 대금은 다음 거래일부터 씁니다.</p>
+  <p>왕복 비용 {{ books.cost_pct }}%를 진입 시 한 번 반영합니다. 누적 비용은 초기 원금 대비 비율입니다. 지수 계좌도 같은 날 같은 현금 비율과 비용을 적용합니다. 기준은 {{ '종목이 속한 코스피 또는 코스닥 지수이며 공통 기준은 모든 종목에 코스피를 적용합니다' if m=='KRX' else 'S&P 500입니다' }}.</p>
+  <p>평가액에 미청산 보유분을 포함합니다. 승률은 비용 차감 후 이익이 난 청산 건의 비율입니다. 최대 낙폭은 최초 원금부터 계산한 고점 대비 최대 하락률입니다. 비용 2배와 한 거래일 지연은 각각 다시 계산한 순수익률입니다.</p>
+  <p>자료 누락일은 신규 진입을 건너뛰고 기존 보유분은 계속 평가합니다. 가격 10일과 평가 종료일 또는 누락일이 다르면 상대 성과를 비웁니다. 결과는 자동 매매나 기존 판정에 반영하지 않습니다.</p>
+  <small>{{ books.rules_version }}</small>
+ </details>
+ {% endif %}
+</section>

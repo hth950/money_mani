@@ -76,6 +76,11 @@ def test_clocks_strict_date_indices_cost_and_freeze(database):
         assert [r["net_pct"] for r in rows] == pytest.approx([9.69, 19.69])
         assert [r["double_cost_net_pct"] for r in rows] == pytest.approx([9.38, 19.38])
         assert [r["index_pct"] for r in rows] == pytest.approx([2, 5])
+        marks = list(db.execute("SELECT * FROM swing_account_marks ORDER BY session_date,ticker"))
+        assert len(marks) == 20  # 5 dates × 2 verified securities and their two benchmarks
+        assert {r["ticker"] for r in marks} == {"AAA", "BBB", "^KS11", "^KQ11"}
+        assert marks[0]["session_date"] == "2026-07-21" and marks[-1]["session_date"] == "2026-07-27"
+        assert all(r["source"].startswith("label:") and r["opening"] == 100 for r in marks)
         for command in ("DELETE FROM swing_labels", "UPDATE swing_labels SET net_pct=999"):
             with pytest.raises(sqlite3.IntegrityError):
                 db.execute(command)
@@ -202,3 +207,29 @@ def test_listing_reuse_gap_or_board_change_cannot_cross_label(new_id, exchange, 
     result = performance.refresh(as_of="2025-06-06T21:01Z", fetch=fetch)
     assert result["inserted"] == expected
     assert result["reasons"] == ({} if expected else {"unverified_issuer_history": 1})
+
+
+@pytest.mark.parametrize("failing_stage", ["label_marks", "save_label_marks"])
+def test_research_failures_never_roll_back_labels(database, monkeypatch, failing_stage):
+    from web.services import swing_account_data
+
+    with connection.get_db() as db:
+        rid = add_run(db, "US", "2026-07-20", "2026-07-20T13:15:00Z", "2026-07-20T13:15:01Z")
+        member(db, rid, "AAA", "NASDAQ", "^GSPC")
+
+    def raise_error(*args):
+        raise RuntimeError("research failure")
+
+    monkeypatch.setattr(swing_account_data, failing_stage, raise_error)
+    calls = []
+
+    def fetch(market, ticker, start, end, *, board):
+        calls.append(ticker)
+        return bars(market, start, end, 5)
+
+    result = performance.refresh(as_of="2026-07-24T21:00:00Z", fetch=fetch)
+    assert result["inserted"] == 1 and result["unavailable"] == 0
+    assert sorted(calls) == ["AAA", "^GSPC"]
+    with connection.get_db() as db:
+        assert db.execute("SELECT count(*) FROM swing_labels").fetchone()[0] == 1
+        assert db.execute("SELECT count(*) FROM swing_account_marks").fetchone()[0] == 0

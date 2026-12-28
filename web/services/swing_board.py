@@ -399,6 +399,13 @@ def validation(market, version=None, *, now=None):
         except (ValueError, KeyError, TypeError, IndexError, AttributeError, OverflowError) as exc:
             logging.getLogger(__name__).warning("Study report unavailable for %s (%s)", market, type(exc).__name__)
             result["study"] = {"error": True, "applied": False}
+        try:
+            from web.services import swing_accounts
+            result["accounts"] = swing_accounts.report(db, market, active, now)
+        except Exception as exc:
+            # An optional research projection must never take down the original adjudication page.
+            logging.getLogger(__name__).warning("Account comparison unavailable for %s (%s)", market, type(exc).__name__)
+            result["accounts"] = {"error": True, "applied": False}
         result["versions"] = versions
         result["configured_version"] = current
         result["previous_version"] = bool(current and active and current != active)

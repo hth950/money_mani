@@ -160,6 +160,7 @@ def refresh(*, as_of=None, fetch=None, clock=None):
     measured = _save([], bad)
     reasons = Counter(row[3] for row in bad)
     for (market, _), batch in jobs.items():
+        account_marks = {}
         start = min(plan.dates[0] for _, plan in batch)
         end = max(plan.dates[-1] for _, plan in batch)
         indices = {row["benchmark"] for row, _ in batch}
@@ -171,7 +172,7 @@ def refresh(*, as_of=None, fetch=None, clock=None):
         for (_, ticker, board), tasks in instruments.items():
             prices = _history(fetch, market, ticker, board, start, end)
             observed = labels.recorded_at(as_of, clock).isoformat()
-            results, failures = [], []
+            results, failures, verified = [], [], []
             for row, plan in tasks:
                 benchmark = row["benchmark"]
                 values, reason = labels.measure(plan, prices, benchmarks[benchmark], labels.COST_PCT[market])
@@ -182,7 +183,23 @@ def refresh(*, as_of=None, fetch=None, clock=None):
                 else:
                     results.append((*key, plan.dates[0], plan.dates[-1], plan.entry_at,
                                     plan.exit_at, benchmark, *values, observed))
+                    verified.append((row, plan))
             measured += _save(results, failures)
+            if verified:
+                # Keep research failures outside the immutable label transaction.
+                try:
+                    from web.services import swing_account_data
+                    for row, plan in verified:
+                        for mark in swing_account_data.label_marks(
+                                market, row, plan, prices, benchmarks[row["benchmark"]], observed):
+                            account_marks.setdefault(mark[:3], mark)
+                except Exception as exc:
+                    log.warning("Account mark extraction failed for %s (%s)", ticker, type(exc).__name__)
+        if account_marks:
+            try:
+                swing_account_data.save_label_marks(account_marks.values())
+            except Exception as exc:
+                log.warning("Account mark storage failed for %s (%s)", market, type(exc).__name__)
     adjudications = _adjudicate_due(as_of, clock=clock)
     return {"label_version": labels.VERSION, "inserted": measured, "adjudicated": adjudications,
             "unavailable": sum(reasons.values()), "reasons": dict(reasons)}

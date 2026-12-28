@@ -411,5 +411,13 @@ def freeze(market, session, *, clock=inputs.utc_now):
         for m in members:
             m.pop("study", None)
         details["counts"] = {"UNAVAILABLE": len(members)}
-    return _save(market, session, version, cutoff, decided, "unavailable" if reason else "complete",
-                 reason, details, members, ranks)
+    result = _save(market, session, version, cutoff, decided, "unavailable" if reason else "complete",
+                   reason, details, members, ranks)
+    if not reason and not result.get("replay"):
+        try:
+            from web.services import swing_account_data
+            swing_account_data.capture(result["run_id"])
+        except Exception as exc:
+            log.warning("Research account input unavailable for run %s (%s)",
+                        result["run_id"], type(exc).__name__)
+    return result
