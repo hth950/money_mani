@@ -20,6 +20,7 @@ WINDOW = 60
 BOOTSTRAPS = 2000
 REPAIR_SESSIONS = 2
 CASH = (0.0, 0.0, 0.0)
+PRICE_COMPARISONS = frozenset(("C", "D", "study"))
 
 
 def _mean(values):
@@ -198,7 +199,7 @@ def _sensitivity(days, baskets, horizon, arm, names):
             remaining = day.picks(arm, symbol)
             alternate[symbol] = (_returns(remaining, outcomes), bool(remaining))
         base_price, alternate_price = None, {}
-        if arm in ("C", "D"):
+        if arm in PRICE_COMPARISONS:
             price_ids = day.picks("B")
             base_price = _returns(price_ids, outcomes)
             for mid in price_ids:
@@ -219,12 +220,12 @@ def _sensitivity(days, baskets, horizon, arm, names):
             benchmark = basket.net(symbol)
             if benchmark is not None:
                 basket_deltas.append(value[0] - benchmark)
-            if arm in ("C", "D"):
+            if arm in PRICE_COMPARISONS:
                 price = alternate_price.get(symbol, base_price)
                 if price is not None:
                     price_deltas.append(value[0] - price[0])
         series = {"net": nets, "index": indices, "basket": basket_deltas}
-        if arm in ("C", "D"):
+        if arm in PRICE_COMPARISONS:
             series["price"] = price_deltas
         passed = True
         for key, values in series.items():
@@ -421,7 +422,7 @@ def _gate(arm, stats, mature, axis_coverage, price_coverage, conflict_errors=0):
         "basket_ci_lower_positive": _positive(stats["vs_basket"]["ci_low_pct"]),
         "leave_one_out_positive": stats["leave_one_out"]["passed"],
     }
-    if arm in ("C", "D"):
+    if arm in PRICE_COMPARISONS:
         checks.update(price_pair_coverage_90pct=stats["vs_price"]["days"] >= required,
                       price_ci_lower_positive=_positive(stats["vs_price"]["ci_low_pct"]),
                       axis_coverage_90pct=axis_coverage is not None and axis_coverage >= 90)

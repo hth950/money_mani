@@ -96,6 +96,7 @@
  </details>
  {% endfor %}
 </section>
+{% if swing.study is defined %}{% include 'validation/_study.html' %}{% endif %}
 <section class="s-panel">
  <h2>최초 검증 판정 <small>10거래일 기준</small></h2>
  <p class="s-caption">60거래일을 모집하고 20거래일을 더 기다립니다. 성과 자료가 누락되면 두 거래일 내 복구를 시도한 뒤 한 번 판정합니다. 이후 데이터가 복구돼도 최초 판정은 그대로 유지합니다. 모든 기준을 통과해도 주문은 잠긴 상태로 유지됩니다.</p>

@@ -21,7 +21,9 @@ def swing_snapshot(request: Request):
 
 
 @router.get("/api/swing/validation")
-def swing_report(market: Literal["KRX", "US"], version: str | None = Query(None, max_length=80)):
+def swing_report(request: Request, market: Literal["KRX", "US"], version: str | None = Query(None, max_length=80)):
+    if getattr(getattr(request.state, "user", None), "role", None) != "owner":
+        raise HTTPException(status_code=403, detail="관리자만 검증 자료를 열람할 수 있습니다.")
     try:
         return swing_board.validation(market, version)
     except LookupError:
@@ -52,7 +54,7 @@ async def backtest_page(request: Request):
 def validation_page(request: Request, venue: Literal["KRX", "US"] = "KRX",
                     version: str | None = Query(None, max_length=80),
                     period: Literal["5", "10", "20"] = "10"):
-    report = swing_report(venue, version)
+    report = swing_report(request, venue, version)
     return templates.TemplateResponse(request, "validation/index.html", {
         "request": request, "swing": report, "period": period,
     })

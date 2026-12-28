@@ -293,6 +293,18 @@ def _enrich(data, rows, sources, save, deadline, clock):
         if (i + 1) % 10 == 0:
             save()
     save()
+    # New experiments have their own version. Keep ordinary price, news,
+    # portfolio and annual checkpoints intact even on optional source failures.
+    _study(data, rows, sources, save, deadline, clock)
+
+
+def _study(data, rows, sources, save, deadline, clock):
+    if not _needs_price_recheck(data) and clock() < deadline and not paused("supplement"):
+        try:
+            from pipeline import swing_study
+            swing_study.collect(data, rows, sources, save, deadline, clock)
+        except Exception as exc:
+            log.warning("Supplemental study incomplete for %s (%s)", data["market"], type(exc).__name__)
 
 
 def _us_rank_interrupted(data):
@@ -304,6 +316,13 @@ def _us_rank_interrupted(data):
                 for reason in source.get("rejected", {}).values()}
     return ("provider_http_rejected" not in failures
             and bool(failures & {"provider_5xx", "provider_connection_failed"}))
+
+
+def _needs_price_recheck(data):
+    if data["market"] == "US":
+        return not data.get("weekly_confirmation") and _us_rank_interrupted(data)
+    batch = data.get("krx_quote_batch") or {}
+    return batch.get("provisional") and batch.get("interrupted") and not batch.get("rejected")
 
 
 def prepare(market, session, *, clock=utc_now, confirm=False):
@@ -355,10 +374,10 @@ def prepare(market, session, *, clock=utc_now, confirm=False):
         for member in rows:
             old = previous.get(member["instrument_id"])
             if old and old["ticker"] == member["ticker"] and old["quote_evidence_id"] == member["quote_evidence_id"]:
-                member.update({k: old[k] for k in ("fundamental", "filings", "as_filed") if k in old})
+                member.update({k: old[k] for k in ("fundamental", "filings", "as_filed", "study") if k in old})
             else:
                 enrich.append(member)
-        data.update({k: prior[k] for k in ("macro", "holding_sectors") if k in prior})
+        data.update({k: prior[k] for k in ("macro", "holding_sectors", "study") if k in prior})
 
     def save():
         return save_preparation(market, session, version, data, clock(), cutoff)
@@ -369,19 +388,20 @@ def prepare(market, session, *, clock=utc_now, confirm=False):
                 if revision else save())
     if not received:
         return {"status": "missing", "reason": "prices_arrived_after_cutoff"}
-    if enrich:
+    if enrich or revision:
         sources = ShadowSources()
         try:
-            _enrich(data, enrich, sources, save, cutoff - timedelta(seconds=30), clock)
+            if enrich:
+                _enrich(data, enrich, sources, save, cutoff - timedelta(seconds=30), clock)
+            else:
+                # The confirmation may follow an interrupted optional batch
+                # even when all weekly listings retained their identity.
+                _study(data, rows, sources, save, cutoff - timedelta(seconds=30), clock)
         except Exception:
             log.exception("Supplemental inputs incomplete for %s", market)
         finally:
             sources.close()
-    batch = data.get("krx_quote_batch") or {}
-    krx_retry = (market == "KRX" and batch.get("provisional") and batch.get("interrupted")
-                 and not batch.get("rejected"))
-    us_retry = market == "US" and not confirm and _us_rank_interrupted(data)
-    if (krx_retry or us_retry) and clock() + timedelta(minutes=15) < cutoff:
+    if _needs_price_recheck(data) and clock() + timedelta(minutes=15) < cutoff:
         delta["recheck_prices"] = True
     return {"status": data["status"], "reason": data.get("reason"), "version": version,
             "eligible": len(rows), "members": len(data["members"]), **delta}

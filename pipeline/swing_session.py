@@ -373,13 +373,24 @@ def freeze(market, session, *, clock=inputs.utc_now):
         scorer = None
     missing = not data or data.get("status") == "missing"
     members, ranks = assess(data, news, market, cutoff, comparator, positions, scorer)
-    details = {k: v for k, v in data.items() if k not in ("members", "prices", "holding_sectors")}
+    details = {k: v for k, v in data.items() if k not in ("members", "prices", "holding_sectors", "study")}
     details["price_evidence"] = price_evidence(data, members, spec.get("watchlist", []), cutoff)
     details.update(policy=spec, news={k: v for k, v in news.items() if k != "by_ticker"},
                    counts=dict(Counter(m["action"] for m in members)),
                    discovery=[{"ticker": key, "events": result["events"]}
                               for key, result in news.get("by_ticker", {}).items()
                               if key not in {m["ticker"] for m in members}])
+    # The price basket, decisions, portfolio risk and A–E ranks are already
+    # fixed. A failed auxiliary check must not remove that independent audit.
+    if data.get("study") and not paused("supplement"):
+        try:
+            from scoring import swing_study
+            details["study"] = swing_study.freeze(data, members, ranks, cutoff, filings=not paused("filings"))
+        except Exception as exc:
+            log.warning("Study unavailable for %s (%s)", market, type(exc).__name__)
+    if "study" not in details:
+        for member in members:
+            member.pop("study", None)
     decided = clock()
     reason = ""
     if decided >= opening:
@@ -396,6 +407,9 @@ def freeze(market, session, *, clock=inputs.utc_now):
             m.update(eligible=False, action="UNAVAILABLE", direction="FLAT",
                      decision_reason="장전 자료 또는 확정 시각을 검증하지 못했습니다.")
         ranks = []
+        details.pop("study", None)
+        for m in members:
+            m.pop("study", None)
         details["counts"] = {"UNAVAILABLE": len(members)}
     return _save(market, session, version, cutoff, decided, "unavailable" if reason else "complete",
                  reason, details, members, ranks)

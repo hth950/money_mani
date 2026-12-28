@@ -90,6 +90,14 @@ main.container:has(.swing),main.container.swing { max-width:1232px; width:100%; 
 .swing .s-table th:first-child { text-align:left; font-weight:580; }
 .swing .s-table thead th { color:var(--mm-faint); font-size:13px; background:#f6f9f7; font-weight:540; }
 .swing .s-table tbody tr:hover>* { background:#fafcfa; }
+.s-study h3 { margin:24px 0 8px; }
+.s-study .s-grid>.s-scroll { min-width:0; }
+.s-study .s-scroll:focus-visible { outline:2px solid var(--mm-green); outline-offset:3px; }
+.s-study .s-table th:first-child { position:sticky; left:0; z-index:1; box-shadow:1px 0 var(--mm-line); }
+@media (max-width:600px) {
+  .s-study .s-grid { grid-template-columns:minmax(0,1fr); gap:0; }
+  .s-study .s-table th:first-child { max-width:110px; white-space:normal; word-break:keep-all; }
+}
 .s-progress { margin:15px 0 10px; font-size:14px; }
 .s-progress progress { display:block; width:100%; height:7px; margin:7px 0; border:0; border-radius:5px; accent-color:var(--mm-green); background:#e5eeea; }
 .s-progress progress::-webkit-progress-bar { background:#e5eeea; }

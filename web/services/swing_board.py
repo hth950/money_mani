@@ -226,6 +226,7 @@ def _quality(db, run, details, jobs, *, owner=False):
                     coverage[key] += row[key + "_status"] == "available"
                 coverage["as_filed"] += row["financial_at"] is not None
                 coverage["comparable"] += row["financial_status"] == "comparable"
+                coverage["period_label_match"] += row["financial_status"] == "period_label_match"
                 coverage["annual_match"] += row["amounts_match"] == 1
                 coverage["proxy"] += row["liquidity_method"] == "close_times_shares_proxy"
                 coverage["regular_close"] += bool(row["close_source"])
@@ -388,6 +389,16 @@ def validation(market, version=None, *, now=None):
             raise LookupError("unknown version")
         active = version or (versions[0] if versions else "")
         result = _report(db, market, active, now)
+        try:
+            from web.services import swing_study
+            study = result["study"] = swing_study.report(db, market, active, now)
+            if study["latest"]:
+                study["latest"]["time_kst"] = kst(study["latest"]["checkpoint"], year=True)
+            if study.get("window"):
+                study["window"]["deadline_kst"] = kst(study["window"]["deadline"], year=True)
+        except (ValueError, KeyError, TypeError, IndexError, AttributeError, OverflowError) as exc:
+            logging.getLogger(__name__).warning("Study report unavailable for %s (%s)", market, type(exc).__name__)
+            result["study"] = {"error": True, "applied": False}
         result["versions"] = versions
         result["configured_version"] = current
         result["previous_version"] = bool(current and active and current != active)

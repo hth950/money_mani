@@ -14,6 +14,7 @@ from datetime import date, datetime, timedelta, timezone
 import pandas as pd
 import requests
 
+from market_data import fiscal_weeks
 from market_data.kis_data_client import KisDataClient
 from utils.config_loader import get_env
 
@@ -271,6 +272,7 @@ class ShadowSources:
         self.kis = None
         self.sec_tickers = None
         self.sec_submissions = {}
+        self.sec_fiscal_weeks = {}
         self.dart_cache = {}
         self.dart_corps = None
         self.benchmark_cache = {}
@@ -432,6 +434,12 @@ class ShadowSources:
         keys = ("period_end", "basis", "currency") + (("period_start",) if provider == "sec" else ("statement_scope",))
         if (not all(as_filed.get(k) and as_filed[k] == reference.get(k) for k in keys)
                 or result["metric"] != ("profit_margin" if provider == "sec" else "roe")):
+            if provider == "sec" and annual_reference is not None and result["metric"] == "profit_margin":
+                period = fiscal_weeks.reconcile(ticker, as_filed, reference, self.sec_fiscal_weeks.get(ticker))
+                if period is not None:
+                    # Same annual report under different dates: a diagnostic, never a comparison.
+                    return {**result, "status": "period_label_match", "reason": "vendor_month_end_labels",
+                            "period_reconciliation": period}
             return {**result, "status": "basis_unverified", "reason": "incumbent_period_or_basis_unverified"}
         matches, amounts = {}, {}
         for field in ("numerator", "denominator"):
@@ -451,6 +459,7 @@ class ShadowSources:
                 "difference": as_filed["value"] - ratio}
 
     def _sec_financial(self, ticker: str, observed_at: datetime) -> tuple[dict | None, str | None]:
+        self.sec_fiscal_weeks.pop(ticker, None)
         if ticker not in self.sec_submissions:
             return None, "sec_submissions_unavailable"
         cik, recent = self.sec_submissions[ticker]
@@ -478,10 +487,13 @@ class ShadowSources:
                 break
             amounts = _annual_sec_margin(payload.get("facts", {}), accession, period)
             if amounts is not None:
-                return {**amounts, "accession": accession, "period_end": period, "form": form,
-                        "available_at": accepted.isoformat(), "availability_precision": "accepted_at",
-                        "age_days": (observed_at - accepted).days,
-                        "basis": "annual_profit_loss_over_total_revenue"}, None
+                report = {**amounts, "accession": accession, "period_end": period, "form": form,
+                          "available_at": accepted.isoformat(), "availability_precision": "accepted_at",
+                          "age_days": (observed_at - accepted).days,
+                          "basis": "annual_profit_loss_over_total_revenue"}
+                self.sec_fiscal_weeks[ticker] = fiscal_weeks.sec_evidence(
+                    payload["facts"], recent, cik, report, observed_at)
+                return report, None
         return None, "annual_fact_pair_unavailable_for_verified_accession"
 
     def _dart_financial(self, ticker: str, observed_at: datetime) -> tuple[dict | None, str | None]:
