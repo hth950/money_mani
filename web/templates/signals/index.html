@@ -23,7 +23,10 @@
 {% endif %}
 <div class="s-grid s-venues">
 {% for m in board.markets|sort(attribute='next_at')|sort(attribute='active', reverse=true) %}
-  <section class="s-panel s-market" aria-labelledby="venue-{{ m.market }}">
+  <section class="s-panel s-market" aria-labelledby="venue-{{ m.market }}"
+           {% if m.active and m.recommendations.opening_at %}data-open-market="{{ m.market }}"
+           data-open-session="{{ m.session }}" data-bell="{{ m.recommendations.opening_at }}"
+           data-server-time="{{ board.as_of_utc }}"{% endif %}>
     <div class="s-row">
       <h2 id="venue-{{ m.market }}">{{ m.label }} <small>{{ m.market }}</small></h2>
       {{ state(m.phase) }}
@@ -51,7 +54,7 @@
           </div>
           {% if counts.BUY or counts.CONDITIONAL %}
             {% if m.phase == 'live' %}
-              <p>시가 조건 종료 · 장전 기록입니다. 장중 가격에는 적용하지 않습니다.</p>
+              <p>시가 조건 종료 · 장중 가격은 적용하지 않습니다. 시가 판정은 일봉으로 다시 확인합니다.</p>
             {% else %}
               <p>{{ m.opening }} 한국 시각, 정규장 시가가 범위 안에 있을 때만 유효합니다.</p>
             {% endif %}
@@ -157,6 +160,19 @@
           <dd>{{ q.macro.get('details',{}).get('vix') or reason(q.macro.status) }}</dd></div>
       {% endif %}
       <div><dt>뉴스 수집</dt><dd>{{ state(n.status or 'waiting') }}</dd></div>
+      {% if n.get('sources') %}
+        {% set limited = namespace(sites=[]) %}
+        {% for provider,counts in n.sources.items() if counts.get('rate_limited') %}
+          {% set limited.sites = limited.sites + [{'duckduckgo':'DuckDuckGo', 'naver':'네이버'}.get(provider,provider.split(':')[-1])] %}
+        {% endfor %}
+        {% if limited.sites %}<div><dt>요청 제한</dt><dd>{{ limited.sites|join(', ') }}</dd></div>{% endif %}
+      {% endif %}
+      {% if n.get('fallback') and n.fallback.needed %}
+        {% set backup = n.fallback %}
+        <div><dt>추가 발행사 확인</dt><dd>
+          {% if backup.used %}{{ backup.attempts|length }}곳 · 기사 {{ backup.new_articles }}건 추가{% else %}건너뜀{% endif %}
+        </dd></div>
+      {% endif %}
       <div><dt>분석 기사 / 도메인</dt><dd>{{ n.article_count|default('—') }} / {{ n.domain_count|default('—') }}</dd></div>
       <div><dt>발행 시각 해석 / 24시간 이내</dt><dd>{{ ratio(n.parse_rate) }} / {{ ratio(n.fresh_24h_ratio) }}</dd></div>
       <div><dt>중복·재게시 / 전체 검색 결과</dt><dd>{% if n.result_count %}{{ n.duplicates }} / {{ n.result_count }} · {{ ratio(n.duplicate_ratio) }}{% else %}—{% endif %}</dd></div>
@@ -213,6 +229,14 @@
           <p class="s-caption">공시와 외부 연간 재무제표의 회계 기간·통화·산식이 모두 확인된 종목만 비교합니다.</p>
         {% endif %}
         <div><dt>모델 응답 확인율</dt><dd>{{ ratio(n.llm_parse_rate) }}</dd></div>
+        {% if n.get('fallback') and n.fallback.needed %}
+          {% set backup = n.fallback %}
+          <div><dt>보완 사유</dt><dd>{% for why in backup.reasons %}{{ {'search_rate_limited':'검색 요청 제한','search_error':'검색 오류','insufficient_articles':'기사 부족','insufficient_domains':'출처 부족'}.get(why,'수집 부족') }}{% if not loop.last %} · {% endif %}{% endfor %}</dd></div>
+          {% for a in backup.attempts %}
+          <div><dt>{{ a.publisher }}</dt><dd>{% if a.status=='ok' %}{{ a.new_articles }}건 추가{% elif a.status=='rate_limited' %}요청 제한{% elif a.status=='empty' %}기사 없음{% else %}수집 실패{% endif %}</dd></div>
+          {% endfor %}
+          <div><dt>보완 종료 사유</dt><dd>{{ {'no_batch_space':'분석 묶음에 빈자리 없음','model_budget_spent':'일일 분석 한도 도달','cutoff_near':'마감 임박','analysis_headroom':'기존 기사 분석 시간 확보','time_limit':'추가 수집 시간 종료','feeds_exhausted':'발행사 확인 완료'}.get(backup.stopped,'확인 종료') }}</dd></div>
+        {% endif %}
         {% if n.get('length_limited_calls') %}
           <div><dt>응답 길이 제한으로 중단</dt><dd>{{ n.length_limited_calls }}회</dd></div>
           <p class="s-caption">모델이 응답을 끝내지 못한 기사 묶음은 제외했습니다. 같은 요청은 다시 보내지 않습니다.</p>
@@ -308,6 +332,7 @@
 {% endfor %}
 </div>
 <p class="s-caption">다음 거래 가능 시가부터 수익을 측정합니다. 60거래일 모집 후 20거래일 만기까지 확인하며 검증을 통과해도 신규 진입 잠금은 유지됩니다.</p>
+<script defer src="/static/swing-opening.js?v=20261229.1"></script>
 {% else %}
 <p>장전 자료를 확인하고 있습니다.</p>
 {% endif %}

@@ -11,10 +11,14 @@ import argparse
 import hashlib
 import json
 import logging
+import queue
 import re
 import sqlite3
+import threading
+import time
 import unicodedata
 from collections import Counter
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
@@ -27,7 +31,7 @@ from llm.client import (
     CompletionLengthError, DEEPSEEK_FLASH, InvalidCompletionError, OpenRouterClient,
     UnconfirmedCompletionError, create_llm_client,
 )
-from pipeline.web_search import KR_REGION, US_REGION, WebSearcher
+from pipeline.web_search import FEED_SECONDS, KR_REGION, US_REGION, WebSearcher
 from web.db.connection import get_db
 from web.services.decision_label_service import EXCHANGES, exchange_schedule
 
@@ -46,6 +50,12 @@ BATCH_SIZE = 20
 DEEPSEEK_NEWS_TOKENS = 16_384
 # New articles accepted from one publisher feed in one run.
 FEED_LIMIT = 10
+# No fallback feed is started after this much time. The run waits FEED_SECONDS for each one.
+FALLBACK_SECONDS = 30
+# Kept free before the cutoff for each model request that a run may still make. The DeepSeek
+# client can use two 10-second connect timeouts, 3 seconds of backoff, and a last attempt of
+# 10 seconds to connect and 120 to read.
+MODEL_CALL_SECONDS = 160
 # Model requests per run, and per exchange-local day across all runs.
 CALLS_PER_RUN = 2
 DAILY_CALLS = {"KRX": 7, "US": 8}
@@ -176,6 +186,16 @@ _SCHEMA = (
     )""",
     """CREATE INDEX IF NOT EXISTS idx_swing_news_events_analysis
         ON swing_news_events(analysis_id)""",
+    # One row per run, also when no fallback was needed. Older sessions have none.
+    """CREATE TABLE IF NOT EXISTS swing_news_fallbacks (
+        id INTEGER PRIMARY KEY,
+        market TEXT NOT NULL,
+        session_date TEXT NOT NULL,
+        completed_at TEXT NOT NULL,
+        details_json TEXT NOT NULL
+    )""",
+    """CREATE INDEX IF NOT EXISTS idx_swing_news_fallbacks_window
+        ON swing_news_fallbacks(market, session_date, completed_at)""",
 )
 
 _PROMPT = """You extract company events from news for a research record. Do not give trading advice.
@@ -664,7 +684,7 @@ def _store_retrieval(db, market: str, win: Window, retrieval: dict) -> int:
                 (market, win.session_date, article["title_key"], article["url_key"]),
             ).fetchone():
                 article["reason"] = "duplicate_title"
-            elif publisher and accepted >= FEED_LIMIT:
+            elif publisher and accepted >= retrieval.get("limit", FEED_LIMIT):
                 article["reason"] = "over_limit"
         usable = article["reason"] is None
         if usable:
@@ -710,12 +730,12 @@ def _balanced(articles: list[dict]) -> list[dict]:
     return [article for _, article in sorted(ranked, key=lambda entry: entry[0])]
 
 
-def _claim_articles(db, market: str, win: Window, model: str | None, now: datetime) -> list[dict]:
-    """Reserve unanswered articles, within the call budget. The rest stay pending.
+def _unanswered(db, market: str, win: Window, now: datetime) -> list[dict]:
+    """Articles that no finished or running analysis covers.
 
     An answer paid for under an earlier VERSION is neither requested again nor reused.
     """
-    articles = _rows(
+    return _rows(
         db, """SELECT * FROM swing_news_articles a WHERE market = ? AND session_date = ? AND NOT EXISTS (
                    SELECT 1 FROM swing_news_analysis_articles m JOIN swing_news_analyses n ON n.id = m.analysis_id
                    WHERE m.article_id = a.article_id AND (
@@ -724,6 +744,143 @@ def _claim_articles(db, market: str, win: Window, model: str | None, now: dateti
                ORDER BY published_at DESC, article_id""",
         (market, win.session_date, _iso(now - CLAIM_TTL)),
     )
+
+
+def _coverage(db, market: str, win: Window, now: datetime) -> dict:
+    """Count the validated evidence that the window's minimum applies to."""
+    usable, _ = article_snapshot(db, market, win.session_date, min(now, win.cutoff), VERSION)
+    return {"articles": len(usable), "domains": len({a["publisher_domain"] for a in usable.values()} - {None})}
+
+
+def _shortages(coverage: dict) -> list[str]:
+    return [reason for reason, short in (
+        ("insufficient_articles", coverage["articles"] < MIN_ARTICLES),
+        ("insufficient_domains", coverage["domains"] < MIN_DOMAINS)) if short]
+
+
+def _room(db, market: str, win: Window, now: datetime, short: bool) -> tuple[int, int]:
+    """How many articles the next fallback feed may add, and the model requests then due.
+
+    With enough coverage they only fill batches that are requested anyway, so they never
+    cause another model request. A shortage may use the run's whole budget.
+    """
+    waiting = len(_unanswered(db, market, win, now))
+    calls = min(CALLS_PER_RUN, _calls_left(db, market, now))
+    if not short:
+        calls = min(calls, -(-waiting // BATCH_SIZE))
+    room = min(FEED_LIMIT, max(0, calls * BATCH_SIZE - waiting))
+    return room, min(calls, -(-(waiting + room) // BATCH_SIZE))
+
+
+def _fetch_reserve(searcher, feed) -> dict:
+    """Read one optional feed, turning every failure into a fixed code.
+
+    The wait is bounded here because a server that trickles data can outlast the socket
+    timeouts. An abandoned read ends on its own and its answer is dropped.
+    """
+    answers: queue.SimpleQueue = queue.SimpleQueue()
+
+    def read():
+        try:
+            answers.put(searcher.fetch_feed(feed))
+        except Exception as exc:
+            logger.error("Fallback feed %s failed: %s", feed.publisher, type(exc).__name__)
+            answers.put({"status": "error", "error": "FeedFailure"})
+
+    threading.Thread(target=read, name="swing-news-fallback", daemon=True).start()
+    try:
+        answer = answers.get(timeout=FEED_SECONDS)
+    except queue.Empty:
+        answer = {"status": "error", "error": "FeedTimeout"}
+    if isinstance(answer, dict):
+        status, items, error = (answer.get(key) for key in ("status", "results", "error"))
+        if status in ("rate_limited", "error"):
+            named = isinstance(error, str) and re.fullmatch(r"[A-Za-z_]{1,60}", error)
+            return {"status": status, "error": error if named else "FeedFailure", "results": []}
+        if status in ("ok", "empty") and isinstance(items, list):
+            return {"status": "ok" if items else "empty", "error": None, "results": items}
+    return {"status": "error", "error": "MalformedAnswer", "results": []}
+
+
+def _store_reserve(db, market: str, win: Window, retrieval: dict) -> int:
+    """Store one optional feed completely, or only the fact that it failed."""
+    db.execute("SAVEPOINT reserve_feed")
+    try:
+        items = retrieval["results"]
+        dated = sum(isinstance(item, dict) and parse_published(item.get("date")) is not None for item in items)
+        if items and dated / len(items) < MIN_PARSE_RATE:
+            # Its undated rows would count against the date threshold of the working sources.
+            retrieval.update(status="error", error="UndatedFeed", results=[])
+        added = _store_retrieval(db, market, win, retrieval)
+    except Exception as exc:
+        logger.error("Fallback answer of %s was unusable: %s", retrieval["publisher"], type(exc).__name__)
+        db.execute("ROLLBACK TO reserve_feed")
+        retrieval.update(status="error", error="MalformedAnswer", results=[])
+        added = _store_retrieval(db, market, win, retrieval)
+    db.execute("RELEASE reserve_feed")
+    return added
+
+
+def _fall_back(searcher, market: str, win: Window, retrievals: list[dict], transaction, clock) -> dict:
+    """Read reserve publishers after a limited or failed search, or with too little coverage.
+
+    The regular results are already stored. Each reserve feed is requested at most once and
+    stored on its own, so one bad feed cannot affect the others. A feed starts only while its
+    read and every model request then due still fit before the cutoff. ``transaction`` opens
+    a database transaction, and none is open during a request.
+    """
+    region = SOURCES[market][0]
+    failed = {r["status"] for r in retrievals if "publisher" not in r}
+    reasons = [f"search_{status}" for status in ("rate_limited", "error") if status in failed]
+    with transaction() as db:
+        before = _coverage(db, market, win, _utc(clock()))
+    reasons += _shortages(before)
+    report = {"status": "not_needed", "needed": bool(reasons), "used": False, "reasons": reasons, "stopped": None,
+              "new_articles": 0, "coverage_before": before, "coverage_after": before, "attempts": []}
+    started = time.monotonic()
+    asked = {r["query"] for r in retrievals}
+    feeds = [feed for feed in searcher.fallback_feeds(region) if feed.url not in asked] if reasons else []
+    for feed in feeds:
+        now = _utc(clock())
+        with transaction() as db:
+            short = bool(_shortages(report["coverage_after"]))
+            room, calls = _room(db, market, win, now, short)
+            budget = _calls_left(db, market, now)
+        left = (win.cutoff - now).total_seconds()
+        if left <= FEED_SECONDS:
+            report["stopped"] = "cutoff_near"
+        elif not budget:
+            report["stopped"] = "model_budget_spent"
+        elif not room:
+            report["stopped"] = "no_batch_space"
+        elif left <= FEED_SECONDS + calls * MODEL_CALL_SECONDS:
+            report["stopped"] = "analysis_headroom"
+        elif time.monotonic() - started >= FALLBACK_SECONDS:
+            report["stopped"] = "time_limit"
+        if report["stopped"]:
+            break
+        retrieval = {**_fetch_reserve(searcher, feed), "provider": f"fallback:{feed.publisher}", "query": feed.url,
+                     "region": region, "completed_at": _utc(clock()), "publisher": feed.publisher,
+                     "limit": room}
+        with transaction() as db:
+            added = _store_reserve(db, market, win, retrieval)
+            report["coverage_after"] = _coverage(db, market, win, _utc(clock()))
+        report["used"] = True
+        report["new_articles"] += added
+        report["attempts"].append({"publisher": feed.publisher, "status": retrieval["status"],
+                                   "error": retrieval["error"], "new_articles": added})
+    if reasons:
+        report["status"] = "used" if report["used"] else "skipped"
+        report["stopped"] = report["stopped"] or "feeds_exhausted"
+    with transaction() as db:
+        db.execute("INSERT INTO swing_news_fallbacks (market, session_date, completed_at, details_json) "
+                   "VALUES (?, ?, ?, ?)", (market, win.session_date, _iso(clock()), _json(report)))
+    return report
+
+
+def _claim_articles(db, market: str, win: Window, model: str | None, now: datetime) -> list[dict]:
+    """Reserve unanswered articles, within the call budget. The rest stay pending."""
+    articles = _unanswered(db, market, win, now)
     articles = _balanced(articles)[:BATCH_SIZE * min(CALLS_PER_RUN, _calls_left(db, market, now))]
     claims = []
     for offset in range(0, len(articles), BATCH_SIZE):
@@ -755,6 +912,13 @@ def _publish_answers(market: str, win: Window, resolver, clock) -> None:
             _apply_answer(db, analysis, resolver, _utc(clock()))
 
 
+@contextmanager
+def _write():
+    with get_db() as db:
+        db.execute("BEGIN IMMEDIATE")
+        yield db
+
+
 def collect(market: str, *, searcher=None, llm=None, resolver=None, clock=utc_now) -> dict:
     """Retrieve and analyze news for the market's next session.
 
@@ -776,7 +940,8 @@ def collect(market: str, *, searcher=None, llm=None, resolver=None, clock=utc_no
         # Without it every event would be rejected after paying for the analysis.
         return {**result, "status": "missing", "reason": "instrument_master_unavailable"}
 
-    retrievals = _retrieve(searcher or WebSearcher(SOURCES[market][0]), market, win, clock)
+    searcher = searcher or WebSearcher(SOURCES[market][0])
+    retrievals = _retrieve(searcher, market, win, clock)
     model = llm_error = None
     try:
         llm = llm or create_llm_client()
@@ -790,6 +955,11 @@ def collect(market: str, *, searcher=None, llm=None, resolver=None, clock=utc_no
         db.execute("BEGIN IMMEDIATE")
         for retrieval in retrievals:
             result["new_articles"] += _store_retrieval(db, market, win, retrieval)
+
+    result["fallback"] = _fall_back(searcher, market, win, retrievals, _write, clock)
+    result["new_articles"] += result["fallback"]["new_articles"]
+
+    with _write() as db:
         now = _utc(clock())
         # An answer that arrives after the freeze can no longer be used.
         claims = _claim_articles(db, market, win, model, now) if now < win.cutoff else []
@@ -847,12 +1017,14 @@ def collect(market: str, *, searcher=None, llm=None, resolver=None, clock=utc_no
 def preview(market: str, *, searcher=None, clock=utc_now) -> dict:
     """Show what a run would retrieve, without a model call or a write to the real database."""
     win = next_window(market, clock())
-    retrievals = _retrieve(searcher or WebSearcher(SOURCES[market][0]), market, win, clock)
+    searcher = searcher or WebSearcher(SOURCES[market][0])
+    retrievals = _retrieve(searcher, market, win, clock)
     db = sqlite3.connect(":memory:")
     try:
         ensure_schema(db)
         for retrieval in retrievals:
             _store_retrieval(db, market, win, retrieval)
+        fallback = _fall_back(searcher, market, win, retrievals, lambda: nullcontext(db), clock)
         now = _utc(clock())
         observed = window(db, market, win.session_date, now)
         articles = _balanced(_rows(db, "SELECT * FROM swing_news_articles ORDER BY published_at DESC, article_id"))
@@ -860,7 +1032,9 @@ def preview(market: str, *, searcher=None, clock=utc_now) -> dict:
             **{key: observed[key] for key in (
                 "market", "session_date", "window_start", "cutoff", "sources", "parse_rate", "fresh_24h_ratio",
                 "result_count", "discarded_results", "usable_article_count")},
-            "errors": {r["provider"]: r["error"] for r in retrievals if r["error"]},
+            "errors": {**{r["provider"]: r["error"] for r in retrievals if r["error"]},
+                       **{f"fallback:{a['publisher']}": a["error"] for a in fallback["attempts"] if a["error"]}},
+            "fallback": fallback,
             "usable_by_publisher": dict(Counter(a["publisher_domain"] or "portal" for a in articles)),
             # With enough input, the missing analysis is the only thing left.
             "input_sufficient": observed["reason"] == "analysis_pending",
@@ -931,6 +1105,8 @@ def window(db, market: str, session_date: str, cutoff: datetime) -> dict:
     and cost totals add up what the provider reported for ``usage_reported_calls`` of
     the ``model_calls``, and are None when it reported nothing. ``sources`` keeps each
     source's own statuses, also when the others were enough for an available window.
+    ``fallback`` is the latest run's report on the reserve feeds, or None when the
+    session was collected before those reports existed.
     """
     cutoff = _utc(cutoff)
     win = session_window(market, session_date)
@@ -941,7 +1117,7 @@ def window(db, market: str, session_date: str, cutoff: datetime) -> dict:
         "model_calls": 0, "usage_reported_calls": 0, "prompt_tokens": None, "completion_tokens": None,
         "cost_usd": None, "model": None, "version": VERSION, "by_ticker": {}, "usable_article_count": 0, "pending_count": 0,
         "retrievals": {}, "sources": {}, "rejected_events": {},
-        "length_limited_calls": 0, "unconfirmed_calls": 0,
+        "length_limited_calls": 0, "unconfirmed_calls": 0, "fallback": None,
     }
     if win is None:
         return result
@@ -957,6 +1133,12 @@ def window(db, market: str, session_date: str, cutoff: datetime) -> dict:
                WHERE market = ? AND session_date = ? AND completed_at <= ? ORDER BY id""", scope):
         retrievals[row["status"]] += 1
         sources.setdefault(row["provider"], Counter())[row["status"]] += 1
+    # A database written before this table existed stays readable.
+    if db.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'swing_news_fallbacks'").fetchone():
+        report = db.execute(
+            """SELECT details_json FROM swing_news_fallbacks
+               WHERE market = ? AND session_date = ? AND completed_at <= ? ORDER BY id DESC LIMIT 1""", scope).fetchone()
+        result["fallback"] = json.loads(report[0]) if report else None
     sightings = _rows(
         db, """SELECT s.article_id, s.url, s.title, s.published_at, s.reason
                FROM swing_news_sightings s JOIN swing_news_retrievals r ON r.id = s.retrieval_id

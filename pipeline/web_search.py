@@ -49,6 +49,21 @@ FEEDS = {
     ),
 }
 
+# Read in this order, and only when the regular sources fall short. Their publishers and
+# hosts differ from FEEDS, so a limited site is not asked again.
+FALLBACK_FEEDS = {
+    US_REGION: (
+        Feed("cnbc.com", "https://www.cnbc.com/id/100003114/device/rss/rss.html", frozenset({"www.cnbc.com"})),
+        Feed("benzinga.com", "https://www.benzinga.com/feed", frozenset({"www.benzinga.com"})),
+        Feed("bloomberg.com", "https://www.bloomberg.com/feeds/markets/news.rss", frozenset({"www.bloomberg.com"})),
+    ),
+    KR_REGION: (
+        Feed("fnnews.com", "https://www.fnnews.com/rss/r20/fn_realnews_stock.xml", frozenset({"www.fnnews.com"})),
+        Feed("asiae.co.kr", "https://view.asiae.co.kr/rss/stock.htm", frozenset({"view.asiae.co.kr"})),
+        Feed("newsis.com", "https://www.newsis.com/RSS/bank.xml", frozenset({"www.newsis.com"})),
+    ),
+}
+
 
 class FeedRejected(RuntimeError):
     """A feed answer broke a size, time, redirect or format rule."""
@@ -69,20 +84,26 @@ def _feed_text(value, limit: int) -> str:
     return " ".join(html.unescape(text).split())[:limit]
 
 
-def _download_feed(feed: Feed) -> bytes:
-    """Read one allowlisted feed within fixed redirect, size and time bounds."""
+def _download_feed(feed: Feed, limited: set[str]) -> bytes:
+    """Read one allowlisted feed within fixed redirect, size and time bounds.
+
+    ``limited`` collects the hosts that answered 429. They get no further request.
+    """
     deadline = time.monotonic() + FEED_SECONDS
     url = feed.url
     for _ in range(MAX_FEED_REDIRECTS + 1):
         parts = urlsplit(url)
         if parts.scheme != "https" or parts.netloc not in feed.hosts:
             raise FeedRejected("redirect left the allowlist")
+        if parts.netloc in limited:
+            raise SourceRateLimited(feed.publisher)
         with requests.get(url, headers={"User-Agent": "Mozilla/5.0 (compatible; RSS reader)"},
                           timeout=(5, 10), stream=True, allow_redirects=False) as resp:
             if resp.status_code in (301, 302, 303, 307, 308):
                 url = urljoin(url, resp.headers.get("Location", ""))
                 continue
             if resp.status_code == 429:
+                limited.add(parts.netloc)
                 raise SourceRateLimited(feed.publisher)
             if resp.status_code != 200:
                 raise FeedRejected(f"HTTP {resp.status_code}")
@@ -123,6 +144,7 @@ class WebSearcher:
 
     def __init__(self, region: str = KR_REGION):
         self._region = region
+        self._limited_hosts: set[str] = set()
         self._naver_client_id = get_env("NAVER_CLIENT_ID")
         self._naver_client_secret = get_env("NAVER_CLIENT_SECRET")
         self._naver_available = bool(
@@ -141,9 +163,13 @@ class WebSearcher:
     def feeds(self, region: str | None = None) -> tuple[Feed, ...]:
         return FEEDS.get(region or self._region, ())
 
+    def fallback_feeds(self, region: str | None = None) -> tuple[Feed, ...]:
+        return FALLBACK_FEEDS.get(region or self._region, ())
+
     def fetch_feed(self, feed: Feed) -> dict:
         """Read one publisher feed, reporting its status like ``fetch_news``."""
-        return self._attempt(feed.publisher, "RSS", lambda: _parse_feed(_download_feed(feed), feed.publisher))
+        return self._attempt(feed.publisher, "RSS", lambda: _parse_feed(
+            _download_feed(feed, self._limited_hosts), feed.publisher))
 
     def fetch_news(self, provider: str, query: str, max_results: int = 10,
                    region: str | None = None, timelimit: str | None = None) -> dict:

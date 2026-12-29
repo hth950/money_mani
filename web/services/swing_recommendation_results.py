@@ -15,6 +15,7 @@ from scoring import swing_recommendations as guidance
 from web.services import decision_label_service as calendar
 from web.services import swing_labels as labels
 from web.services import swing_metrics as metrics
+from web.services import swing_openings
 
 RECENT = 20
 PICKS = 3
@@ -381,6 +382,15 @@ def report(db, market, version, *, as_of, policy_version):
         missing_runs = len(set(planned) - set(recorded))
     recent = sorted(recommendations, key=lambda r: r["rank"])
     recent.sort(key=lambda r: r["session"], reverse=True)
+    # Provisional checks annotate the recent rows only. They never populate a mark,
+    # a label, an opening denominator or the frozen recommendation packet.
+    by_key = {(r["session_date"], m["ticker"]): r["id"] for r, m, _, _ in picks}
+    visible = [(by_key[r["session"], r["ticker"]], r) for r in recent[:RECENT]]
+    checks = swing_openings.observations(db, market, {rid for rid, _ in visible}, now)
+    for rid, row in visible:
+        preview = swing_openings.check(market, row, checks.get((rid, row["ticker"])))
+        if preview:
+            row["opening_check"] = preview
     return {
         "market": market, "version": version, "policy_version": policy_version,
         "label_version": labels.VERSION, "cost_pct": labels.COST_PCT[market], "applied": False,

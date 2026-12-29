@@ -116,6 +116,15 @@ DDL = (
         observed_at TEXT NOT NULL, source TEXT NOT NULL,
         PRIMARY KEY(market,session_date,instrument_id)
     )""",
+    """CREATE TABLE IF NOT EXISTS swing_opening_checks (
+        member_id INTEGER PRIMARY KEY, run_id INTEGER NOT NULL,
+        session_date TEXT NOT NULL, ticker TEXT NOT NULL, instrument_id TEXT NOT NULL,
+        source TEXT NOT NULL, opening REAL NOT NULL CHECK(opening>0 AND opening<1e12),
+        volume INTEGER NOT NULL CHECK(volume>0), quote_at TEXT,
+        requested_at TEXT NOT NULL, observed_at TEXT NOT NULL,
+        FOREIGN KEY(run_id,member_id) REFERENCES swing_members(run_id,id)
+    )""",
+    """CREATE INDEX IF NOT EXISTS idx_swing_opening_checks_run ON swing_opening_checks(run_id)""",
     """CREATE INDEX IF NOT EXISTS idx_swing_runs_version
        ON swing_runs(market,version,session_date)""",
 )
@@ -128,7 +137,7 @@ def ensure_schema(db):
         db.execute("ALTER TABLE swing_jobs ADD COLUMN attempts INTEGER NOT NULL DEFAULT 1")
     for table in ("swing_runs", "swing_members", "swing_ranks", "swing_decisions",
                   "swing_preparations", "swing_holding_events", "swing_exit_labels", "swing_disclosures",
-                  "swing_turnover_checks", "swing_account_signals", "swing_account_marks"):
+                  "swing_turnover_checks", "swing_account_signals", "swing_account_marks", "swing_opening_checks"):
         for operation in ("UPDATE", "DELETE"):
             db.execute(f"""CREATE TRIGGER IF NOT EXISTS {table}_no_{operation.lower()}
                 BEFORE {operation} ON {table} BEGIN

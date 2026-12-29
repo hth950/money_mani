@@ -27,6 +27,13 @@
         <small>{{ '조정 시 진입 범위' if rec.tier=='CONDITIONAL' else '진입 범위' }} · 정규장 시가</small>
         <strong>{{ amount(rec.low) }} ~ {{ amount(rec.high) }}</strong>
       </div>
+      {% if item.opening_check %}
+      <div class="s-open-check" data-open-ticker="{{ item.ticker }}" data-status="{{ item.opening_check.status }}"
+           role="status" aria-live="polite" aria-atomic="true">
+        <strong>{{ item.opening_check.title }}</strong>
+        <small>{{ item.opening_check.detail }}</small>
+      </div>
+      {% endif %}
       <dl>
         <div><dt>목표가</dt><dd>{{ amount(rec.target) }}</dd></div>
         <div><dt>손절 기준</dt><dd>{{ amount(rec.stop) }}</dd></div>

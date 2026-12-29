@@ -27,7 +27,7 @@
  {% for tier in recs.tiers %}
  <h3>{{ tier.title }} <small>{{ tier.count }}건 · {{ tier.days }}일</small></h3>
  {% if tier.count %}
- <p class="s-caption">시가 조건 충족 {{ tier.triggered }}건 · 미체결 {{ tier.unfilled }}건 · 시가 미확인 {{ tier.unverified }}건</p>
+  <p class="s-caption">일봉 기준 · 시가 조건 충족 {{ tier.triggered }}건 · 미체결 {{ tier.unfilled }}건 · 시가 미확인 {{ tier.unverified }}건</p>
  <div class="s-scroll" role="region" aria-label="{{ tier.title }} 기간별 성과" tabindex="0">
   <table class="s-table">
    <thead><tr><th>보유 기간</th><th>평균 순수익률</th><th>승률</th><th>지수 대비</th><th>가격 상위 3개 대비</th><th>종가 기준 최대 하락</th><th>평가 완료</th><th>만기 전</th><th>만기 후 미확인</th><th>미체결</th></tr></thead>
@@ -58,7 +58,12 @@
   <div class="s-mini-row"><strong>{{ r.name or r.ticker }}{% if r.name and r.name != r.ticker %} · {{ r.ticker }}{% endif %}</strong>
    <span>{{ r.session }} · {{ r.title }}</span></div>
   <p>기준가 {{ price(r.reference) }} · 진입 범위 {{ price(r.low) }} ~ {{ price(r.high) }}<br>
-   {% if r.entry=='filled' %}시가 {{ price(r.opening) }} · 조건 충족{% elif r.entry=='unfilled' %}시가 {{ price(r.opening) }} · 범위 밖이라 미체결{% elif r.entry=='conflict' %}시가 자료가 서로 달라 판정 보류{% else %}시가 확인 전{% endif %}</p>
+   {% if r.entry=='filled' %}시가 {{ price(r.opening) }} · 조건 충족{% elif r.entry=='unfilled' %}시가 {{ price(r.opening) }} · 범위 밖이라 미체결{% elif r.entry=='conflict' %}시가 자료가 서로 달라 판정 보류{% elif r.opening_check %}일봉 확인 전{% else %}시가 확인 전{% endif %}</p>
+  {% if r.opening_check %}
+    {% set preview = r.opening_check %}
+    <p class="s-caption">{{ preview.title }} · {{ preview.detail }}
+    {% if r.entry in ('filled','unfilled') and (r.entry=='filled') != (preview.status=='inside') %}<br>장중 판정과 달라 일봉 기준으로 정정했습니다.{% endif %}</p>
+  {% endif %}
   {% if r.entry!='unfilled' %}
   <p>{% for h,o in r.outcomes.items() %}{{ h }}일{% if h==r.horizon|string %}(제시 기간){% endif %}
    {% if o.status=='valid' %}{{ pct(o.net_pct) }}, 지수 대비 {{ pct(o.index_spread_pct,True,'%p') }}{% if o.adverse_pct is number %}, 종가 기준 최대 하락 {{ pct(o.adverse_pct) }}{% endif %}
@@ -87,6 +92,7 @@
  {% endif %}
  {% endif %}
  <details class="s-more"><summary>추천 성과 계산 기준</summary>
+  <p>개장 직후의 시가 판정은 잠정 기록입니다. 검증된 일봉이 확보된 뒤 조건 충족 건수를 집계하고, 평가 기간이 끝나면 수익률을 계산합니다.</p>
   <p>추천 당일 정규장 시가가 진입 범위 안에 있거나 경계와 같으면 진입한 것으로 봅니다. 범위를 벗어나면 미체결이며 수익률과 승률에서 뺍니다. 장중에 범위로 들어온 경우는 반영하지 않습니다.</p>
   <p>5·10·20거래일째 종가로 평가하고 왕복 비용 {{ recs.cost_pct }}%를 뺍니다. 손절가와 목표가는 참고용이며 도달해도 청산한 것으로 계산하지 않습니다. 승률은 비용을 뺀 수익이 양수인 비율입니다.</p>
   <p>가격 상위 3개 대비는 진입 조건 없이 B 상위 종목을 같은 비중으로 산 결과와의 평균 차이입니다. 해당 등급과 B의 성과가 모두 확인된 추천일만 짝지어 비교합니다. 전부 미체결인 날은 빠집니다.</p>

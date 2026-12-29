@@ -12,11 +12,11 @@ from market_data.calendar import (
 from pipeline.swing_controls import paused
 from utils.config_loader import load_config
 from web.db.connection import get_db
-from web.services import swing_store as store
+from web.services import swing_openings, swing_store as store
 
 log = logging.getLogger(__name__)
 ZONES = {"KRX": ZoneInfo("Asia/Seoul"), "US": ZoneInfo("America/New_York")}
-GROUPS = ("prepare", "news", "freeze", "holdings", "filings", "turnover", "settle")
+GROUPS = ("prepare", "news", "freeze", "opening", "holdings", "filings", "turnover", "settle")
 
 
 def utc_now():
@@ -33,6 +33,8 @@ def due(market: str, group: str, now: datetime):
     opening, closing = times
     minute = int((now - opening).total_seconds() // 60)
     after = int((now - closing).total_seconds() // 60)
+    if group == "opening" and now < closing and swing_openings.slot(opening, now):
+        return day, group
     if market == "US" and group == "turnover" and after >= 180:
         publication = us_half_day_publication(day)
         if publication and timedelta(minutes=30) <= now - publication < timedelta(hours=2):
@@ -98,6 +100,17 @@ def _claim(market, day, phase, now):
         if late_window and (not row or row["state"] != "deferred"
                             or not _provisional_tape(json.loads(row["result_json"] or "{}"))):
             return False
+        if row and phase == "opening":
+            # A slot is spent on claim, including a crash. Later slots only read missing names.
+            bell = session_times(market, day)[0]
+            prior = swing_openings.slot(bell, datetime.fromisoformat(row["claimed_at"]))
+            current = swing_openings.slot(bell, now)
+            if row["state"] == "done" or not prior or not current or prior >= current:
+                return False
+            db.execute("""UPDATE swing_jobs SET claimed_at=?,attempts=attempts+1,
+                          state='running',finished_at=NULL,result_json=NULL
+                          WHERE market=? AND session_date=? AND phase=?""", (store.iso(now), market, day, phase))
+            return True
         if row:
             evening = market == "KRX" and phase == "turnover:evening"
             recheck = phase == "prepare" and row["state"] == "deferred"
@@ -173,6 +186,9 @@ def _execute(market, day, group, clock):
         if result["status"] == "complete":
             result["notice"] = observations(result["run_id"], now=clock())
         return result
+    if group == "opening":
+        from pipeline.swing_opening import capture
+        return capture(market, day, clock=clock)
     if group == "holdings":
         from pipeline.swing_holdings import refresh
         return refresh(market, day, clock=clock)
@@ -250,6 +266,9 @@ def tick(market, group, *, clock=utc_now):
             group == "turnover" and result.get("status") in ("missing", "partial")
         )
         state = "error" if incomplete else "done"
+        if group == "opening" and result.get("pending") and (
+                swing_openings.slot(session_times(market, day)[0], now) != swing_openings.CHECK_MINUTES[-1]):
+            state = "deferred"
         if market == "KRX" and phase in ("turnover", "turnover:evening") and state == "error" and any(
             src.get("rejected", {}).get("dated_krx_report") == "KRX report not published after close"
             and "kis_krx_turnover" not in src.get("rejected", {})

@@ -13,7 +13,7 @@ from scoring.swing_policy import ENTRY_LOCK_REASON
 from scoring import swing_recommendations
 from pipeline.swing_controls import STAGES, paused
 from web.db.connection import get_db
-from web.services import swing_performance, swing_store as store
+from web.services import swing_openings, swing_performance, swing_store as store
 
 MARKETS = ("KRX", "US")
 
@@ -443,6 +443,8 @@ def board(*, now=None, owner=False):
             details = store.read_object(run["details_json"]) if run else {}
             rows = store.observations(db, run["id"], owner=owner) if is_current else []
             guidance = store.recommendations(run, details, rows) if is_current else {"status": "waiting"}
+            if guidance["status"] == "ready":
+                swing_openings.attach(db, run, rows, now)
             if not owner:
                 for phase, job in jobs.items():
                     if phase.startswith(("holdings:", "filings:")):

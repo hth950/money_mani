@@ -5,11 +5,11 @@ import os
 from web.db import connection
 
 STAGES = {
-    "screening": ("prepare", "freeze", "turnover", "research", "supplement"),
+    "screening": ("prepare", "freeze", "turnover", "research", "supplement", "opening"),
     "supplement": ("supplement",),
     "news": ("news",),
     "filings": ("filings",),
-    "performance": ("settle",),
+    "performance": ("settle", "opening"),
 }
 
 

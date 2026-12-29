@@ -187,6 +187,27 @@ def test_each_region_has_only_its_own_fixed_https_feeds(monkeypatch):
     assert all(feed.url.startswith("https://") for feeds in web_search.FEEDS.values() for feed in feeds)
 
 
+def test_fallback_feeds_are_other_publishers_on_other_hosts(monkeypatch):
+    search = searcher(monkeypatch)
+    for region in ("us-en", "kr-kr"):
+        regular, reserve = search.feeds(region), search.fallback_feeds(region)
+        assert 1 < len(reserve) <= 3 and all(feed.url.startswith("https://") for feed in reserve)
+        assert not {f.publisher for f in regular} & {f.publisher for f in reserve}
+        assert not frozenset().union(*(f.hosts for f in regular)) & frozenset().union(*(f.hosts for f in reserve))
+        assert all(web_search.urlsplit(feed.url).netloc in feed.hosts for feed in reserve)
+    assert not {f.publisher for f in search.fallback_feeds("us-en")} & {f.publisher for f in search.fallback_feeds()}
+
+
+def test_a_host_that_limited_one_feed_is_not_asked_again_through_another(monkeypatch):
+    shared = "https://feeds.content.dowjones.io/public/rss/mw_topstories"
+    asked = serve(monkeypatch, (429, b""), (301, shared))
+    search = searcher(monkeypatch)
+    wsj, marketwatch = search.feeds("us-en")[:2]
+    assert search.fetch_feed(wsj)["status"] == search.fetch_feed(marketwatch)["status"] == "rate_limited"
+    assert asked == [wsj.url, marketwatch.url]
+    assert search.fetch_feed(wsj)["status"] == "rate_limited" and len(asked) == 2
+
+
 # --- Community ------------------------------------------------------------
 
 def dc_row(number, title, posted, shown=None):

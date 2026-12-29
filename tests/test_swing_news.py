@@ -61,16 +61,22 @@ ARTICLES = [
 class Searcher:
     """Return one answer per query from a fake search source, and fixed fake feeds."""
 
-    def __init__(self, *answers, feeds=None):
+    def __init__(self, *answers, feeds=None, fallback=None):
         self.answers = list(answers)
         self.feed_answers = feeds or {}
+        self.fallback_answers = fallback or {}
         self.calls = []
+        self.fetched = []
 
     def feeds(self, region):
         return [SimpleNamespace(publisher=name, url=f"https://{name}/rss") for name in self.feed_answers]
 
+    def fallback_feeds(self, region):
+        return [SimpleNamespace(publisher=name, url=f"https://{name}/rss") for name in self.fallback_answers]
+
     def fetch_feed(self, feed):
-        answer = self.feed_answers[feed.publisher]
+        self.fetched.append(feed.publisher)
+        answer = {**self.feed_answers, **self.fallback_answers}[feed.publisher]
         if isinstance(answer, str):
             return {"status": answer, "error": "Test", "results": []}
         return {"status": "ok" if answer else "empty", "error": None, "results": answer}
