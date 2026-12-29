@@ -195,6 +195,8 @@ def test_fallback_feeds_are_other_publishers_on_other_hosts(monkeypatch):
         assert not {f.publisher for f in regular} & {f.publisher for f in reserve}
         assert not frozenset().union(*(f.hosts for f in regular)) & frozenset().union(*(f.hosts for f in reserve))
         assert all(web_search.urlsplit(feed.url).netloc in feed.hosts for feed in reserve)
+    assert [f.publisher for f in search.fallback_feeds("us-en")] == ["bloomberg.com", "benzinga.com", "cnbc.com"]
+    assert [f.publisher for f in search.fallback_feeds()] == ["fnnews.com", "asiae.co.kr", "newsis.com"]
     assert not {f.publisher for f in search.fallback_feeds("us-en")} & {f.publisher for f in search.fallback_feeds()}
 
 

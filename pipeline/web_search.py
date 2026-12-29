@@ -51,11 +51,12 @@ FEEDS = {
 
 # Read in this order, and only when the regular sources fall short. Their publishers and
 # hosts differ from FEEDS, so a limited site is not asked again.
+# CNBC is last because it refused the production server with HTTP 403.
 FALLBACK_FEEDS = {
     US_REGION: (
-        Feed("cnbc.com", "https://www.cnbc.com/id/100003114/device/rss/rss.html", frozenset({"www.cnbc.com"})),
-        Feed("benzinga.com", "https://www.benzinga.com/feed", frozenset({"www.benzinga.com"})),
         Feed("bloomberg.com", "https://www.bloomberg.com/feeds/markets/news.rss", frozenset({"www.bloomberg.com"})),
+        Feed("benzinga.com", "https://www.benzinga.com/feed", frozenset({"www.benzinga.com"})),
+        Feed("cnbc.com", "https://www.cnbc.com/id/100003114/device/rss/rss.html", frozenset({"www.cnbc.com"})),
     ),
     KR_REGION: (
         Feed("fnnews.com", "https://www.fnnews.com/rss/r20/fn_realnews_stock.xml", frozenset({"www.fnnews.com"})),

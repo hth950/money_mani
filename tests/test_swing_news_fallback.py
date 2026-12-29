@@ -2,19 +2,20 @@
 
 import json
 import threading
+from contextlib import nullcontext
 from datetime import timedelta
 from types import SimpleNamespace
 
 import pytest
 
-from pipeline import swing_news
+from pipeline import swing_news, web_search
 from tests.test_swing_news import (  # noqa: F401 - database is an autouse fixture
     CUTOFF, NOW, SESSION, Model, Searcher, article, database, feed_items, read, resolver,
 )
 from web.db import connection
 
 HEALTHY = {"wsj.com": 10, "fool.com": 10, "fortune.com": 3}
-RESERVE = ("cnbc.com", "benzinga.com", "bloomberg.com")
+RESERVE = ("bloomberg.com", "benzinga.com", "cnbc.com")
 
 
 def reserve(*counts):
@@ -52,12 +53,12 @@ def test_failed_search_fills_the_paid_batches_without_another_model_call(failure
     connection.DB_PATH.unlink()
     result, asked = run(failure)
     report = result["fallback"]
-    assert asked == ["cnbc.com", "benzinga.com"] and report["reasons"] == [f"search_{failure}"]
+    assert asked == ["bloomberg.com", "benzinga.com"] and report["reasons"] == [f"search_{failure}"]
     assert [a["new_articles"] for a in report["attempts"]] == [10, 7]
     assert (report["status"], report["stopped"], report["new_articles"]) == ("used", "no_batch_space", 17)
     assert result["new_articles"] == 40 and result["model_calls"] == 2
     assert result["window"]["article_count"] == 40 and result["window"]["pending_count"] == 0
-    assert result["window"]["sources"]["fallback:cnbc.com"] == {"ok": 1}
+    assert result["window"]["sources"]["fallback:bloomberg.com"] == {"ok": 1}
     assert result["window"]["sources"]["fake"][failure] == 1
 
 
@@ -94,16 +95,48 @@ def test_broken_reserve_feeds_do_not_cost_the_other_sources():
     assert result["window"]["parse_rate"] == 1 and result["window"]["article_count"] == 28
 
 
+def test_production_feeds_continue_in_order_after_a_refusal(monkeypatch):
+    """Use the real feed list, download and parser. Only the HTTP answers are fake."""
+    published = (NOW - timedelta(hours=1)).strftime("%a, %d %b %Y %H:%M:%S GMT")
+    items = "".join(f"<item><title>Benzinga headline {i}</title><link>https://www.benzinga.com/story/{i}</link>"
+                    f"<pubDate>{published}</pubDate></item>" for i in range(5))
+    answers = {"www.bloomberg.com": (403, b""), "www.benzinga.com": (200, f"<rss><channel>{items}</channel></rss>".encode()),
+               "www.cnbc.com": (403, b"")}
+    asked = []
+
+    def get(url, **kwargs):
+        asked.append(url)
+        status, body = answers[web_search.urlsplit(url).netloc]
+        return nullcontext(SimpleNamespace(status_code=status, headers={}, iter_content=lambda size: [body]))
+
+    monkeypatch.setattr(web_search, "get_env", lambda name: None)
+    monkeypatch.setattr(web_search.requests, "get", get)
+    searcher = web_search.WebSearcher(web_search.US_REGION)
+    regular = Searcher("rate_limited", feeds={"wsj.com": feed_items("wsj.com", 10)})
+    fetch = searcher.fetch_feed
+    monkeypatch.setattr(searcher, "feeds", regular.feeds)
+    monkeypatch.setattr(searcher, "fetch_news", regular.fetch_news)
+    monkeypatch.setattr(searcher, "fetch_feed", lambda feed: (
+        regular.fetch_feed(feed) if feed.publisher == "wsj.com" else fetch(feed)))
+    result = swing_news.collect("US", searcher=searcher, llm=Model(), resolver=resolver, clock=lambda: NOW)
+    assert asked == ["https://www.bloomberg.com/feeds/markets/news.rss", "https://www.benzinga.com/feed",
+                     "https://www.cnbc.com/id/100003114/device/rss/rss.html"]
+    assert [(a["publisher"], a["status"], a["new_articles"]) for a in result["fallback"]["attempts"]] == [
+        ("bloomberg.com", "error", 0), ("benzinga.com", "ok", 5), ("cnbc.com", "error", 0)]
+    assert result["status"] == "available" and result["window"]["article_count"] == 15
+    assert result["model_calls"] == 1
+
+
 def test_reserve_articles_meet_the_same_evidence_rules():
     items = [
-        article("Last week's story", "https://www.cnbc.com/1", hours=-120),
-        article("A story from tomorrow", "https://www.cnbc.com/2", hours=20),
+        article("Last week's story", "https://www.bloomberg.com/1", hours=-120),
+        article("A story from tomorrow", "https://www.bloomberg.com/2", hours=20),
         article("Someone else's story", "https://example.org/3"),
-        article("A misdated story", "https://www.cnbc.com/2025/01/02/x.html"),
-        article("Headline wsj.com number 0", "https://www.cnbc.com/copy"),
-        article("A fresh story", "https://www.cnbc.com/5"),
+        article("A misdated story", "https://www.bloomberg.com/2025/01/02/x.html"),
+        article("Headline wsj.com number 0", "https://www.bloomberg.com/copy"),
+        article("A fresh story", "https://www.bloomberg.com/5"),
     ]
-    result, _ = run("rate_limited", fallback={"cnbc.com": items})
+    result, _ = run("rate_limited", fallback={"bloomberg.com": items})
     assert result["fallback"]["new_articles"] == 1
     assert result["window"]["discarded_results"] == {
         "stale": 1, "future": 1, "foreign_link": 1, "permalink_date_mismatch": 1, "duplicate_title": 1}
@@ -127,7 +160,7 @@ def test_an_answer_after_the_cutoff_is_no_evidence():
 
     searcher.fetch_feed = slow
     result = swing_news.collect("US", searcher=searcher, llm=Model(), resolver=resolver, clock=lambda: clock.now)
-    assert searcher.fetched == ["cnbc.com"] and result["fallback"]["new_articles"] == 0
+    assert searcher.fetched == ["bloomberg.com"] and result["fallback"]["new_articles"] == 0
     assert result["model_calls"] == 0 and result["status"] == "missing"
 
 
@@ -143,7 +176,7 @@ def test_reserve_leaves_time_for_every_model_request_then_due(feeds, calls):
     assert result["model_calls"] == calls and result["window"]["article_count"] == total
     connection.DB_PATH.unlink()
     result, asked = run("rate_limited", feeds=feeds, now=CUTOFF - headroom(calls) - timedelta(seconds=1))
-    assert asked[:1] == ["cnbc.com"] and result["fallback"]["new_articles"] > 0
+    assert asked[:1] == ["bloomberg.com"] and result["fallback"]["new_articles"] > 0
 
 
 def test_a_shortage_counts_the_batch_that_the_reserve_itself_would_add():
@@ -167,7 +200,7 @@ def test_headroom_is_checked_again_before_each_feed():
 
     searcher.fetch_feed = fetch_feed
     result = swing_news.collect("US", searcher=searcher, llm=Model(), resolver=resolver, clock=lambda: clock.now)
-    assert [h for h in searcher.fetched if h in RESERVE] == ["cnbc.com"]
+    assert [h for h in searcher.fetched if h in RESERVE] == ["bloomberg.com"]
     assert (result["fallback"]["status"], result["fallback"]["stopped"]) == ("used", "analysis_headroom")
     assert result["window"]["article_count"] == 33 and result["model_calls"] == 2
 
@@ -182,7 +215,7 @@ def broken(monkeypatch, failure, preview=False):
     fetch = searcher.fetch_feed
 
     def fetch_feed(feed):
-        if feed.publisher != "cnbc.com":
+        if feed.publisher != "bloomberg.com":
             return fetch(feed)
         if isinstance(failure, Exception):
             raise failure
@@ -205,13 +238,13 @@ def test_a_raising_or_malformed_reserve_keeps_the_primary_work(monkeypatch, fail
     result = broken(monkeypatch, failure)
     report = result["fallback"]
     assert [(a["publisher"], a["status"], a["error"], a["new_articles"]) for a in report["attempts"]] == [
-        ("cnbc.com", "error", code, 0), ("benzinga.com", "ok", None, 5)]
+        ("bloomberg.com", "error", code, 0), ("benzinga.com", "ok", None, 5)]
     assert result["status"] == "available" and result["model_calls"] == 2
     assert result["new_articles"] == result["window"]["article_count"] == 28 and report["new_articles"] == 5
     assert SECRET not in json.dumps(result)
     shown = broken(monkeypatch, failure, preview=True)
     assert shown["fallback"] == report and shown["usable_article_count"] == 28
-    assert shown["errors"]["fallback:cnbc.com"] == code and SECRET not in json.dumps(shown)
+    assert shown["errors"]["fallback:bloomberg.com"] == code and SECRET not in json.dumps(shown)
 
 
 @pytest.mark.parametrize("preview", [False, True])
@@ -220,18 +253,18 @@ def test_a_reserve_that_fails_while_being_stored_leaves_no_partial_rows(monkeypa
 
     def fail_late(db, market, win, retrieval):
         added = store(db, market, win, retrieval)
-        if retrieval["provider"] == "fallback:cnbc.com" and retrieval["results"]:
+        if retrieval["provider"] == "fallback:bloomberg.com" and retrieval["results"]:
             assert added == 5
             raise RuntimeError(SECRET)
         return added
 
     monkeypatch.setattr(swing_news, "_store_retrieval", fail_late)
-    good = {"status": "ok", "error": None, "results": feed_items("cnbc.com", 5)}
+    good = {"status": "ok", "error": None, "results": feed_items("bloomberg.com", 5)}
     result = broken(monkeypatch, good, preview)
     assert result["fallback"]["attempts"][0] == {
-        "publisher": "cnbc.com", "status": "error", "error": "MalformedAnswer", "new_articles": 0}
+        "publisher": "bloomberg.com", "status": "error", "error": "MalformedAnswer", "new_articles": 0}
     observed = result if preview else result["window"]
-    assert observed["sources"]["fallback:cnbc.com"] == {"error": 1}
+    assert observed["sources"]["fallback:bloomberg.com"] == {"error": 1}
     assert observed["usable_article_count"] == 28 and SECRET not in json.dumps(result)
 
 
@@ -241,7 +274,7 @@ def test_a_feed_that_never_ends_is_abandoned(monkeypatch):
     searcher = Searcher("rate_limited", feeds={h: feed_items(h, n) for h, n in HEALTHY.items()},
                         fallback=reserve(5, 5))
     fetch = searcher.fetch_feed
-    searcher.fetch_feed = lambda feed: (feed.publisher == "cnbc.com" and release.wait(10), fetch(feed))[1]
+    searcher.fetch_feed = lambda feed: (feed.publisher == "bloomberg.com" and release.wait(10), fetch(feed))[1]
     try:
         result = swing_news.collect("US", searcher=searcher, llm=Model(), resolver=resolver, clock=lambda: NOW)
     finally:
@@ -254,7 +287,7 @@ def test_time_limit_stops_further_reserve_feeds(monkeypatch):
     ticks = iter([0, 1, swing_news.FALLBACK_SECONDS])
     monkeypatch.setattr(swing_news, "time", SimpleNamespace(monotonic=lambda: next(ticks)))
     result, asked = run("rate_limited", fallback=reserve(1, 1, 1))
-    assert asked == ["cnbc.com"] and result["fallback"]["stopped"] == "time_limit"
+    assert asked == ["bloomberg.com"] and result["fallback"]["stopped"] == "time_limit"
 
 
 def test_spent_model_budget_stops_the_reserve(monkeypatch):
@@ -278,5 +311,5 @@ def test_preview_shows_the_reserve_without_a_database(monkeypatch):
     searcher = Searcher("rate_limited", feeds={"wsj.com": feed_items("wsj.com", 2)}, fallback=reserve("error", 4))
     shown = swing_news.preview("US", searcher=searcher, clock=lambda: NOW)
     assert shown["input_sufficient"] and shown["fallback"]["new_articles"] == 4
-    assert shown["errors"] == {"fake": "Test", "fallback:cnbc.com": "Test"}
+    assert shown["errors"] == {"fake": "Test", "fallback:bloomberg.com": "Test"}
     json.dumps(shown)
