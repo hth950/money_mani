@@ -11,7 +11,7 @@
         <small>{{ item.ticker }} · {{ item.board }} · {{ item.as_of_session }} 종가</small>
       </div>
     </div>
-    {% if rec %}<span class="s-tag s-{{ rec.tier|lower }}">{{ rec.label }}</span>
+    {% if rec %}<span class="s-tag s-{{ rec.tier|lower }}">{% if closed %}당시 {% endif %}{{ rec.label }}</span>
     {% else %}{{ state(item.action) }}{% endif %}
   </div>
   <div class="s-figures">
@@ -24,12 +24,12 @@
     {% if rec.tier in ('BUY','CONDITIONAL') %}
     <section class="s-rec-plan s-rec-{{ rec.tier|lower }}" aria-label="{{ item.ticker }} 장전 가격 기준">
       <div class="s-rec-range">
-        <small>{{ '조정 시 진입 범위' if rec.tier=='CONDITIONAL' else '진입 범위' }} · 정규장 시가</small>
+        <small>{{ '조정 시 진입 범위' if rec.tier=='CONDITIONAL' else '진입 범위' }} · {% if closed %}{{ closed.session }} 시가 기준 · 종료{% else %}정규장 시가{% endif %}</small>
         <strong>{{ amount(rec.low) }} ~ {{ amount(rec.high) }}</strong>
       </div>
       {% if item.opening_check %}
-      <div class="s-open-check" data-open-ticker="{{ item.ticker }}" data-status="{{ item.opening_check.status }}"
-           role="status" aria-live="polite" aria-atomic="true">
+      <div class="s-open-check" data-status="{{ item.opening_check.status }}"
+           {% if not closed %}data-open-ticker="{{ item.ticker }}" role="status" aria-live="polite" aria-atomic="true"{% endif %}>
         <strong>{{ item.opening_check.title }}</strong>
         <small>{{ item.opening_check.detail }}</small>
       </div>

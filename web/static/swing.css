@@ -37,6 +37,8 @@ main.container:has(.swing),main.container.swing { max-width:1232px; width:100%; 
 .s-kicker { font-size:11px; color:var(--mm-green); font-weight:770; letter-spacing:.14em; }
 .s-lock { border:1px solid #c9ddd7; color:#265c51; padding:8px 12px; background:#edf5f1; display:flex; align-items:center; gap:7px; border-radius:8px; font-size:13px; font-weight:620; white-space:nowrap; }
 .s-time { margin-bottom:12px; flex-wrap:wrap; }
+.s-jump { display:flex; flex-wrap:wrap; gap:6px 16px; }
+.s-market h2 { scroll-margin-top:18px; }
 .s-grid { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:20px; }
 .s-venues { align-items:start; }
 .s-panel { min-width:0; margin:0; padding:23px 25px; border:1px solid var(--mm-line); border-radius:14px; background:white; box-shadow:0 2px 3px #102d2403; }
@@ -52,6 +54,9 @@ main.container:has(.swing),main.container.swing { max-width:1232px; width:100%; 
 .s-session { font-size:14px; font-weight:620; background:#f5f8f7; padding:14px 17px; border-radius:9px; margin:17px 0; }
 .swing :is(.s-session,.s-company,.s-figures,.s-table,.s-more) small { display:block; font-size:12px; }
 .s-session small,.s-figures small { margin-bottom:2px; }
+.s-closed .s-session { background:#f4f6f8; margin-bottom:8px; }
+.s-closed .s-more.s-next { margin:0 0 16px; padding:0 3px; border:0; font-size:13px; color:var(--mm-faint); }
+.s-next[open]>summary { margin-bottom:6px; }
 .s-blank { font-size:14px; text-align:center; padding:26px 0; }
 .s-blank strong { display:block; color:var(--mm-ink); font-size:16px; margin-bottom:5px; }
 .s-candidate { border-top:1px solid #e5ebe8; padding:18px 0; }
@@ -227,6 +232,8 @@ main.container:has(.swing),main.container.swing { max-width:1232px; width:100%; 
 .s-rec-range small, .s-rec-plan dt { display:block; color:var(--mm-faint); font-size:12px; }
 .s-rec-range strong { font-size:19px; line-height:1.45; color:var(--mm-green); }
 .s-rec-conditional .s-rec-range strong { color:#1f4898; }
+.s-closed .s-rec-plan,.s-closed .s-candidate :is(.s-buy,.s-conditional) { background:#f1f4f7; }
+.s-closed .s-rec-range strong,.s-closed .s-candidate :is(.s-buy,.s-conditional) { color:#3a5466; }
 .s-rec-plan dl { display:flex; justify-content:space-between; flex-wrap:wrap; gap:8px 12px; margin:10px 0 0; padding-top:10px; border-top:1px solid #1539521a; }
 .s-rec-plan dd { font-size:15px; font-weight:680; white-space:nowrap; }
 .s-open-check { display:grid; gap:2px; margin:9px 0 0; padding:9px 12px; background:#fff;

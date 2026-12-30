@@ -201,15 +201,15 @@ def isolated(tmp_path, monkeypatch):
     demo_db()
 
 
-def seed(monkeypatch, market="US", *, opening_miss=False, empty=False):
+def seed(monkeypatch, market="US", *, day=DAY, opening_miss=False, empty=False, screen_complete=True):
     """Use the real freeze, volatility and scorer. Only external market data is synthetic."""
-    cutoff, opening, _ = swing_inputs.clocks(market, DAY)
+    cutoff, opening, _ = swing_inputs.clocks(market, day)
     codes = ["AAA", "BBB", "LMT"] if market == "US" else ["123456", "123457", "123458"]
     changes = {code: (-0.04 if empty else change) for code, change in zip(codes, [0.12, 0.11, 0.10])}
     changes.update({f"T{i:02}": -0.02 for i in range(27)})
-    p = prices(market, DAY, changes, cutoff)
+    p = prices(market, day, changes, cutoff)
     p.update(
-        weekly_screen={"complete": True, "resolved": 120, "expected": 120},
+        weekly_screen={"complete": screen_complete, "resolved": 120 if screen_complete else 99, "expected": 120},
         weekly_observed_at=p["observed_at"],
         weekly_turnover={"confirmed": True, "method": "reported_krw_v1", "unconfirmed": 0},
         macro={
@@ -242,7 +242,7 @@ def seed(monkeypatch, market="US", *, opening_miss=False, empty=False):
         for j in (-2, -4, -6, -8, -10, -12):
             frame.iloc[j, frame.columns.get_indexer(["Open", "High", "Low", "Close"])] *= 1.035
     p["prices"] = {t: swing_inputs.encode_bars(df) for t, df in p.pop("bars").items()}
-    assert swing_inputs.save_preparation(market, DAY, "test", p, cutoff - timedelta(minutes=6), cutoff)
+    assert swing_inputs.save_preparation(market, day, "test", p, cutoff - timedelta(minutes=6), cutoff)
     monkeypatch.setattr(swing_inputs, "policy", lambda m: ("test", {"model": "demo"}, E()))
     monkeypatch.setattr(
         swing_session.swing_news,
@@ -269,7 +269,7 @@ def seed(monkeypatch, market="US", *, opening_miss=False, empty=False):
         },
     )
     monkeypatch.setattr(swing_board, "_configured_version", lambda _: "test")
-    result = swing_session.freeze(market, DAY, clock=lambda: opening if opening_miss else cutoff)
+    result = swing_session.freeze(market, day, clock=lambda: opening if opening_miss else cutoff)
     return result["run_id"]
 
 
@@ -416,3 +416,130 @@ def test_decision_finishing_at_open_is_not_eligible(isolated, monkeypatch):
         row = db.execute("SELECT * FROM swing_runs WHERE id=?", (rid,)).fetchone()
         assert row["state"] == "unavailable" and "recommendations" not in json.loads(row["details_json"])
     assert swing_alerts.observations(rid, send=lambda **kw: pytest.fail("late"), now=OPEN) == "unavailable"
+
+
+@pytest.mark.parametrize(("market", "index"), [("KRX", 0), ("US", 1)])
+def test_closed_cards_survive_the_weekend_until_publication(isolated, monkeypatch, market, index):
+    rid = seed(monkeypatch, market)
+    _, _, close = swing_inputs.clocks(market, DAY)
+    next_day = "2026-12-28"
+    cutoff, opening, next_close = swing_inputs.clocks(market, next_day)
+
+    def venue(now):
+        return swing_board.board(now=now)["markets"][index]
+
+    live = venue(close - timedelta(microseconds=1))
+    assert live["active"] and live["last_closed"] is None
+    for now in (
+        close,
+        close + timedelta(days=1),
+        opening - timedelta(hours=1),
+        opening - timedelta(minutes=30),
+        cutoff,
+        cutoff + timedelta(seconds=2),
+    ):
+        current = venue(now)
+        assert current["session"] == next_day and not current["active"]
+        assert current["recommendations"] == {"status": "waiting"}
+        assert not current["observations"] and current["count"] == 0
+        closed = current["last_closed"]
+        assert closed["session"] == DAY and closed["closing"] == live["closing"]
+        assert not closed["active"] and not closed["entry_allowed"]
+        assert closed["observations"] == live["observations"]
+        assert closed["recommendations"] == live["recommendations"]
+        assert not store.latest_actions(as_of=now)
+    assert (
+        swing_alerts.observations(rid, send=lambda **kw: pytest.fail("stale alert"), now=close)
+        == "unavailable"
+    )
+
+    # A genuine no-pick day replaces the list. Never search back for a more attractive result.
+    seed(monkeypatch, market, day=next_day, empty=True)
+    assert venue(cutoff - timedelta(seconds=1))["last_closed"]["session"] == DAY
+    published = venue(cutoff)
+    assert published["active"] and published["last_closed"] is None
+    assert published["recommendations"]["status"] == "ready" and not published["observations"]
+    latest = venue(next_close)["last_closed"]
+    assert latest["session"] == next_day and not latest["observations"]
+    assert not any(latest["recommendations"]["counts"].values())
+
+
+def test_failed_freeze_keeps_dated_cards_without_exposing_owner_data(isolated, monkeypatch):
+    seed(monkeypatch)
+    day = "2026-12-28"
+    _, opening, close = swing_inputs.clocks("US", day)
+    seed(monkeypatch, day=day, opening_miss=True)
+    original = swing_board.board
+    for when in (opening, close):
+        monkeypatch.setattr(swing_board, "board", lambda **kw: original(now=when, **kw))
+        viewer = TestClient(app_for_test("viewer"))
+        api = viewer.get("/api/swing")
+        assert "portfolios" not in api.text
+        us = api.json()["markets"][1]
+        assert not us["active"] and not us["observations"] and us["state"] == "unavailable"
+        assert us["latest_session"] == day and us["last_closed"]["session"] == DAY
+        for url in ("/", "/signals"):
+            html = viewer.get(url).text
+            assert f"{day} 추천 확정 실패" in html and "지난 추천 · 장 마감" in html
+            assert "당시 매수 추천" in html and "$109.44 ~ $113.28" in html and "테스트 뉴스" in html
+            assert "추천 성과 ↗" not in html and "data-open-market" not in html
+        assert not store.latest_actions(as_of=when)
+
+
+@pytest.mark.parametrize("payload", [{}, {"recommendations": {"status": "ready", "version": "invalid"}}])
+def test_closed_cards_never_promote_legacy_or_invalid_records(isolated, monkeypatch, payload):
+    seed(monkeypatch)
+    with connection.get_db() as db:
+        frozen = store.latest_run(db, "US", CLOSE)["details_json"]
+    read = store.read_object
+    monkeypatch.setattr(store, "read_object", lambda raw: payload if raw == frozen else read(raw))
+    assert swing_board.board(now=CLOSE)["markets"][1]["last_closed"] is None
+
+
+def test_market_rollovers_are_independent(isolated, monkeypatch):
+    seed(monkeypatch, "KRX")
+    seed(monkeypatch, "US")
+    day = "2026-12-28"
+    seed(monkeypatch, "KRX", day=day)
+    kr_cutoff, _, kr_close = swing_inputs.clocks("KRX", day)
+    kr, us = swing_board.board(now=kr_cutoff)["markets"]
+    assert kr["active"] and kr["session"] == day and not kr["last_closed"]
+    assert not us["active"] and us["last_closed"]["session"] == DAY
+    kr, us = swing_board.board(now=kr_close)["markets"]
+    assert [m["last_closed"]["session"] for m in (kr, us)] == [day, DAY]
+    assert all(not m["active"] and not m["observations"] for m in (kr, us))
+    assert [m["last_closed"]["observations"][0]["ticker"] for m in (kr, us)] == ["123456", "AAA"]
+
+
+def test_incomplete_recommendations_and_repeated_misses_keep_last_confirmation(isolated, monkeypatch):
+    seed(monkeypatch)
+    day = "2026-12-28"
+    seed(monkeypatch, day=day, screen_complete=False)
+    cutoff, _, close = swing_inputs.clocks("US", day)
+    board = swing_board.board
+    for when in (cutoff, close):
+        monkeypatch.setattr(swing_board, "board", lambda **kw: board(now=when, **kw))
+        us = swing_board.board()["markets"][1]
+        assert us["state"] == "complete" and not us["quality"]["price_evidence"]["weekly_complete"]
+        assert us["last_closed"]["session"] == DAY
+        assert us["active"] == (when == cutoff)
+        assert all(row["recommendation"] is None for row in us["observations"])
+        html = TestClient(app_for_test("viewer")).get("/signals").text
+        assert f"{day} 추천 확정 실패" in html and "당시 매수 추천" in html
+        assert (f"{day} 관찰 목록 · 추천 미확정" in html) == (when == cutoff)
+    for day in ("2026-12-29", "2026-12-30"):
+        seed(monkeypatch, day=day, opening_miss=True)
+        _, _, close = swing_inputs.clocks("US", day)
+        us = board(now=close)["markets"][1]
+        assert us["state"] == "unavailable" and us["latest_session"] == day
+        assert us["last_closed"]["session"] == DAY and not us["observations"]
+
+
+def test_missing_run_still_warns_after_close(isolated, monkeypatch):
+    seed(monkeypatch)
+    _, _, close = swing_inputs.clocks("US", "2026-12-28")
+    board = swing_board.board(now=close)
+    monkeypatch.setattr(swing_board, "board", lambda **kw: board)
+    html = TestClient(app_for_test("viewer")).get("/signals").text
+    assert "2026-12-28 추천 미확정" in html and "당시 매수 추천" in html
+    assert "다음 확정 예정 12.29 23:15" in html

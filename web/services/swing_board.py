@@ -53,6 +53,7 @@ def _clock(market, now):
         "completed_session": data.index[i-1].date().isoformat() if i else None,
         "preparation": kst(opening - timedelta(minutes=60)),
         "news_at": kst(opening - timedelta(minutes=30)), "cutoff": kst(cutoff),
+        "cutoff_utc": store.iso(cutoff), "closing_utc": store.iso(closing),
         "next_at": store.iso(cutoff if now < cutoff else closing),
     }
 
@@ -435,6 +436,77 @@ def validation(market, version=None, *, now=None):
         return result
 
 
+def _cards(db, run, details, now, *, owner, closed=False):
+    """Project one frozen selection with its own evidence, never the next session's inputs."""
+    market = run["market"]
+    rows = store.observations(db, run["id"], owner=owner)
+    guidance = store.recommendations(run, details, rows)
+    if closed and guidance["status"] != "ready":
+        return None
+    if guidance["status"] == "ready":
+        swing_openings.attach(db, run, rows, now)
+    if rows:
+        from pipeline.swing_news import session_window
+        from web.services import swing_candidate_news
+        swing_candidate_news.attach(db, run, details, rows)
+        start = session_window(market, run["session_date"]).start
+    for row in rows:
+        row["disclosures"] = []
+        for record in db.execute("""SELECT provider,description,first_seen_at,original_at,precision,url
+                FROM swing_disclosures WHERE market=? AND instrument_id=? AND first_seen_at>?
+                AND first_seen_at<=? ORDER BY first_seen_at DESC""",
+                (market, row["instrument_id"], store.iso(start), run["cutoff_at"])):
+            original = record["original_at"]
+            if record["precision"] == "timestamp" and datetime.fromisoformat(original) <= start:
+                continue
+            if record["precision"] == "date" and original < str(start.astimezone(KST).date()):
+                continue
+            row["disclosures"].append({
+                "provider": record["provider"], "description": record["description"],
+                "seen": kst(record["first_seen_at"]), "url": public_url(record["url"]),
+                "published": original if record["precision"] == "date" else kst(original),
+            })
+        row["strength"] = (row["ret20"] - row["index_ret20"]) * 100
+        prices = row.pop("close_history", [])
+        if len(prices) == 21:
+            low, high = min(prices), max(prices)
+            row["points"] = " ".join(f"{i * 4},{28 - (p-low)/(high-low or 1)*24:.1f}"
+                                     for i, p in enumerate(prices))
+        row["warnings"] = [key for key, ok in row["risk"].get("quality", {}).items()
+                           if key.endswith("_available") and not ok]
+        for event in row["events"]:
+            event["url"] = public_url(event.get("url"))
+            event["published_kst"] = kst(event.get("published_at"), year=True)
+    return {"observations": rows, "recommendations": guidance,
+            "count": sum(r["action"] == "OBSERVE" for r in rows)}
+
+
+def _last_closed(db, market, clock, now, *, owner):
+    """Find the latest confirmed result, including a confirmed day with zero picks.
+
+    A completed observation basket can still lack a valid recommendation packet.
+    Never use this projection for live observations, alerts or entry eligibility.
+    """
+    runs = db.execute("""
+        SELECT * FROM swing_runs WHERE market=? AND state='complete' AND session_date<?
+          AND julianday(decided_at)<=julianday(?)
+        ORDER BY session_date DESC, decided_at DESC, id DESC""",
+        (market, clock["session"], store.iso(now)))
+    for run in runs:
+        details = store.read_object(run["details_json"])
+        packet = details.get("recommendations")
+        if not isinstance(packet, dict) or packet.get("status") != "ready":
+            continue
+        times = session_times(market, run["session_date"])
+        if not times or times[1] > now:
+            continue
+        cards = _cards(db, run, details, now, owner=owner, closed=True)
+        if cards is not None:
+            return {**cards, "session": run["session_date"], "decided": kst(run["decided_at"]),
+                    "closing": kst(times[1]), "active": False, "entry_allowed": False}
+    return None
+
+
 def board(*, now=None, owner=False):
     now = now or datetime.now(timezone.utc)
     venues, holdings = [], []
@@ -447,46 +519,16 @@ def board(*, now=None, owner=False):
             is_current = store.is_current(run, now)
             jobs = _jobs(db, market, clock["session"])
             details = store.read_object(run["details_json"]) if run else {}
-            rows = store.observations(db, run["id"], owner=owner) if is_current else []
-            guidance = store.recommendations(run, details, rows) if is_current else {"status": "waiting"}
-            if guidance["status"] == "ready":
-                swing_openings.attach(db, run, rows, now)
+            cards = {"observations": [], "recommendations": {"status": "waiting"}, "count": 0}
+            if is_current:
+                cards = _cards(db, run, details, now, owner=owner)
+            last_closed = None
+            if run and cards["recommendations"]["status"] != "ready":
+                last_closed = _last_closed(db, market, clock, now, owner=owner)
             if not owner:
                 for phase, job in jobs.items():
                     if phase.startswith(("holdings:", "filings:")):
                         job["result"] = {"status": job["result"].get("status", job["state"])}
-            if rows:
-                from pipeline.swing_news import session_window
-                from web.services import swing_candidate_news
-                swing_candidate_news.attach(db, run, details, rows)
-                start = session_window(market, run["session_date"]).start
-            for row in rows:
-                row["disclosures"] = []
-                for record in db.execute("""SELECT provider,description,first_seen_at,original_at,precision,url
-                        FROM swing_disclosures WHERE market=? AND instrument_id=? AND first_seen_at>?
-                        AND first_seen_at<=? ORDER BY first_seen_at DESC""",
-                        (market, row["instrument_id"], store.iso(start), run["cutoff_at"])):
-                    original = record["original_at"]
-                    if record["precision"] == "timestamp" and datetime.fromisoformat(original) <= start:
-                        continue
-                    if record["precision"] == "date" and original < str(start.astimezone(KST).date()):
-                        continue
-                    row["disclosures"].append({
-                        "provider": record["provider"], "description": record["description"],
-                        "seen": kst(record["first_seen_at"]), "url": public_url(record["url"]),
-                        "published": original if record["precision"] == "date" else kst(original),
-                    })
-                row["strength"] = (row["ret20"] - row["index_ret20"]) * 100
-                prices = row.pop("close_history", [])
-                if len(prices) == 21:
-                    low, high = min(prices), max(prices)
-                    row["points"] = " ".join(f"{i * 4},{28 - (p-low)/(high-low or 1)*24:.1f}"
-                                             for i, p in enumerate(prices))
-                row["warnings"] = [key for key, ok in row["risk"].get("quality", {}).items()
-                                   if key.endswith("_available") and not ok]
-                for event in row["events"]:
-                    event["url"] = public_url(event.get("url"))
-                    event["published_kst"] = kst(event.get("published_at"), year=True)
             disclosures = [dict(r) for r in db.execute("""SELECT ticker,provider,first_seen_at,
                     original_at,url,description FROM swing_disclosures
                 WHERE market=? AND first_seen_at BETWEEN ? AND ? AND original_at>=?
@@ -508,8 +550,7 @@ def board(*, now=None, owner=False):
                 "configured_version": configured[market],
                 "previous_version": bool(configured[market] and version and configured[market] != version),
                 **clock, "active": is_current, "latest_session": run["session_date"] if run else None,
-                "version": version, "observations": rows, "recommendations": guidance,
-                "count": sum(r["action"] == "OBSERVE" for r in rows),
+                "version": version, **cards, "last_closed": last_closed,
                 "decided": kst(run["decided_at"]) if run else None,
                 "state": run["state"] if run else None, "reason": run["reason"] if run else None,
                 "quality": _quality(db, run, details, jobs, owner=owner),

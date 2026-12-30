@@ -1,12 +1,23 @@
 {% extends "base.html" %}
 {% from "signals/_format.html" import state, pct, ratio, reason, ranking %}
-{% block title %}오늘의 종목 추천 · Money Mani{% endblock %}
+{% macro preparation(m) %}
+  <div>{{ m.preparation }} 가격 준비 · {{ m.news_at }} 뉴스 수집</div>
+  {% for key, label in [('prepare','가격'),('news','뉴스')] if key in m.jobs %}
+    {% set job=m.jobs[key] %}
+    <div>{{ label }} {{ reason(job.result.get('status',job.state)) }} · {{ job.time }}
+      {% if job.result.get('eligible') is number %} · 적격 {{ job.result.eligible }}종목{% endif %}
+      {% if job.result.get('article_count') is number %} · {{ job.result.article_count }}건 분석{% endif %}
+      {% if job.result.reason %} · {{ reason(job.result.reason) }}{% endif %}
+    </div>
+  {% endfor %}
+{% endmacro %}
+{% block title %}시장별 종목 추천 · Money Mani{% endblock %}
 {% block page_class %}swing{% endblock %}
 {% block content %}
 <header class="s-title">
   <div><span class="s-kicker">PRE-MARKET · 10거래일</span>
-    <h1>오늘의 종목 추천</h1>
-    <p>오늘의 관찰 후보 중 시장별 최대 3개를 검토합니다. 조건을 충족한 종목이 없으면 추천하지 않습니다.</p>
+    <h1>시장별 종목 추천</h1>
+    <p>오늘의 관찰 후보 중 시장별로 최대 3종목을 검토합니다. 장이 끝나도 다음 결과가 확정될 때까지 직전 추천을 볼 수 있습니다.</p>
   </div>
   <div class="s-lock">
     <svg width="16" height="16" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.65" aria-hidden="true"><rect x="4" y="9" width="12" height="9" rx="2"/><path d="M6 9V6a4 4 0 1 1 8 0v3M10 12v3"/></svg>
@@ -15,30 +26,50 @@
 </header>
 {% if board %}
 <div class="s-row s-time">
-  <a href="/guide">추천 등급과 가격 기준 ↗</a>
+  <div class="s-jump"><a href="#venue-KRX">한국</a><a href="#venue-US">미국</a><a href="/guide">추천 등급과 가격 기준 ↗</a></div>
   <span>한국 시각 {{ board.as_of }} 기준 · <a href="/signals">새로고침</a></span>
 </div>
 {% if board.paused %}
 <p class="s-note" role="status">일시 중지된 작업 · {% for k in board.paused %}{{ {'screening':'가격 선별','news':'뉴스','filings':'공시','performance':'성과 갱신','supplement':'추가 데이터 검증'}[k] }}{% if not loop.last %}, {% endif %}{% endfor %}. 보유 위험 점검은 계속됩니다.</p>
 {% endif %}
-<div class="s-grid s-venues">
+<div class="s-grid s-venues" data-board-time="{{ board.as_of_utc }}">
 {% for m in board.markets|sort(attribute='next_at')|sort(attribute='active', reverse=true) %}
-  <section class="s-panel s-market" aria-labelledby="venue-{{ m.market }}"
+  {% set closed = m.last_closed %}
+  {% set shown = closed or m %}
+  <section class="s-panel s-market{% if closed %} s-closed{% endif %}" aria-labelledby="venue-{{ m.market }}"
+           data-close-at="{{ m.closing_utc }}"{% if m.latest_session != m.session %} data-freeze-at="{{ m.cutoff_utc }}"{% endif %}
            {% if m.active and m.recommendations.opening_at %}data-open-market="{{ m.market }}"
            data-open-session="{{ m.session }}" data-bell="{{ m.recommendations.opening_at }}"
            data-server-time="{{ board.as_of_utc }}"{% endif %}>
     <div class="s-row">
       <h2 id="venue-{{ m.market }}">{{ m.label }} <small>{{ m.market }}</small></h2>
-      {{ state(m.phase) }}
+      {% if closed %}<span class="s-tag">지난 추천 · 장 마감</span>{% else %}{{ state(m.phase) }}{% endif %}
     </div>
     <div class="s-session">
-      <div><small>거래일</small>{{ m.session }}</div>
-      <div><small>확정 시각</small>{{ m.cutoff }}</div>
-      <div><small>장 마감</small>{{ m.closing }}</div>
+      <div><small>거래일{% if m.market == 'US' %} (현지){% endif %}</small>{{ shown.session }}</div>
+      <div><small>확정 시각{% if m.market == 'US' %} (KST){% endif %}</small>{{ closed.decided if closed else m.cutoff }}</div>
+      <div><small>장 마감{% if m.market == 'US' %} (KST){% endif %}</small>{{ shown.closing }}</div>
     </div>
-    {% if m.active %}
+    {% if closed %}
+      {% if m.latest_session != closed.session %}
+        <p class="s-note" role="status">{{ m.latest_session }} 추천 확정 실패{% if m.reason %} · {{ reason(m.reason) }}{% endif %}</p>
+      {% endif %}
+      {% if m.completed_session and m.completed_session > m.latest_session %}
+        <p class="s-note" role="status">{{ m.completed_session }} 추천 미확정 · 저장된 결과가 없습니다.</p>
+      {% endif %}
+      {% if m.phase in ('waiting','prepare','news') %}
+        <details class="s-more s-next">
+          <summary>다음 확정 예정 {{ m.cutoff }} · {{ {'waiting':'수집 대기','prepare':'가격 준비 중','news':'뉴스 확인 중'}[m.phase] }}</summary>
+          <div>{{ m.session }} 거래일 · 개장 {{ m.opening }} · 마감 {{ m.closing }}</div>
+          {{ preparation(m) }}
+        </details>
+      {% elif m.latest_session != m.session %}
+        <p class="s-note" role="status">{{ m.session }} {{ '추천 확정 중' if m.jobs.get('freeze', {}).state == 'running' else '추천 미확정' }}</p>
+      {% endif %}
+    {% endif %}
+    {% if m.active or closed %}
       {% set proof = m.quality.price_evidence or {} %}
-      {% set guide = m.recommendations %}
+      {% set guide = shown.recommendations %}
       {% if guide.status == 'ready' %}
         {% set counts = guide.counts %}
         <div class="s-rec-summary">
@@ -48,12 +79,14 @@
           {% elif counts.UNAVAILABLE %}
             <strong>확정한 추천 없음 · 일부 자료 확인 불가</strong>
           {% else %}
-            <strong>오늘 추천 없음</strong>
+            <strong>{{ '해당 거래일 추천 없음' if closed else '오늘 추천 없음' }}</strong>
           {% endif %}
           {% if current_user.role == 'owner' %}<a href="/validation?venue={{ m.market }}&period=10#recommendations-title">추천 성과 ↗</a>{% endif %}
           </div>
           {% if counts.BUY or counts.CONDITIONAL %}
-            {% if m.phase == 'live' %}
+            {% if closed %}
+              <p>해당 거래일의 시가 조건은 종료됐습니다.</p>
+            {% elif m.phase == 'live' %}
               <p>시가 조건 종료 · 장중 가격은 적용하지 않습니다. 시가 판정은 일봉으로 다시 확인합니다.</p>
             {% else %}
               <p>{{ m.opening }} 한국 시각, 정규장 시가가 범위 안에 있을 때만 유효합니다.</p>
@@ -65,13 +98,15 @@
       {% elif proof.get('weekly_complete') %}
         <p class="s-note">추천 판정을 확인할 수 없습니다. 아래에는 기존 관찰 상태만 표시합니다.</p>
       {% endif %}
-      {% if not proof.get('weekly_complete') %}
+      {% if not closed and not proof.get('weekly_complete') %}
         <p class="s-note" role="status">{% if proof.get('weekly_selected') == 0 %}주간 편입 보류 · 기존 관심주만 확인했습니다.{% else %}주간 심사 미확인 · 잠정 목록입니다.{% endif %} 성과 비교와 관찰 알림에서 제외합니다.</p>
       {% endif %}
-      <div class="s-caption">{{ m.quality.eligible }}종목 검증 · {{ m.count }}종목 관찰 · 가격 순위순 · {{ m.decided }} 확정</div>
-      {% for item in m.observations %}{% include "signals/_candidate.html" %}
+      {% if not closed %}<div class="s-caption">{{ m.quality.eligible }}종목 검증 · {{ m.count }}종목 관찰 · 가격 순위순 · {{ m.decided }} 확정</div>{% endif %}
+      {% for item in shown.observations %}{% include "signals/_candidate.html" %}
       {% else %}
-        {% if proof.get('weekly_complete') %}
+        {% if closed %}
+          <div class="s-blank">선별 조건에 맞는 종목이 없었습니다.</div>
+        {% elif proof.get('weekly_complete') %}
           <div class="s-blank"><strong>선별 조건에 맞는 종목이 없습니다.</strong>이번 거래일은 현금 보유로 기록합니다.</div>
         {% else %}
           <div class="s-blank"><strong>확인한 종목 중 관찰 후보가 없습니다.</strong>주간 범위가 불완전해 이번 거래일은 평가할 수 없습니다.</div>
@@ -80,22 +115,24 @@
     {% elif m.phase in ('waiting','prepare','news') %}
       <div class="s-blank">
         <strong>{{ {'waiting':'장전 자료 수집을 기다리고 있습니다.', 'prepare':'종목과 일봉을 확인하고 있습니다.', 'news':'뉴스 근거를 확인하고 있습니다.'}[m.phase] }}</strong>
-        <div>{{ m.preparation }} 가격 준비 · {{ m.news_at }} 뉴스 수집</div>
-        {% for key, label in [('prepare','가격'),('news','뉴스')] if key in m.jobs %}
-          {% set job=m.jobs[key] %}
-          <div>{{ label }} {{ reason(job.result.get('status',job.state)) }} · {{ job.time }}
-            {% if job.result.get('eligible') is number %} · 적격 {{ job.result.eligible }}종목{% endif %}
-            {% if job.result.get('article_count') is number %} · {{ job.result.article_count }}건 분석{% endif %}
-            {% if job.result.reason %} · {{ reason(job.result.reason) }}{% endif %}
-          </div>
-        {% endfor %}
+        {{ preparation(m) }}
         {% if m.latest_session %}<div>최근 확정 회차 {{ m.latest_session }}</div>{% endif %}
       </div>
     {% else %}
       <div class="s-blank">
         <strong>{% if m.jobs.get("freeze",{}).state == "running" %}관찰 후보를 확정하고 있습니다.{% else %}확정된 장전 자료가 없습니다.{% endif %}</strong>
-        {% if m.latest_session == m.session and m.reason %}{{ reason(m.reason) }}{% else %}지난 거래일의 후보는 표시하지 않습니다.{% endif %}
+        {% if m.latest_session == m.session and m.reason %}{{ reason(m.reason) }}{% else %}표시할 이전 추천 기록이 없습니다.{% endif %}
       </div>
+    {% endif %}
+    {% if closed and m.active %}
+      <details class="s-more">
+        <summary>{{ m.session }} 관찰 목록 · 추천 미확정</summary>
+        <p>이번 거래일은 추천 등급을 확정하지 못했습니다. {{ m.decided }}에 저장한 관찰 상태만 표시합니다.</p>
+        {% with closed=none %}
+          {% for item in m.observations %}{% include "signals/_candidate.html" %}
+          {% else %}<p>관찰 후보가 없습니다.</p>{% endfor %}
+        {% endwith %}
+      </details>
     {% endif %}
     {% if m.disclosures %}
     <details class="s-more s-filings"><summary>최근 7일 확인 공시 {{ m.disclosures|length }}건</summary>
@@ -332,7 +369,7 @@
 {% endfor %}
 </div>
 <p class="s-caption">다음 거래 가능 시가부터 수익을 측정합니다. 60거래일 모집 후 20거래일 만기까지 확인하며 검증을 통과해도 신규 진입 잠금은 유지됩니다.</p>
-<script defer src="/static/swing-opening.js?v=20261229.1"></script>
+<script defer src="/static/swing-opening.js?v=20261230.2"></script>
 {% else %}
 <p>장전 자료를 확인하고 있습니다.</p>
 {% endif %}

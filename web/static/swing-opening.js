@@ -1,5 +1,36 @@
 // Read the same saved view as a manual refresh. No price, model or action endpoint is invoked.
 (() => {
+  // An overnight tab can cross several exchange boundaries. Refresh once on return.
+  // A saved decision removes its freeze deadline, including on a confirmed no-picks day.
+  const board = document.querySelector('[data-board-time]');
+  if (board) {
+    const rendered = Date.parse(board.dataset.boardTime);
+    const offset = rendered - Date.now();
+    const changes = [...board.querySelectorAll('[data-close-at]')].flatMap(panel => {
+      const times = [Date.parse(panel.dataset.closeAt)];
+      if (panel.dataset.freezeAt) {
+        const cutoff = Date.parse(panel.dataset.freezeAt);
+        // Give the minute scheduler time to publish, with bounded retries for late runs.
+        for (const seconds of [15, 90, 315, 915]) times.push(cutoff + seconds * 1000);
+      }
+      return times;
+    });
+    const next = Math.min(...changes.filter(at => at > rendered));
+    if (Number.isFinite(next)) {
+      let refreshing = false;
+      function refresh() {
+        if (refreshing || document.hidden || !navigator.onLine || Date.now() + offset < next) return;
+        refreshing = true;
+        window.location.reload();
+      }
+      window.setTimeout(refresh, next - rendered + 50);
+      document.addEventListener('visibilitychange', refresh);
+      window.addEventListener('pageshow', refresh);
+      window.addEventListener('online', refresh);
+      window.addEventListener('focus', refresh);
+    }
+  }
+
   for (const panel of document.querySelectorAll('[data-open-market]')) {
     const bell = Date.parse(panel.dataset.bell);
     const offset = Date.parse(panel.dataset.serverTime) - Date.now();

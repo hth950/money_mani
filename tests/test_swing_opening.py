@@ -561,6 +561,18 @@ def test_board_api_and_final_evidence_have_separate_meanings(ledger, monkeypatch
     assert b["opening_check"]["status"] == "outside" and b["opening_check"]["opening"] == 111.0001
     assert "opening_check" not in c and not any(i["entry_allowed"] for i in (a, b, c))
     assert view(CLOSE) == []
+    monkeypatch.setattr(swing_board, "board", lambda **kw: board(now=CLOSE, **kw))
+    for role in ("owner", "viewer"):
+        client = TestClient(app_for_test(role))
+        history = client.get("/api/swing").json()["markets"][1]["last_closed"]
+        assert history["observations"][0]["opening_check"] == a["opening_check"]
+        assert history["observations"][1]["opening_check"] == b["opening_check"]
+        html = client.get("/signals").text
+        assert "지난 추천 · 장 마감" in html and "12.25 03:00" in html
+        assert "다음 확정 예정 12.28 23:15" in html and "시가 조건은 종료" in html
+        assert "시가 $109.44 · 조건 충족" in html and "시가 $111.0001 · 범위 밖" in html
+        assert 'data-open-market="US"' not in html and "data-open-ticker" not in html
+        assert ("추천 성과 ↗" in html) == (role == "owner")
     live = validation("US", now=instant)["recommendations"]
     assert {r["entry"] for r in live["recent"]} == {"unknown"}
     assert live["tiers"][0]["triggered"] == live["tiers"][1]["unfilled"] == 0
