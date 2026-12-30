@@ -409,6 +409,12 @@ def validation(market, version=None, *, now=None):
             result["accounts"] = {"error": True, "applied": False}
         result["versions"] = versions
         try:
+            from web.services import swing_candidate_news
+            result["candidate_news"] = swing_candidate_news.report(db, market, active, now)
+        except Exception as exc:
+            logging.getLogger(__name__).warning("Candidate comparison unavailable (%s)", type(exc).__name__)
+            result["candidate_news"] = {"error": True}
+        try:
             from web.services import swing_recommendation_results
             result["recommendations"] = swing_recommendation_results.report(
                 db, market, active, as_of=now, policy_version=swing_recommendations.VERSION,
@@ -451,6 +457,8 @@ def board(*, now=None, owner=False):
                         job["result"] = {"status": job["result"].get("status", job["state"])}
             if rows:
                 from pipeline.swing_news import session_window
+                from web.services import swing_candidate_news
+                swing_candidate_news.attach(db, run, details, rows)
                 start = session_window(market, run["session_date"]).start
             for row in rows:
                 row["disclosures"] = []
@@ -478,7 +486,7 @@ def board(*, now=None, owner=False):
                                    if key.endswith("_available") and not ok]
                 for event in row["events"]:
                     event["url"] = public_url(event.get("url"))
-                    event["published_kst"] = kst(event.get("published_at"))
+                    event["published_kst"] = kst(event.get("published_at"), year=True)
             disclosures = [dict(r) for r in db.execute("""SELECT ticker,provider,first_seen_at,
                     original_at,url,description FROM swing_disclosures
                 WHERE market=? AND first_seen_at BETWEEN ? AND ? AND original_at>=?

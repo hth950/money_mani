@@ -145,6 +145,22 @@ def _validate(member, frame, sessions, cutoff):
         return "price_feature_mismatch"
 
 
+def price_frame(market, member, data, history, cutoff):
+    """Apply the same eligibility checks at the search and decision clocks."""
+    if market == "KRX" and member.get("liquidity_method") == "close_times_shares_proxy":
+        return None, None, "reported_turnover_missing"
+    try:
+        bars = data["prices"][member["ticker"]]
+        frame = inputs.decode_bars(bars)
+        problem = _validate(member, frame, history[-60:], cutoff)
+        if problem:
+            return None, None, problem
+        frame, audit = swing_indicators.for_indicators(frame, bars["actions"], history)
+        return frame, audit, None
+    except (KeyError, ValueError, TypeError, IndexError, AttributeError, OverflowError):
+        return None, None, "invalid_price"
+
+
 def assess(data, news, market, cutoff, comparator, positions, scorer):
     members = data.get("members", [])
     history = completed_sessions(market, cutoff, 265)
@@ -160,21 +176,11 @@ def assess(data, news, market, cutoff, comparator, positions, scorer):
         m.update(flow=None, news=None, legacy_score=None, events=[], risk={"status": "not_applicable"})
         if not m["eligible"]:
             continue
-        if market == "KRX" and m.get("liquidity_method") == "close_times_shares_proxy":
-            m.update(eligible=False, reason="reported_turnover_missing")
-            continue
-        try:
-            frame = inputs.decode_bars(data["prices"][t])
-            problem = _validate(m, frame, sessions, cutoff)
-            if not problem:
-                frame, m["indicator_history"] = swing_indicators.for_indicators(
-                    frame, data["prices"][t]["actions"], history,
-                )
-        except (KeyError, ValueError, TypeError, IndexError, AttributeError, OverflowError):
-            problem = "invalid_price"
+        frame, audit, problem = price_frame(market, m, data, history, cutoff)
         if problem:
             m.update(eligible=False, reason=problem)
             continue
+        m["indicator_history"] = audit
         m["close_history"] = frame.Close.tail(21).astype(float).tolist()
         m["news"], m["events"] = _news_for(m, news)
         source = swing_exposure.mapping(m.get("flow_input"))

@@ -80,16 +80,6 @@
     {% endif %}
     {% if item.warnings %}<p>미확인·일부 누락 {% for warning in item.warnings %}{{ {'technical_available':'기술 지표', 'fundamentals_available':'재무', 'flow_available':'수급', 'intel_available':'뉴스', 'macro_available':'VIX'}.get(warning,warning) }}{% if not loop.last %}, {% endif %}{% endfor %}</p>{% endif %}
     {% endif %}
-    {% for filing in item.disclosures %}
-      <p>{{ filing.provider|upper }} 공시 · {% if filing.url %}<a href="{{ filing.url }}" target="_blank" rel="noopener noreferrer">{{ filing.description }} ↗</a>{% else %}{{ filing.description }}{% endif %}
-        <small>{{ filing.published }} 접수 · {{ filing.seen }} 확인</small></p>
-    {% endfor %}
-    {% for event in item.events %}
-      <p>{% if event.url %}<a href="{{ event.url }}" target="_blank" rel="noopener noreferrer">{{ event.title }} ↗</a>{% else %}{{ event.title }}{% endif %}
-       <small>{{ event.publisher }} · {{ event.published_kst }} 발행</small>
-       {% if event.summary %}{{ event.summary }}{% endif %}</p>
-    {% else %}
-      <p>{{ '뉴스 수집 기준 미달' if 'intel_available' in item.warnings else '연결된 기업 뉴스 없음' }}</p>
-    {% endfor %}
   </details>
+  {% include 'signals/_company_news.html' %}
 </div>

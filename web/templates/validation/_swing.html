@@ -45,6 +45,7 @@
  {% endif %}
 </section>
 {% if swing.recommendations is defined %}{% include 'validation/_recommendation_results.html' %}{% endif %}
+{% if swing.candidate_news is defined %}{% include 'validation/_candidate_news.html' %}{% endif %}
 {% if swing.accounts is defined %}{% include 'validation/_accounts.html' %}{% endif %}
 <section class="s-panel">
  <div class="s-row"><h2>실험군별 성과</h2><small>{{ period }}거래일 · {{ '최초 60회차' if window.mature else '만기가 지난 최근 최대 60회차' }}</small></div>

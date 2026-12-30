@@ -1,0 +1,34 @@
+{% set cn = item.company_news %}
+<details class="s-more s-company-news">
+  <summary>
+    <span>기업 뉴스{% if cn and cn.mentions is number %} · 언급 {% if cn.status=='partial' %}최소 {% endif %}{{ cn.mentions }}건{% endif %}</span>
+    <span>{{ cn.label if cn else '종목별 집계 미확인' }}</span>
+  </summary>
+  {% if cn %}
+  <p class="s-caption">{{ cn.status_text }}{% if cn.mentions is number %} · 제목 {{ cn.titles }}건 · 요약에만 {{ cn.mentions - cn.titles }}건<br>
+    분석 완료 {{ cn.parsed }}건 · 미분석 {{ cn.unparsed }}건{% if cn.available %} · 확인된 사건 {{ cn.events }}건{% endif %}{% endif %}</p>
+  {% if not cn.available %}<p class="s-note">기존 뉴스 분석이 기준을 충족하지 못해 사건의 방향을 판단할 수 없습니다.</p>{% endif %}
+  {% if cn.status=='partial' %}<p class="s-note">제공 한도에 도달했습니다.{% if cn.oldest %} 가장 오래된 검색 결과는 {{ cn.oldest }}입니다.{% endif %} 앞선 기사가 더 있을 수 있습니다.</p>{% endif %}
+  {% endif %}
+  {% for filing in item.disclosures %}
+    <p>{{ filing.provider|upper }} 공시 · {% if filing.url %}<a href="{{ filing.url }}" target="_blank" rel="noopener noreferrer">{{ filing.description }} ↗</a>{% else %}{{ filing.description }}{% endif %}
+      <small>{{ filing.published }} 접수 · {{ filing.seen }} 확인</small></p>
+  {% endfor %}
+  {% for event in item.events %}
+    <p>{% if event.url %}<a href="{{ event.url }}" target="_blank" rel="noopener noreferrer">{{ event.title }} ↗</a>{% else %}{{ event.title }}{% endif %}
+      <small>{{ event.publisher }} · {{ event.published_kst }} 발행</small>
+      {% if event.summary %}{{ event.summary }}{% endif %}</p>
+  {% endfor %}
+  {% if cn and cn.links %}
+    <p class="s-caption">회사명이 나온 기사입니다. 추가로 찾은 기사는 추천 점수에 반영하지 않습니다.</p>
+    {% for a in cn.links %}
+    <p>{% if a.url %}<a href="{{ a.url }}" target="_blank" rel="noopener noreferrer">{{ a.title }} ↗</a>{% else %}{{ a.title }}{% endif %}
+      <small>{{ a.source }} · {{ '제목' if a.match=='title' else '요약' }} 언급 · {{ '기존 분석' if a.parsed else '미분석' }}{% if a.added %} · 비교 목록 추가{% endif %}</small>
+      <small>{{ a.published }} 제공 · {{ a.seen }} 확인</small>
+    </p>
+    {% endfor %}
+  {% endif %}
+  {% if current_user is defined and current_user.role == 'owner' %}
+    <a class="s-news-more" href="/validation?venue={{ item.market }}#candidate-news">종목별 뉴스 비교 ↗</a>
+  {% endif %}
+</details>

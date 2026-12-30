@@ -92,6 +92,17 @@ DDL = (
         hold_close REAL NOT NULL, avoided_loss_pct REAL NOT NULL, observed_at TEXT NOT NULL,
         PRIMARY KEY(event_id,horizon,label_version)
     )""",
+    # Separate from model inputs and frozen decisions. A ticker search never
+    # advances an article's first-seen time in the general news window.
+    """CREATE TABLE IF NOT EXISTS swing_candidate_news (
+        market TEXT NOT NULL CHECK(market IN ('KRX','US')), session_date TEXT NOT NULL,
+        version TEXT NOT NULL, experiment TEXT NOT NULL, claimed_at TEXT NOT NULL,
+        prepared_at TEXT, started_at TEXT NOT NULL, completed_at TEXT NOT NULL,
+        cutoff_at TEXT NOT NULL, snapshot_json TEXT NOT NULL, sources_zlib BLOB NOT NULL,
+        CHECK(prepared_at IS NULL OR prepared_at <= claimed_at),
+        CHECK(claimed_at <= started_at AND started_at <= completed_at AND completed_at <= cutoff_at),
+        PRIMARY KEY(market,session_date)
+    )""",
     """CREATE TABLE IF NOT EXISTS swing_disclosures (
         id INTEGER PRIMARY KEY, market TEXT NOT NULL, ticker TEXT NOT NULL, instrument_id TEXT NOT NULL,
         provider TEXT NOT NULL, filing_id TEXT NOT NULL, first_seen_at TEXT NOT NULL,
@@ -137,7 +148,8 @@ def ensure_schema(db):
         db.execute("ALTER TABLE swing_jobs ADD COLUMN attempts INTEGER NOT NULL DEFAULT 1")
     for table in ("swing_runs", "swing_members", "swing_ranks", "swing_decisions",
                   "swing_preparations", "swing_holding_events", "swing_exit_labels", "swing_disclosures",
-                  "swing_turnover_checks", "swing_account_signals", "swing_account_marks", "swing_opening_checks"):
+                  "swing_turnover_checks", "swing_account_signals", "swing_account_marks", "swing_opening_checks",
+                  "swing_candidate_news"):
         for operation in ("UPDATE", "DELETE"):
             db.execute(f"""CREATE TRIGGER IF NOT EXISTS {table}_no_{operation.lower()}
                 BEFORE {operation} ON {table} BEGIN

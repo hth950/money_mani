@@ -174,6 +174,15 @@ def _execute(market, day, group, clock):
         from pipeline.swing_news import collect
         result = collect(market, clock=clock)
         window = result.pop("window", {})
+        # Finish the real analysis first. Never let an auxiliary search change
+        # the call budget or the outcome of the exchange's one news job.
+        if window and not paused("supplement") and not paused("news"):
+            try:
+                from pipeline import swing_candidate_news
+                result["candidate_news"] = swing_candidate_news.collect(market, day, window, clock=clock)
+            except Exception as exc:
+                log.warning("Candidate news unavailable for %s (%s)", market, type(exc).__name__)
+                result["candidate_news"] = {"status": "error"}
         return {**result, **{k: window.get(k) for k in (
             "article_count", "domain_count", "parse_rate", "model", "cost_usd", "sources",
             "llm_parse_rate", "fresh_24h_ratio", "model_calls", "usage_reported_calls",

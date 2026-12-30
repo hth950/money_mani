@@ -1,0 +1,65 @@
+{% set coverage = swing.candidate_news %}
+<section class="s-panel s-books s-news-days" aria-labelledby="candidate-news">
+ <div class="s-row"><h2 id="candidate-news">종목별 뉴스 비교</h2><span class="s-tag">추천 점수 미반영</span></div>
+ <p class="s-caption">장전 가격 상위 3개 종목을 따로 검색합니다. 기업별로 서로 다른 사건을 다룬 기사 최대 2건을 먼저 넣어 기존 분석 목록과 비교합니다. 추가 기사에는 모델을 호출하지 않습니다.</p>
+ {% if coverage.error %}
+  <p class="s-note">뉴스 비교 기록을 확인할 수 없습니다.</p>
+ {% elif not coverage.days %}
+  <p class="s-caption">선택한 버전의 첫 장전 확정을 기다리고 있습니다.</p>
+ {% else %}
+  <p class="s-caption">최근 최대 10거래일 · 기존과 비교 열은 회사명이 제목이나 요약에 등장한 기사 수입니다. ‘—’는 해당 기록이 없는 경우입니다.</p>
+  {% for day in coverage.days %}
+  <details class="s-more" {% if loop.first %}open{% endif %}>
+    <summary><strong>{{ day.day }}</strong>
+      {% if day.status in ('complete','incomplete') and not day.capacity %}
+       <span>기존 모델 입력 없음</span>
+      {% elif day.status in ('complete','incomplete') %}
+       <span>추가 {{ day.added }}건 · 제외 {{ day.omitted }}건{% if day.status=='incomplete' %} · 일부 조회 미완료{% endif %}</span>
+      {% else %}
+       <span>{{ {'unrecorded':'기존 자료만 표시','no_preparation':'가격 준비 지연','no_candidates':'검색 대상 없음','unverified':'비교 기록 확인 불가'}.get(day.status, '비교 대기') }}</span>
+      {% endif %}
+    </summary>
+    {% if day.initial %}
+      <p>{{ day.provider }} · 조회 대상 {{ day.initial|join(', ') }} · {{ day.seconds }}초 소요<br>
+      {% if day.capacity %}기존 입력 {{ day.baseline }}건 · 비교 목록 {{ day.shadow }}건{% if day.lost is number %} · 기존 사건 포함 기사 {{ day.event_articles }}건 중 {{ day.lost }}건 제외{% endif %}
+      {% else %}기존 분석 요청이 없어 두 목록을 비교하지 않았습니다.{% endif %}</p>
+      {% for a in day.lost_sources %}
+       <p class="s-news-links s-note">비교 목록에서 빠진 기존 사건 · {% if a.url %}<a href="{{ a.url }}" target="_blank" rel="noopener noreferrer">{{ a.title }} ↗</a>{% else %}{{ a.title }}{% endif %}
+        <small>{{ a.published }} 제공 · 실제 분석에는 포함</small></p>
+      {% endfor %}
+      {% for c in day.displaced %}
+       <p class="s-caption">{{ c.name }} ({{ c.ticker }}) · 조회 후 최종 후보에서 제외 · {{ c.status_text }} · 언급 {{ c.mentions }}건</p>
+       {% for a in c.links %}
+        <p class="s-news-links">비교 목록 추가 · {% if a.url %}<a href="{{ a.url }}" target="_blank" rel="noopener noreferrer">{{ a.title }} ↗</a>{% else %}{{ a.title }}{% endif %}
+          <small>{{ a.source }} · {{ a.published }} 제공 · {{ a.seen }} 확인 · 미분석</small></p>
+       {% endfor %}
+      {% endfor %}
+    {% elif day.status=='unrecorded' %}
+      <p class="s-caption">당시 저장된 일반 뉴스에서 회사명을 대조했습니다. 이 회차의 종목별 검색 기록은 없습니다.</p>
+    {% endif %}
+    {% if day.companies %}
+      {% if not day.available %}<p class="s-note">기존 분석이 기준을 충족하지 못해 사건 수를 집계하지 않았습니다.</p>{% endif %}
+      <div class="s-scroll" role="region" aria-label="{{ day.day }} 후보별 기사 수" tabindex="0">
+       <table class="s-table">
+        <thead><tr><th>확정 후보</th><th>추천 판정</th><th>기존</th><th>비교</th><th>추가 발견</th><th>미분석</th><th>확인 사건</th><th>종목 조회</th></tr></thead>
+        <tbody>{% for c in day.companies %}
+         <tr><th scope="row">{{ c.ticker }}{% if m=='KRX' %}<small>{{ c.name }}</small>{% endif %}</th>
+          <td class="s-news-tier">{{ c.tier or '—' }}</td>
+          <td data-label="기존">{{ c.baseline if c.mentions is number else '—' }}</td>
+          <td data-label="비교">{{ c.shadow if c.shadow is number else '—' }}</td>
+          <td data-label="추가">{% if c.status=='partial' %}≥ {{ c.additional }}{% else %}{{ c.additional if c.status in ('ok','empty') else '—' }}{% endif %}</td>
+          <td data-label="미분석">{{ c.unparsed if c.mentions is number else '—' }}</td>
+          <td data-label="사건">{{ c.events if c.available else '—' }}</td>
+          <td class="s-news-status">{{ c.status_text }}</td></tr>
+        {% endfor %}</tbody>
+       </table>
+      </div>
+      {% for c in day.companies %}{% for a in c.links if a.added %}
+       <p class="s-news-links">{{ c.ticker }} · {{ a.topic }} 관련 · {% if a.url %}<a href="{{ a.url }}" target="_blank" rel="noopener noreferrer">{{ a.title }} ↗</a>{% else %}{{ a.title }}{% endif %}
+        <small>{{ a.source }} · {{ a.published }} 제공 · {{ a.seen }} 확인 · 미분석</small></p>
+      {% endfor %}{% endfor %}
+    {% endif %}
+  </details>
+  {% endfor %}
+ {% endif %}
+</section>
