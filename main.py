@@ -146,25 +146,28 @@ def cmd_discover(args):
 
 
 def cmd_portfolio(args):
-    """Show current portfolio holdings."""
-    from broker.kis_client import KISClient
-    from broker.portfolio import PortfolioManager
-    kis = KISClient()
-    pm = PortfolioManager(kis)
-    holdings = pm.fetch_all_holdings()
-    if not holdings:
-        print("No holdings found.")
-        kis.close()
-        return
-    print(f"\nPortfolio ({len(holdings)} stocks):")
-    for t, h in holdings.items():
-        pnl_sign = "+" if h.pnl_pct >= 0 else ""
-        currency = "원" if h.market == "KRX" else "$"
-        print(f"  {h.name}({h.ticker}) x{h.quantity} | "
-              f"avg:{h.avg_price:,.0f}{currency} | "
-              f"now:{h.current_price:,.0f}{currency} | "
-              f"{pnl_sign}{h.pnl_pct:.2f}%")
-    kis.close()
+    """Use the same read-only broker validation and stock units as the owner page."""
+    from market_data import kis_balance
+
+    for market in kis_balance.MARKETS:
+        try:
+            positions = kis_balance.fetch(market)
+        except Exception:
+            print(f"{market} balance unavailable. Check the account settings and connection.")
+            continue
+        print(f"{market} portfolio ({len(positions)} stocks)")
+        for row in positions:
+            def amount(key):
+                value = row[key]
+                if value is None:
+                    return "—"
+                return f"{value:,.0f}원" if market == "KRX" else f"${value:,.4f}"
+
+            pnl = row["pnl_pct"]
+            change = f"{pnl:+.2f}%" if pnl is not None else "—"
+            qty = f'{row["quantity"]:.12f}'.rstrip("0").rstrip(".")
+            print(f"  {row['name']}({row['ticker']}) x{qty} | "
+                  f"avg {amount('avg_price')} | now {amount('current_price')} | {change}")
 
 
 def main():

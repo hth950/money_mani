@@ -57,7 +57,16 @@ def _refresh_selection_labels():
 
 def _swing_tick(market, group):
     from pipeline.swing_clock import tick
-    return tick(market, group)
+    result = tick(market, group)
+    if group == "holdings" and result is not None:
+        # Use the existing claimed exchange slot, after the strategy/paper job commits.
+        # Never include real balances in public job results or alerts.
+        try:
+            from web.services.portfolio_service import PortfolioService
+            PortfolioService().refresh((market,))
+        except Exception:
+            logger.warning("Owner account refresh unavailable for %s", market)
+    return result
 
 
 def _run_rescore():

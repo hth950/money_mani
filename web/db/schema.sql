@@ -122,6 +122,23 @@ CREATE TABLE IF NOT EXISTS portfolio_snapshots (
 
 CREATE INDEX IF NOT EXISTS idx_portfolio_ticker_snapshot ON portfolio_snapshots (ticker, snapshot_at);
 
+-- A successful empty market snapshot supersedes every earlier position.
+-- Scope is an opaque account-specific tag. No broker identifiers or tokens are stored.
+CREATE TABLE IF NOT EXISTS kis_portfolio_checks (
+    id INTEGER PRIMARY KEY,
+    scope TEXT NOT NULL,
+    market TEXT NOT NULL CHECK (market IN ('KRX','US')),
+    started_at TEXT NOT NULL,
+    balance_at TEXT,
+    finished_at TEXT,
+    status TEXT NOT NULL CHECK (status IN ('fetching','analyzing','complete','failed')),
+    issue TEXT,
+    positions_json TEXT,
+    CHECK ((balance_at IS NULL AND positions_json IS NULL) OR
+           (balance_at IS NOT NULL AND json_valid(positions_json) AND json_type(positions_json)='array'))
+);
+CREATE INDEX IF NOT EXISTS idx_kis_portfolio_market ON kis_portfolio_checks (scope,market,id DESC);
+
 CREATE TABLE IF NOT EXISTS job_runs (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     job_name TEXT,

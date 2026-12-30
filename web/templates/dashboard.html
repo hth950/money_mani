@@ -65,9 +65,10 @@ fetch('/api/signals?limit=5').then(r=>r.json()).then(d => {
     document.getElementById('stat-signals').innerHTML = renderRecentSignals(d);
 }).catch(() => { document.getElementById('stat-signals').textContent = '-'; });
 
-fetch('/api/portfolio/live').then(r=>r.json()).then(d => {
-    if (!d.length) { document.getElementById('stat-portfolio').textContent = '보유 종목 없음'; return; }
-    document.getElementById('stat-portfolio').textContent = '보유 ' + d.length + '종목';
+fetch('/api/portfolio/status?summary=true').then(r=>r.json()).then(d => {
+    document.getElementById('stat-portfolio').textContent = d.markets.map(m =>
+        m.label + ' ' + (m.verified ? m.count + '종목' : '확인 필요')
+    ).join(' · ');
 }).catch(() => { document.getElementById('stat-portfolio').textContent = 'KIS 미연결'; });
 
 fetch('/api/backtest/results').then(r=>r.json()).then(d => {

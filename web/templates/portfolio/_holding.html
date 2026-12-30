@@ -1,0 +1,86 @@
+{% set review = h.review or h.archive or {} %}
+{% set trend = review.trend %}
+{% set action = review.action or 'unknown' %}
+<article class="kis-holding">
+  <div class="s-row">
+    <div><h3>{{ h.name }}</h3>
+      <small>{{ h.ticker }} · {{ '{:,.12f}'.format(h.quantity).rstrip('0').rstrip('.') }}주{% if h.weight is number %} · 시장 내 {{ '%.1f'|format(h.weight) }}%{% endif %}</small>
+    </div>
+    <span class="s-tag kis-{{ action }}">{% if m.stale %}이전 기록{% elif not h.review and m.status == 'analyzing' %}분석 중{% else %}{{ {'exit':'매도 검토','profit':'이익 실현 검토','caution':'주의','observe':'보유 관찰'}.get(action,'판단 보류') }}{% endif %}</span>
+  </div>
+  <dl class="kis-metrics">
+    <div><dt>평균 매입가</dt><dd>{{ amount(h.avg_price, h.market) }}</dd></div>
+    <div><dt>한투 평가가</dt><dd>{{ amount(h.current_price, h.market) }}</dd></div>
+    <div><dt>평가액</dt><dd>{{ amount(h.value, h.market) }}</dd></div>
+    <div><dt>평가손익</dt><dd class="{{ 'kis-negative' if (h.pnl_pct or 0) < 0 else 's-plus' }}">{{ amount(h.pnl_amount, h.market) }} <small>{{ pct(h.pnl_pct) }}</small></dd></div>
+  </dl>
+  {% if review %}
+    {% if h.archive %}
+    <p class="s-note">이전 분석 자료{% if review.reviewed_at %} · {{ kst(review.reviewed_at, year=true) }} 기준{% endif %}</p>
+    {% else %}
+    <div class="kis-reason kis-{{ action }}">
+      <strong>{{ review.reason }}</strong>
+      {% if review.note %}<p class="kis-context">{{ review.note }}</p>{% endif %}
+      {% if review.stop is number %}
+        <dl class="kis-levels">
+          <div><dt>손실 점검선 {{ pct(review.loss_pct) }}</dt><dd>{{ amount(review.stop, h.market) }}</dd></div>
+          <div><dt>수익 점검선 {{ pct(review.gain_pct) }}</dt><dd>{{ amount(review.take, h.market) }}</dd></div>
+        </dl>
+      {% endif %}
+    </div>
+    {% endif %}
+    {% if trend %}
+      <small>{{ trend.day }} 정규장 종가 {{ amount(trend.close, h.market) }}</small>
+      <dl class="kis-metrics">
+        <div><dt>5일 등락</dt><dd>{{ pct(trend.ret5) }}</dd></div>
+        <div><dt>20일 등락</dt><dd>{{ pct(trend.ret20) }}</dd></div>
+        <div><dt>5일 지수이동평균</dt><dd>{{ amount(trend.ema5, h.market) }}</dd></div>
+        <div><dt>20일 지수이동평균</dt><dd>{{ amount(trend.ema20, h.market) }}</dd></div>
+        <div><dt>14일 RSI · 단순</dt><dd>{{ '%.1f'|format(trend.rsi) }}</dd></div>
+        <div><dt>20일 최고 종가</dt><dd>{{ amount(trend.peak20, h.market) }}</dd></div>
+      </dl>
+    {% endif %}
+    {% if review.news %}
+      {% set news = review.news %}
+      <h4>기업 뉴스 <small>조회일 기준 7일</small></h4>
+      {% if review.events %}
+        <div class="kis-events">
+        {% for event in review.events %}
+          <p><span class="s-tag {{ 's-partial' if event.direction == -1 else '' }}">장전 분석 · {{ {-1:'부정',0:'중립',1:'긍정'}[event.direction] }}</span> {{ event.summary or event.title }}</p>
+          <small>{{ kst(event.published_at, year=true) }} · {% if source_url(event.url) %}<a href="{{ event.url }}" target="_blank" rel="noopener noreferrer">{{ event.publisher }} 원문 ↗</a>{% else %}{{ event.publisher }}{% endif %}</small>
+        {% endfor %}
+        </div>
+      {% endif %}
+      <p class="kis-brief">{{ news.summary or ('기업 뉴스 수집이 일시 중지됐습니다.' if news.status == 'paused' else '기업 뉴스 조회 상태를 확인하지 못했습니다.') }}</p>
+      {% if news.checked_at %}<small>{{ news.source }} · {{ kst(news.checked_at, year=true) }} 확인</small>{% endif %}
+      {% if news.articles %}
+        <details class="s-more">
+          <summary>관련 기사 {{ news.articles|length }}건 보기</summary>
+          {% for a in news.articles %}
+            <p><strong>{{ a.topic }}</strong> · {{ link(a) }}
+            {% if a.excerpt %}<span class="kis-quote">{{ a.excerpt }}</span>{% endif %}
+            <small>{{ a.publisher }} · {{ kst(a.published_at, year=true) }} 발행</small></p>
+          {% endfor %}
+        </details>
+      {% endif %}
+    {% endif %}
+    {% if review.filings %}
+      {% set filings = review.filings %}
+      <h4>주요 공시 <small>{{ 'DART 주요사항보고서' if m.market=='KRX' else 'SEC 주요·정기 보고서' }} · 조회일 기준 7일</small></h4>
+      {% if filings.status in ('available','partial') %}
+        {% if filings.status == 'partial' %}<p class="s-note">공시 일부만 확인했습니다.</p>{% endif %}
+        {% if filings['items'] %}<p class="kis-brief">주요 공시 {{ filings.count }}건{% if filings.count > 5 %} 중 최근 5건 표시{% endif %} · {{ link(filings['items'][0]) }}</p>
+          <small>{{ filings['items'][0].published_at if filings['items'][0].precision == 'date' else kst(filings['items'][0].published_at, year=true) }} 접수</small>
+          {% if filings['items']|length > 1 %}
+          <details class="s-more"><summary>이전 공시 {{ filings['items']|length - 1 }}건 보기</summary>
+            {% for filing in filings['items'][1:] %}
+            <p>{{ link(filing) }}<small>{{ filing.published_at if filing.precision == 'date' else kst(filing.published_at, year=true) }} 접수</small></p>
+            {% endfor %}
+          </details>
+          {% endif %}
+        {% else %}<p class="kis-brief">확인한 범위에 주요 공시가 없습니다.</p>{% endif %}
+        <small>{{ kst(filings.checked_at, year=true) }} 확인</small>
+      {% else %}<p class="kis-brief">{{ {'unsupported':'기업 주요 공시 조회 대상이 아닙니다.', 'paused':'공시 수집이 일시 중지됐습니다.'}.get(filings.status, '공시를 조회하지 못해 발표 여부를 알 수 없습니다.') }}</p>{% endif %}
+    {% endif %}
+  {% endif %}
+</article>

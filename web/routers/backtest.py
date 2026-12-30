@@ -56,6 +56,6 @@ async def delete_result(result_id: int):
 async def get_job_status(job_id: int):
     """Check backtest job status."""
     job = job_service.get_job(job_id)
-    if not job:
+    if not job or not str(job.get("job_name") or "").startswith("backtest_"):
         raise HTTPException(404, "작업을 찾을 수 없습니다.")
     return job

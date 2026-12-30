@@ -1,65 +1,78 @@
 {% extends "base.html" %}
-{% block title %}포트폴리오 - Money Mani{% endblock %}
+{% from "signals/_format.html" import pct %}
+{% block title %}한투 보유 분석 · Money Mani{% endblock %}
+{% block page_class %}swing kis{% endblock %}
+{% macro amount(value, market) -%}
+  {%- if value is not number -%}—
+  {%- elif market == 'KRX' -%}{{ '{:,.0f}원'.format(value) }}
+  {%- elif value and value|abs < 1 -%}{{ '${:,.4f}'.format(value) }}
+  {%- else -%}{{ '${:,.2f}'.format(value) }}{%- endif -%}
+{%- endmacro %}
+{% macro link(row) -%}
+  {% if source_url(row.url) %}<a href="{{ row.url }}" target="_blank" rel="noopener noreferrer">{{ row.title }} ↗</a>{% else %}{{ row.title }}{% endif %}
+{%- endmacro %}
 {% block content %}
-<h1>포트폴리오</h1>
-
-<article>
-    <header>실시간 보유 현황</header>
-    <button id="refresh-btn" onclick="refreshPortfolio()">새로고침 (KIS API)</button>
-    <div id="refresh-status"></div>
-    <div id="holdings-table"><p>로딩 중...</p></div>
-</article>
-
-<script src="/static/safe_html.js"></script>
-<script>
-const { escapeHtml, escapeAttr } = window.MoneyManiSafe;
-
-// Rendering helpers
-function renderHoldingsTable(data) {
-    if (!data.length) return '<p>보유 종목이 없습니다. 새로고침을 눌러주세요.</p>';
-    let html = '<table><thead><tr><th>종목</th><th>이름</th><th>시장</th><th>수량</th><th>평균가</th><th>현재가</th><th>수익률</th></tr></thead><tbody>';
-    data.forEach(h => {
-        const pnlPct = Number(h.pnl_pct);
-        const cls = pnlPct >= 0 ? 'signal-buy' : 'signal-sell';
-        html += '<tr><td>' + escapeHtml(h.ticker) + '</td><td>' + escapeHtml(h.name || '') + '</td><td>' + escapeHtml(h.market) + '</td>'
-            + '<td>' + escapeHtml(h.quantity) + '</td><td>' + escapeHtml(Number(h.avg_price).toLocaleString()) + '</td>'
-            + '<td>' + escapeHtml(Number(h.current_price).toLocaleString()) + '</td>'
-            + '<td class="' + escapeAttr(cls) + '">' + escapeHtml(pnlPct.toFixed(2)) + '%</td></tr>';
-    });
-    return html + '</tbody></table>';
-}
-
-function updateRefreshStatus(message, isError = false) {
-    const paragraph = document.createElement('p');
-    if (isError) paragraph.className = 'error';
-    paragraph.textContent = (isError ? '오류: ' : '') + String(message ?? '');
-    document.getElementById('refresh-status').replaceChildren(paragraph);
-}
-
-// API data loading
-function loadHoldings() {
-    fetch('/api/portfolio/live')
-        .then(r => r.json())
-        .then(data => {
-            const div = document.getElementById('holdings-table');
-            div.innerHTML = renderHoldingsTable(data);
-        });
-}
-loadHoldings();
-
-function refreshPortfolio() {
-    const btn = document.getElementById('refresh-btn');
-    btn.disabled = true; btn.textContent = '업데이트 중...';
-    fetch('/api/portfolio/refresh', {method: 'POST'})
-        .then(r => r.json())
-        .then(data => {
-            updateRefreshStatus(data.message);
-            setTimeout(loadHoldings, 3000);
-        })
-        .catch(err => {
-            updateRefreshStatus(err.message, true);
-        })
-        .finally(() => { btn.disabled = false; btn.textContent = '새로고침 (KIS API)'; });
-}
-</script>
+<header class="s-title">
+  <div>
+    <span class="s-kicker">한국투자증권 · 실계좌 조회 전용</span>
+    <h1>한투 보유 분석</h1>
+    <p>실제 잔고를 기준으로 매도 검토 사유와 기업 소식을 확인합니다. 자동으로 주문하지 않습니다.</p>
+  </div>
+  <button type="button" id="kis-refresh" data-busy="{{ 'yes' if account.busy else 'no' }}"
+    data-phase="{{ account.markets|map(attribute='status')|join(',') }}"
+    {% if account.busy or not account.configured %}disabled{% endif %}>잔고 새로고침</button>
+</header>
+<div class="s-row s-time"><a href="/signals">← 종목 추천</a>
+  <span>한국 시각 {{ account.as_of }} 기준 · <a href="/portfolio">화면 다시 보기</a></span></div>
+<p id="kis-progress" role="status" class="s-note">{% if account.busy %}잔고와 종목별 자료를 확인하고 있습니다.{% endif %}</p>
+{% if not account.configured %}
+<p class="s-note">한투 연결 설정을 확인해 주세요. 계좌번호나 API 키는 이 화면에 입력하지 않습니다.</p>
+{% endif %}
+<div class="s-grid s-venues">
+{% for m in account.markets %}
+  <section class="s-panel kis-market" id="kis-{{ m.market }}">
+    <div class="s-row">
+      <h2>{{ m.label }} 주식 <small>{{ m.market }}</small></h2>
+      {% if m.status == "failed" %}<span class="s-tag s-error">조회 실패</span>
+      {% elif m.status == 'fetching' %}<span class="s-tag s-collecting">잔고 조회 중</span>
+      {% elif m.stale %}<span class="s-tag s-partial">재확인 필요</span>
+      {% elif m.verified %}<span class="s-tag s-available">잔고 확인</span>
+      {% else %}<span class="s-tag">{{ '첫 조회 대기' if m.status == 'waiting' else '연결 설정 필요' }}</span>{% endif %}
+    </div>
+    {% if m.issue %}<p class="s-note">{{ m.issue }}{% if m.attempted %} · {{ m.attempted }}{% endif %}</p>{% endif %}
+    {% if m.stale %}<p class="s-note">아래는 마지막으로 확인한 기록입니다. 현재 잔고와 매도 검토 상태는 새로고침 후 확인하세요.</p>{% endif %}
+    {% if m.checked %}
+      <div class="kis-summary">
+        <div><small>{{ '직전 보유' if m.stale else '보유 종목' }}</small><strong>{{ m.count }}<span>종목</span></strong></div>
+        <div><small>주식 평가액 · {{ '원화' if m.market == 'KRX' else '미국 달러' }}</small><strong>{{ amount(m.total, m.market) }}</strong></div>
+      </div>
+      <div class="s-caption">잔고 확인 {{ m.checked }}{% if m.status == 'analyzing' %} · 종목 분석 중{% endif %}</div>
+    {% endif %}
+    {% for h in m.positions %}
+      {% include "portfolio/_holding.html" %}
+    {% else %}
+      <div class="s-blank kis-empty">
+        {% if m.verified %}<strong>보유한 {{ m.label }} 주식이 없습니다.</strong>매수 체결 후 다음 잔고 조회에서 종목별 분석이 시작됩니다.
+        {% elif m.stale %}<strong>이전 조회 당시 보유 종목이 없었습니다.</strong>현재 수량은 확인되지 않았습니다.
+        {% elif m.status == 'fetching' %}한투 응답을 기다리고 있습니다.
+        {% else %}<strong>아직 확인된 잔고가 없습니다.</strong>조회가 완료되면 보유 수량과 평가액을 표시합니다.{% endif %}
+      </div>
+    {% endfor %}
+  </section>
+{% endfor %}
+</div>
+<section class="s-panel kis-help">
+  <h2>언제, 무엇을 확인하나요?</h2>
+  <dl class="s-list">
+    <div><dt>잔고 갱신</dt><dd>시장별 개장 12분 전, 개장 10분 뒤부터 30분 간격, 마감 30분 뒤에 확인합니다. 새로고침하면 두 시장을 함께 조회합니다.</dd></div>
+    {% if limits %}
+    <div><dt>매도 검토</dt><dd>평균 매입가 대비 {{ pct(limits.loss_pct) }} 이하이면 손실 위험을 점검합니다. {{ pct(limits.gain_pct) }} 이상에서 5일 지수이동평균이 20일선 아래이면 이익 실현을 검토합니다. 두 기준 모두 주문을 내지 않습니다.</dd></div>
+    {% else %}<div><dt>매도 검토</dt><dd>가격 점검 기준을 사용할 수 없어 판단을 보류합니다.</dd></div>{% endif %}
+    <div><dt>판단 기준</dt><dd>한투 평가가와 평균 매입가, 마지막으로 마감된 정규장의 추세를 비교합니다. 현재 시세와 차이가 있을 수 있습니다. 실제 매수일을 알 수 없어 보유 기간 기준은 적용하지 않습니다.</dd></div>
+    <div><dt>뉴스와 공시</dt><dd>조회 시점 기준 최근 7일의 기사와 주요 공시를 최대 5건씩 표시합니다. 기업 기사 제목만으로 호재나 악재를 정하지 않습니다. 종목별 검색 결과는 최대 1시간 재사용합니다.</dd></div>
+    <div><dt>정보 보호</dt><dd>뉴스·시세·공시 조회에는 공개된 종목명이나 코드만 사용합니다. 계좌번호·보유 수량·매입가는 외부 분석 서비스에 보내지 않습니다.</dd></div>
+    <div><dt>금액과 비중</dt><dd>평가손익률은 수수료·세금·환율 변동을 제외한 현지 통화 기준입니다. 비중은 현금을 제외한 같은 시장 주식 평가액 기준입니다.</dd></div>
+  </dl>
+</section>
+<script defer src="/static/kis-portfolio.js?v=20261230.1"></script>
 {% endblock %}

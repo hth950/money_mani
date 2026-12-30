@@ -3,6 +3,7 @@ from typing import Literal
 
 from fastapi import APIRouter, HTTPException, Query, Request
 from web.services import swing_board
+from web.services.portfolio_service import PortfolioService
 from fastapi.responses import HTMLResponse
 from fastapi.templating import Jinja2Templates
 from pathlib import Path
@@ -75,8 +76,15 @@ async def monitor_page(request: Request):
 @router.get("/", response_class=HTMLResponse)
 @router.get("/signals", response_class=HTMLResponse)
 def signals_page(request: Request):
+    account = None
+    if request.state.user.role == "owner":
+        try:
+            account = PortfolioService().snapshot()
+        except Exception:
+            # A broken optional account view cannot hide the public recommendations.
+            account = None
     return templates.TemplateResponse(request, "signals/index.html", {
-        "request": request, "board": swing_snapshot(request),
+        "request": request, "board": swing_snapshot(request), "account": account,
     }, headers={"Cache-Control": "private, no-store"})
 
 @router.get("/scanner", response_class=HTMLResponse)
@@ -97,8 +105,15 @@ async def discovery_detail_page(request: Request, report_id: int):
     return templates.TemplateResponse(request, "discovery/report_detail.html", {"request": request, "report": report})
 
 @router.get("/portfolio", response_class=HTMLResponse)
-async def portfolio_page(request: Request):
-    return templates.TemplateResponse(request, "portfolio/index.html", {"request": request})
+def portfolio_page(request: Request):
+    if getattr(getattr(request.state, "user", None), "role", None) != "owner":
+        raise HTTPException(403)
+    from pipeline.kis_holding_review import review_limits
+    from pipeline.swing_candidate_news import source_url
+    return templates.TemplateResponse(request, "portfolio/index.html", {
+        "request": request, "account": PortfolioService().snapshot(), "limits": review_limits(),
+        "kst": swing_board.kst, "source_url": source_url,
+    }, headers={"Cache-Control": "private, no-store"})
 
 @router.get("/paper-trading", response_class=HTMLResponse)
 async def paper_trading_page(request: Request):

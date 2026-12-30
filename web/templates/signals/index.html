@@ -26,7 +26,7 @@
 </header>
 {% if board %}
 <div class="s-row s-time">
-  <div class="s-jump"><a href="#venue-KRX">한국</a><a href="#venue-US">미국</a><a href="/guide">추천 등급과 가격 기준 ↗</a></div>
+  <div class="s-jump"><a href="#venue-KRX">한국</a><a href="#venue-US">미국</a>{% if current_user.role == 'owner' %}<a href="/portfolio">한투 보유 분석 ↗</a>{% endif %}<a href="/guide">추천 등급과 가격 기준 ↗</a></div>
   <span>한국 시각 {{ board.as_of }} 기준 · <a href="/signals">새로고침</a></span>
 </div>
 {% if board.paused %}
@@ -145,7 +145,25 @@
 </div>
 
 {% if current_user.role == 'owner' %}
-<div class="s-row s-heading"><h2>보유 종목 관리 <small>{{ board.holdings|length }}</small></h2><a href="/paper-trading">모의 장부 ↗</a></div>
+<div class="s-row s-heading"><h2>한투 실계좌</h2><a href="/portfolio">보유 분석과 뉴스 ↗</a></div>
+<div class="s-grid">
+{% if account %}
+  {% for m in account.markets %}
+    <section class="s-panel">
+      <div class="s-row"><h3>{{ m.label }} <small>{{ m.market }}</small></h3>
+        <a href="/portfolio#kis-{{ m.market }}">{% if m.verified %}보유 {{ m.count }}종목{% elif m.status == 'unconfigured' %}연결 설정 필요{% elif m.status == 'fetching' %}조회 중{% elif m.status == 'waiting' %}첫 조회 대기{% else %}잔고 확인 필요{% endif %} ↗</a>
+      </div>
+      {% if m.checked %}<small>{{ m.checked }} 한국 시각{% if m.stale %} · 이전 기록{% endif %}</small>{% endif %}
+      {% if m.issue %}<p class="s-note">{{ m.issue }}</p>{% endif %}
+      {% if m.verified %}{% for h in m.positions %}
+        <div class="s-mini-row"><strong>{{ h.name }} <small>{{ h.ticker }}</small></strong>
+          <span>{{ pct(h.pnl_pct) }} · {% if h.review %}{{ {'exit':'매도 검토','profit':'이익 실현 검토','caution':'주의','observe':'보유 관찰'}.get(h.review.action, '판단 보류') }}{% else %}{{ '분석 중' if m.status == 'analyzing' else '판단 보류' }}{% endif %}</span></div>
+      {% endfor %}{% endif %}
+    </section>
+  {% endfor %}
+{% else %}<p>한투 계좌 조회 상태를 확인할 수 없습니다.</p>{% endif %}
+</div>
+<div class="s-row s-heading"><h2>전략·모의 장부 <small>{{ board.holdings|length }}</small></h2><a href="/paper-trading">모의 장부 ↗</a></div>
 <section class="s-panel">
   {% if board.holdings %}
   <div class="s-scroll">

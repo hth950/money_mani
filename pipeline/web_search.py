@@ -4,6 +4,7 @@ import html
 import logging
 import re
 import time
+from contextlib import nullcontext
 from dataclasses import dataclass
 from urllib.parse import urljoin, urlsplit
 
@@ -13,6 +14,7 @@ from duckduckgo_search.exceptions import RatelimitException
 from lxml import etree
 
 from utils.config_loader import get_env
+from utils.private_http import private_http
 
 logger = logging.getLogger("money_mani.pipeline.web_search")
 
@@ -141,10 +143,16 @@ def _parse_feed(body: bytes, publisher: str) -> list[dict]:
 
 
 class WebSearcher:
-    """Search the web for market news and issues using multiple sources."""
+    """Search the web for market news and issues using multiple sources.
 
-    def __init__(self, region: str = KR_REGION):
+    A ``private`` searcher logs only the provider, the outcome, the result count and the
+    error type. Its queries can reveal what the owner holds. This covers Naver and the feeds,
+    not what DuckDuckGo's own client logs.
+    """
+
+    def __init__(self, region: str = KR_REGION, *, private: bool = False):
         self._region = region
+        self._private = private
         self._limited_hosts: set[str] = set()
         self._naver_client_id = get_env("NAVER_CLIENT_ID")
         self._naver_client_secret = get_env("NAVER_CLIENT_SECRET")
@@ -185,15 +193,19 @@ class WebSearcher:
         return self._attempt(
             provider, query, lambda: self._duckduckgo_news(query, max_results, region, timelimit))
 
-    @staticmethod
-    def _attempt(provider: str, query: str, request) -> dict:
+    def _attempt(self, provider: str, query: str, request) -> dict:
+        if self._private:
+            query = "[private]"
         try:
-            results = request()
+            with private_http() if self._private else nullcontext():
+                results = request()
         except (SourceRateLimited, RatelimitException) as exc:
             logger.warning("%s rate limited for '%s'", provider, query)
             return {"status": "rate_limited", "error": type(exc).__name__, "results": []}
         except Exception as exc:
-            logger.error("%s news failed for '%s': %s", provider, query, exc)
+            # The message of a request error contains the address with the query.
+            detail = type(exc).__name__ if self._private else exc
+            logger.error("%s news failed for '%s': %s", provider, query, detail)
             return {"status": "error", "error": type(exc).__name__, "results": []}
         logger.info("%s news '%s': %d results", provider, query, len(results))
         return {"status": "ok" if results else "empty", "error": None, "results": results}

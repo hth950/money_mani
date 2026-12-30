@@ -248,3 +248,51 @@ main.container:has(.swing),main.container.swing { max-width:1232px; width:100%; 
   .s-rec-range strong { font-size:17px; }
   .s-rec-plan dd { font-size:14px; }
 }
+
+/* Owner's read-only broker positions */
+.kis #kis-refresh { width:auto; min-width:max-content; margin:0; padding:10px 17px; background:#006b56;
+  border:1px solid #00614c; border-radius:9px; font:inherit; font-size:14px; font-weight:650; }
+.kis #kis-refresh:hover { background:#005746; }
+.kis #kis-progress:empty { display:none; }
+.kis-market { scroll-margin-top:16px; }
+.kis-market .s-row { flex-wrap:wrap; gap:8px; }
+.kis-summary { display:flex; justify-content:space-between; flex-wrap:wrap; gap:8px; margin-top:19px;
+  padding:16px 18px; background:#f3f7f6; border-radius:10px; }
+.kis-summary strong { display:block; margin-top:3px; font-size:23px; letter-spacing:-.035em; }
+.kis-summary span { margin-left:4px; font-size:15px; }
+.kis-summary>div+div { text-align:right; }
+.kis .kis-empty { border-top:1px solid var(--mm-line); margin-top:16px; padding:28px 10px 15px; }
+.kis .kis-holding { margin:20px 0 0; padding:20px 0 0; border-top:1px solid var(--mm-line); background:none;
+  border-radius:0; box-shadow:none; }
+.kis-holding h3 { font-size:19px; }
+.kis-metrics,.kis-levels { margin:13px 0; display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:12px; }
+.kis-metrics dt,.kis-levels dt { font-size:12px; color:var(--mm-faint); }
+.kis-metrics dd,.kis-levels dd { font-weight:680; font-size:16px; }
+.kis .kis-negative { color:#a33b28; }
+.kis-exit { color:#9d301c; background:#fdf0ec; }
+.kis-caution { color:#82540e; background:#fff5df; }
+.kis-observe { color:#00644f; background:#eaf6f1; }
+.kis-profit { color:#294d8f; background:#edf3ff; }
+.kis-unknown { color:#465969; background:#f3f5f7; }
+.kis-reason { padding:14px 16px; border-radius:10px; margin:14px 0 10px; font-size:14px; }
+.kis .kis-context { margin:7px 0 0; color:var(--mm-ink); font-size:14px; }
+.kis-levels { margin:10px 0 0; border-top:1px solid #173c5020; padding-top:10px; color:var(--mm-ink); }
+.kis-holding h4 { font-size:16px; font-weight:700; margin:18px 0 7px; color:var(--mm-ink);
+  padding-top:14px; border-top:1px solid #e7ece9; }
+.kis-events { background:#f5f8fa; border-radius:9px; padding:11px 13px; margin:8px 0; font-size:14px; }
+.kis-events small+p { margin-top:9px; }
+.kis .kis-brief,.kis-holding .s-more { font-size:14px; }
+.kis-quote { display:block; margin:4px 0; }
+.kis-help { margin-top:22px; }
+.kis-help .s-list>div { flex-wrap:nowrap; gap:20px; justify-content:flex-start; }
+.kis-help .s-list dt { flex:0 0 92px; }
+.kis-help .s-list dd { font-weight:460; text-align:left; }
+@media(max-width:740px) {
+  .kis .kis-empty { padding:19px 4px 8px; }
+  .kis-summary { margin-top:14px; padding:12px; }
+  .kis-summary strong { font-size:20px; }
+  .kis-summary small { font-size:12px; }
+  .kis-metrics dd,.kis-levels dd { font-size:15px; }
+  .kis-help .s-list>div { display:block; }
+  .kis-help .s-list dt { margin-bottom:4px; }
+}

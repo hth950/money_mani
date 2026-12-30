@@ -54,11 +54,10 @@ def _assert_no_executable_attacker_markup(markup: str) -> _RenderedMarkupInspect
     return inspector
 
 
-def test_secondary_templates_load_shared_html_helpers():
+def test_secondary_client_side_html_renderers_load_shared_helpers():
     for template_name in (
         "scoring/index.html",
         "monitor/index.html",
-        "portfolio/index.html",
         "dashboard.html",
     ):
         source = (ROOT / "web" / "templates" / template_name).read_text(encoding="utf-8")
@@ -128,47 +127,68 @@ def test_monitor_signal_renderer_escapes_sse_payload_fields():
     assert "12,345.5" in markup
 
 
-def test_portfolio_renderer_escapes_holdings_and_status_uses_text_content():
-    holdings = [
-        {
-            "ticker": '<img src=x onerror="alert(1)">',
-            "name": "</td><script>alert(2)</script>",
-            "market": '\"><svg onload="alert(3)">',
-            "quantity": '<a href="javascript:alert(4)" onclick="alert(5)">1</a>',
-            "avg_price": 1000,
-            "current_price": 1250,
-            "pnl_pct": 25,
-        }
-    ]
-    status_message = "</p><script>alert(6)</script><img src=x onerror=alert(7)>"
-    helpers = _rendering_helpers("portfolio/index.html", "function renderHoldingsTable")
+def test_portfolio_renderer_escapes_holdings_and_status_uses_text_content(monkeypatch):
+    """Exercise the actual Jinja renderer and the refresh script's status sink."""
+    import pytest
+    from fastapi.testclient import TestClient
+    from market_data import kis_balance
+    from tests.test_swing_board import app_for_test
+    from web.services.portfolio_service import PortfolioService
+
+    quantity = '<a href="javascript:alert(4)" onclick="alert(5)">1</a>'
+    with pytest.raises(kis_balance.BalanceError, match="invalid"):
+        kis_balance._position("KRX", {"pdno": "005930", "hldg_qty": quantity})
+    row = {
+        "ticker": '<img src=x onerror="alert(1)">',
+        "name": "</td><script>alert(2)</script>",
+        "market": "KRX", "quantity": 1, "avg_price": 1000, "current_price": 1250,
+        "pnl_pct": 25, "pnl_amount": 250, "value": 1250, "weight": 100,
+        "review": {
+            "action": 'unknown" onclick="alert(3)', "reason": "<svg onload=alert(4)>",
+            "news": {
+                "summary": "<img onerror=alert(5)>", "status": "available",
+                "articles": [{
+                    "url": "javascript:alert(6)", "title": "</p><script>alert(7)</script>",
+                    "publisher": '<iframe src="data:text/html,test">', "topic": "실적",
+                    "published_at": "2026-12-28T12:00:00+00:00",
+                }],
+            },
+        },
+    }
+    market = {
+        "market": "KRX", "label": "한국", "status": "complete", "positions": [row],
+        "stale": False, "count": 1, "total": 1250, "verified": True, "checked": "2026-12-29",
+    }
+    monkeypatch.setattr(PortfolioService, "snapshot", lambda self: {
+        "configured": True, "markets": [market], "busy": False, "as_of": "2026-12-29",
+    })
+    page = TestClient(app_for_test("owner")).get("/portfolio")
+    assert page.status_code == 200
+    markup = page.text.split('<article class="kis-holding">', 1)[1].split("</article>", 1)[0]
+    inspector = _assert_no_executable_attacker_markup(markup)
+    assert "a" not in inspector.tags and "javascript:" not in markup
+    assert "&lt;img" in markup and "&lt;script" in markup and "&lt;svg" in markup
+    assert "&lt;iframe" in markup and "alert(7)" in markup
+    assert "1,000" in markup and "1,250" in markup and "25.00%" in markup
+    assert "/static/kis-portfolio.js" in page.text
+
+    script = ROOT / "web" / "static" / "kis-portfolio.js"
+    status_message = "</p><script>alert(8)</script><img src=x onerror=alert(9)>"
     result = _node_json(
         f"""
-        global.window = globalThis;
-        require({json.dumps(str(SAFE_JS))});
-        let statusNode = null;
-        global.document = {{
-          createElement: () => ({{className: '', textContent: ''}}),
-          getElementById: () => ({{replaceChildren: child => {{ statusNode = child; }}}})
+        let click;
+        const status = {{
+          textContent: '',
+          set innerHTML(value) {{ throw new Error("unsafe status"); }}
         }};
-        {helpers}
-        const markup = renderHoldingsTable({json.dumps(holdings)});
-        updateRefreshStatus({json.dumps(status_message)}, true);
-        process.stdout.write(JSON.stringify({{
-          markup,
-          status: {{className: statusNode.className, textContent: statusNode.textContent}}
-        }}));
+        const button = {{dataset: {{busy: 'no'}}, addEventListener: (event, cb) => {{click=cb;}}}};
+        global.document = {{querySelector: selector => selector === '#kis-refresh' ? button : status}};
+        global.fetch = async () => ({{ok:true,json:async () => ({{busy:false,message:{json.dumps(status_message)}}})}});
+        require({json.dumps(str(script))});
+        click().then(() => process.stdout.write(JSON.stringify({{status:status.textContent, disabled:button.disabled}})));
         """
     )
-
-    markup = result["markup"]
-    _assert_no_executable_attacker_markup(markup)
-    assert "&lt;img" in markup and "&lt;script" in markup and "&lt;svg" in markup
-    assert "1,000" in markup and "1,250" in markup and "25.00%" in markup
-    assert result["status"] == {
-        "className": "error",
-        "textContent": "오류: " + status_message,
-    }
+    assert result == {"status": status_message, "disabled": False}
 
 
 def test_dashboard_recent_signal_renderer_escapes_api_fields():
